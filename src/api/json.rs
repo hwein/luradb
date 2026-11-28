@@ -681,7 +681,7 @@ pub async fn trigger_reindex(
     body: Bytes,
 ) -> Result<(StatusCode, Json<ReindexAcceptedResponse>), ApiError> {
     let engine = json_engine(&state)?;
-    // Option<Json<T>> would turn every rejection into None, so the body is parsed by hand.
+    // Option<Json<T>> yields None when Content-Type is missing, silently re-indexing everything, so the body is parsed by hand.
     let request: ReindexRequest = if body.iter().all(u8::is_ascii_whitespace) {
         ReindexRequest::default()
     } else {
@@ -1007,6 +1007,21 @@ mod tests {
             let (status, body) = request(&app, Method::POST, uri, Some("not-json")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             let (status, body) = request(&app, Method::POST, uri, Some(" \n\t")).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        })
+    }
+
+    // The re-index route keeps the framework's 2 MiB body cap, so its body is bounded before it is parsed.
+    #[test]
+    fn test_reindex_body_over_default_limit_rejected() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            let uri = "/store-api/json/default/reindex";
+            let limit = 2 * 1024 * 1024;
+            let (status, body) =
+                request(&app, Method::POST, uri, Some(&" ".repeat(limit + 1))).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+            let (status, body) = request(&app, Method::POST, uri, Some(&" ".repeat(limit))).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         })
     }

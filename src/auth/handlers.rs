@@ -4,7 +4,7 @@
 //! except `whoami` — reachable by any authenticated caller (whitelisted in `middleware.rs`).
 //!
 //! GET    /store-api/auth/whoami                          → whoami        (200 | 401)
-//! POST   /store-api/auth/users                           → create_user   (201 | 409 | 413)
+//! POST   /store-api/auth/users                           → create_user   (201 | 400 | 409 | 413)
 //! GET    /store-api/auth/users                           → list_users    (200, incl. permissions)
 //! DELETE /store-api/auth/users/:name                     → delete_user   (204 | 404)
 //! POST   /store-api/auth/users/:name/permissions         → set_permission (200 | 400 | 404 | 413)

@@ -1,7 +1,7 @@
 //! Domain-management REST handlers. A domain holds data in every engine; it
 //! is created, listed, described and deleted once.
 //!
-//! POST   /store-api/domains              → create_domain  (201 | 400 | 409 | 413)
+//! POST   /store-api/domains              → create_domain  (201 | 400 | 409 | 413 | 500)
 //! GET    /store-api/domains              → list_domains   (200)
 //! GET    /store-api/domains/{name}       → get_domain     (200 | 403 | 404 | 410)
 //! DELETE /store-api/domains/{name}       → delete_domain  (202 | 404 | 410)

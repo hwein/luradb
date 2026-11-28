@@ -1,4 +1,4 @@
-//! A request body over the size limit answers 413 on every route that reads one.
+//! A request body over the size limit answers 413 on every route that has one.
 
 use crate::api::{router_inline, AppState};
 use crate::config::JsonStoreConfig;

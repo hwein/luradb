@@ -140,6 +140,8 @@ memtable_size_threshold = 4194304
 # room for domains.max_user_key_length plus the 19-byte prefix.
 max_key_length = 512
 # Largest value in bytes; larger writes are rejected.
+# A value written over REST arrives in one request body of at most
+# 2097152 bytes (2 MiB); a higher limit has no effect there.
 max_value_size = 524288
 # How often, in milliseconds, the flush loop checks for a full MemTable. At least 1.
 flush_check_interval_ms = 100
@@ -235,6 +237,8 @@ bulk_body_limit_bytes = 67108864
 # 19 + domains.max_name_length.
 max_key_length = 256
 # Largest stored document in bytes.
+# A single document arrives in one request body of at most 2097152 bytes (2 MiB);
+# a bulk load takes larger ones.
 max_value_size = 524288
 
 # Relational engine with its own LSM storage.
@@ -259,6 +263,8 @@ sstable_dir = "luradb_rel_sstables"
 max_tables_per_domain = 256
 # Largest encoded row in bytes; the storage accepts values up to this or
 # 512 KiB, whichever is larger.
+# A row written through the row endpoints arrives in one request body of at most
+# 2097152 bytes (2 MiB); a file import takes larger ones.
 max_row_size = 524288
 # Most rows a query returns; a larger LIMIT is reduced to it.
 # All result rows up to this limit are held in memory.

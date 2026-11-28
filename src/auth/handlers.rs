@@ -4,10 +4,10 @@
 //! except `whoami` — reachable by any authenticated caller (whitelisted in `middleware.rs`).
 //!
 //! GET    /store-api/auth/whoami                          → whoami        (200 | 401)
-//! POST   /store-api/auth/users                           → create_user   (201 | 409)
+//! POST   /store-api/auth/users                           → create_user   (201 | 409 | 413)
 //! GET    /store-api/auth/users                           → list_users    (200, incl. permissions)
 //! DELETE /store-api/auth/users/:name                     → delete_user   (204 | 404)
-//! POST   /store-api/auth/users/:name/permissions         → set_permission (200 | 400 | 404)
+//! POST   /store-api/auth/users/:name/permissions         → set_permission (200 | 400 | 404 | 413)
 //! DELETE /store-api/auth/users/:name/permissions/:domain → remove_permission (204 | 400 | 404)
 //! POST   /store-api/auth/users/:name/rotate-key          → rotate_key    (200 | 404)
 
@@ -128,10 +128,14 @@ fn parse_engine(value: Option<&str>) -> Result<Option<Engine>, Box<Response>> {
     }
 }
 
-/// The request body, or `400` with the reason it is unusable.
+/// The request body, or `400` with the reason it is unusable; a body over the
+/// size limit keeps its `413`.
 fn permission_request(body: Result<Json<serde_json::Value>, JsonRejection>) -> Result<SetPermissionRequest, Box<Response>> {
     let bad_request = |reason: &str| Box::new(err(StatusCode::BAD_REQUEST, &format!("400 Bad Request: {reason}")));
-    let Json(value) = body.map_err(|rejection| bad_request(&rejection.body_text()))?;
+    let Json(value) = body.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => Box::new(rejection.into_response()),
+        _ => bad_request(&rejection.body_text()),
+    })?;
     if value.get("store_type").is_some() {
         return Err(Box::new(err(StatusCode::BAD_REQUEST, STORE_TYPE_REFUSED)));
     }
@@ -213,6 +217,7 @@ pub async fn whoami(
         (status = 201, description = "User created. API key is shown once in the response.", body = CreateUserResponse),
         (status = 409, description = "User already exists", body = String, content_type = "text/plain"),
         (status = 400, description = "Invalid name", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
     ),
     tag = "Auth"
 )]
@@ -355,6 +360,7 @@ pub async fn delete_user(
         (status = 200, description = "Permission set"),
         (status = 404, description = "User or domain not found", body = String, content_type = "text/plain"),
         (status = 400, description = "Invalid access, engine or domain value, an unknown field, or `store_type`, which is no longer accepted (use `engine`)", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
     ),
     tag = "Auth"
 )]

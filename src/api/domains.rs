@@ -1,7 +1,7 @@
 //! Domain-management REST handlers. A domain holds data in every engine; it
 //! is created, listed, described and deleted once.
 //!
-//! POST   /store-api/domains              → create_domain  (201 | 400 | 409)
+//! POST   /store-api/domains              → create_domain  (201 | 400 | 409 | 413)
 //! GET    /store-api/domains              → list_domains   (200)
 //! GET    /store-api/domains/{name}       → get_domain     (200 | 403 | 404 | 410)
 //! DELETE /store-api/domains/{name}       → delete_domain  (202 | 404 | 410)
@@ -109,10 +109,14 @@ impl From<&DomainEntry> for DomainResponse {
 
 const NOT_AN_OBJECT: &str = "require_conditional_writes must be an object {\"kv\": bool, \"json\": bool}";
 
-/// The request body, or `400` with the reason it is unusable.
+/// The request body, or `400` with the reason it is unusable; a body over the
+/// size limit keeps its `413`.
 fn create_request(body: Result<Json<serde_json::Value>, JsonRejection>) -> Result<CreateDomainRequest, ApiError> {
     let bad_request = |reason: &str| ApiError::new(StatusCode::BAD_REQUEST, format!("400 Bad Request: {reason}"));
-    let Json(value) = body.map_err(|rejection| bad_request(&rejection.body_text()))?;
+    let Json(value) = body.map_err(|rejection| match rejection.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, rejection.body_text()),
+        _ => bad_request(&rejection.body_text()),
+    })?;
     if value.get("require_conditional_writes").is_some_and(|v| !v.is_object() && !v.is_null()) {
         return Err(bad_request(NOT_AN_OBJECT));
     }
@@ -128,6 +132,7 @@ fn create_request(body: Result<Json<serde_json::Value>, JsonRejection>) -> Resul
         (status = 201, description = "Domain created in every engine", body = DomainResponse),
         (status = 400, description = "Invalid domain name, unusable body, or `require_conditional_writes` not an object", body = String, content_type = "text/plain"),
         (status = 409, description = "Domain exists, also while it is being deleted", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 500, description = "An engine could not create its part; the domain is deleted again", body = String, content_type = "text/plain"),
     ),
     tag = "Domains"

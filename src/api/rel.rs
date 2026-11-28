@@ -228,7 +228,7 @@ pub(super) fn dml_result_json(r: &DmlResult) -> Value {
         (status = 404, description = "Domain, table, column, or index not found", body = String, content_type = "text/plain"),
         (status = 409, description = "Conflict — duplicate key, unique violation, name collision, …", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
-        (status = 413, description = "Response exceeds max_response_bytes", body = String, content_type = "text/plain"),
+        (status = 413, description = "Response exceeds max_response_bytes, or the request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 429, description = "Per-domain request budget exceeded", body = String, content_type = "text/plain"),
         (status = 503, description = "Relational engine disabled", body = String, content_type = "text/plain"),
     ),

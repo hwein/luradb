@@ -240,7 +240,7 @@ fn parse_preconditions(headers: &HeaderMap) -> Result<Vec<Precondition>, ApiErro
         (status = 400, description = "Reserved top-level field (_key, _version, _content)", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
-        (status = 413, description = "Payload too large", body = String, content_type = "text/plain"),
+        (status = 413, description = "The document exceeds json.lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),
     tag = "JSON Document Store"
@@ -274,6 +274,7 @@ pub async fn create_document(
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 412, description = "If-Match or If-None-Match does not hold (version mismatch, missing document, or document already exists); nothing was written", body = String, content_type = "text/plain",
          headers(("ETag" = String, description = "ETag of the document's current version; absent when the document does not exist"))),
+        (status = 413, description = "The document exceeds json.lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 428, description = "The domain requires conditional writes and neither If-Match nor If-None-Match is set", body = String, content_type = "text/plain",
          headers(("Cache-Control" = String, description = "no-store"))),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
@@ -442,6 +443,7 @@ pub async fn count_documents(
         (status = 400, description = "Invalid field or type", body = String, content_type = "text/plain"),
         (status = 409, description = "Index already exists", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),
     tag = "JSON Indexes"
@@ -526,6 +528,7 @@ pub async fn delete_index(
         (status = 400, description = "Invalid filter or unindexed field", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),
     tag = "JSON Document Store"
@@ -600,6 +603,7 @@ fn build_search_query(req: SearchRequest) -> Result<SearchQuery, ApiError> {
         (status = 200, description = "Import summary", body = BulkLoadResponse),
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds json.bulk_body_limit_bytes, or 2 MiB while the JSON engine is disabled", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),
     tag = "JSON Document Store"
@@ -670,6 +674,7 @@ pub async fn export_documents(
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 409, description = "Re-index already running for this domain", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),
     tag = "JSON Indexes"

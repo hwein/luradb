@@ -240,7 +240,7 @@ fn watch_item(
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 412, description = "If-Match or If-None-Match does not hold; nothing was written", body = String, content_type = "text/plain",
          headers(("ETag" = String, description = "ETag of the key's current version; absent when the key does not exist"))),
-        (status = 413, description = "The value exceeds lsm.max_value_size; nothing was written", body = String, content_type = "text/plain"),
+        (status = 413, description = "The value exceeds lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB; nothing was written", body = String, content_type = "text/plain"),
         (status = 428, description = "The domain requires conditional writes and neither If-Match nor If-None-Match is set", body = String, content_type = "text/plain",
          headers(("Cache-Control" = String, description = "no-store"))),
     ),

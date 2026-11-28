@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.17.0",
+    "version": "0.18.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -119,6 +119,16 @@
                 }
               }
             }
+          },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         }
       }
@@ -211,6 +221,16 @@
           },
           "404": {
             "description": "User or domain not found",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -438,6 +458,16 @@
           },
           "409": {
             "description": "A backup or restore job is already running",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -814,6 +844,16 @@
               }
             }
           },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Backup is disabled",
             "content": {
@@ -953,6 +993,16 @@
           },
           "409": {
             "description": "Domain exists, also while it is being deleted",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -1234,6 +1284,16 @@
               }
             }
           },
+          "413": {
+            "description": "The request body exceeds json.bulk_body_limit_bytes, or 2 MiB while the JSON engine is disabled",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "description": "JSON engine disabled",
             "content": {
@@ -1425,7 +1485,7 @@
             }
           },
           "413": {
-            "description": "Payload too large",
+            "description": "The document exceeds json.lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -1725,6 +1785,16 @@
                 "description": "ETag of the document's current version; absent when the document does not exist"
               }
             },
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The document exceeds json.lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -2120,6 +2190,16 @@
               }
             }
           },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "description": "JSON engine disabled",
             "content": {
@@ -2311,6 +2391,16 @@
               }
             }
           },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "description": "JSON engine disabled",
             "content": {
@@ -2456,6 +2546,16 @@
           },
           "410": {
             "description": "Domain is being deleted",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -3005,7 +3105,7 @@
             }
           },
           "413": {
-            "description": "The value exceeds lsm.max_value_size; nothing was written",
+            "description": "The value exceeds lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB; nothing was written",
             "content": {
               "text/plain": {
                 "schema": {
@@ -3853,7 +3953,7 @@
             }
           },
           "413": {
-            "description": "Response exceeds max_response_bytes",
+            "description": "Response exceeds max_response_bytes, or the request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {
@@ -4542,6 +4642,16 @@
               }
             }
           },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "429": {
             "description": "Per-domain request budget exceeded",
             "content": {
@@ -4798,6 +4908,16 @@
           },
           "410": {
             "description": "Domain is being deleted",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The request body exceeds the fixed limit of 2 MiB",
             "content": {
               "text/plain": {
                 "schema": {

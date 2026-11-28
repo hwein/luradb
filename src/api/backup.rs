@@ -370,6 +370,7 @@ fn parse_restore_mode(s: &str) -> Result<restore::RestoreMode, ApiError> {
         (status = 400, description = "Invalid scope", body = String, content_type = "text/plain"),
         (status = 404, description = "Scope targets a missing domain", body = String, content_type = "text/plain"),
         (status = 409, description = "A backup or restore job is already running", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "Backup is disabled, or scope requires the JSON or relational engine, which is disabled", body = String, content_type = "text/plain"),
     ),
     tag = "Backup"
@@ -634,6 +635,7 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<(), A
         (status = 400, description = "Invalid id/mode, remap requires a single domain, unsupported format version, or invalid backup file", body = String, content_type = "text/plain"),
         (status = 404, description = "Backup not found, or scope targets a missing domain", body = String, content_type = "text/plain"),
         (status = 409, description = "A backup or restore job is already running", body = String, content_type = "text/plain"),
+        (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "Backup is disabled", body = String, content_type = "text/plain"),
     ),
     tag = "Backup"

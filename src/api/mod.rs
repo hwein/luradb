@@ -13,6 +13,9 @@ pub mod rel;
 pub mod rel_browse;
 pub mod rel_import;
 
+#[cfg(test)]
+mod body_limit_tests;
+
 use crate::auth::{handlers::AuthState, middleware::auth_layer, AuthCache};
 use crate::backup::BackupManager;
 use crate::config::LuraConfig;
@@ -90,7 +93,7 @@ fn write_blocked_response() -> utoipa::openapi::Response {
 /// API contract version (SemVer) — independent of the server version in Cargo.toml.
 /// Breaking bumps the middle digit, anything else the last. Single source of
 /// truth; the OpenAPI contract and GET /version both read from here.
-pub const API_VERSION: &str = "0.17.0";
+pub const API_VERSION: &str = "0.18.0";
 
 struct VersionInfo;
 
@@ -799,6 +802,34 @@ mod contract_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn body_routes_declare_413_for_the_size_limit() {
+        let json = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let declared = |path: &str, method: &str| json["paths"][path][method]["responses"]["413"].clone();
+        for (path, method) in [
+            ("/store-api/json/{domain}/documents/{key}", "put"),
+            ("/store-api/json/{domain}/documents", "post"),
+            ("/store-api/json/{domain}/indexes", "post"),
+            ("/store-api/json/{domain}/search", "post"),
+            ("/store-api/json/{domain}/reindex", "post"),
+            ("/store-api/json/{domain}/bulk", "post"),
+            ("/store-api/backups", "post"),
+            ("/store-api/backups/{id}/restore", "post"),
+            ("/store-api/rel/{domain}/tables/{table}/rows", "post"),
+            ("/store-api/rel/{domain}/tables/{table}/rows/{pk}", "put"),
+            ("/store-api/auth/users", "post"),
+            ("/store-api/kv/{domain}/keys/{key}", "put"),
+            ("/store-api/rel/{domain}/sql", "post"),
+            ("/store-api/domains", "post"),
+            ("/store-api/auth/users/{name}/permissions", "post"),
+        ] {
+            let response = declared(path, method);
+            let description = response["description"].as_str().unwrap_or_default();
+            assert!(description.contains("2 MiB"), "{method} {path}: {response}");
+        }
+        assert!(!declared("/store-api/rel/{domain}/tables/from-file", "post").is_null());
     }
 }
 

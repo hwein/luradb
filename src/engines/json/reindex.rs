@@ -85,11 +85,10 @@ impl ReindexTasks {
             .filter(|(_, t)| t.domain == domain && !matches!(t.status, ReindexStatus::Running { .. }))
             .map(|(id, t)| (t.seq, id.clone()))
             .collect();
-        if finished.len() > MAX_FINISHED_REINDEX_TASKS {
-            finished.sort_unstable();
-            for (_, id) in &finished[..finished.len() - MAX_FINISHED_REINDEX_TASKS] {
-                self.tasks.remove(id);
-            }
+        finished.sort_unstable();
+        let excess = finished.len().saturating_sub(MAX_FINISHED_REINDEX_TASKS);
+        for (_, id) in &finished[..excess] {
+            self.tasks.remove(id);
         }
     }
 
@@ -532,6 +531,70 @@ mod tests {
             }
             assert!(!json.reindex_running.lock().contains_key("doomed"), "task did not end");
             assert!(json.get_reindex_status("doomed", &result.task_id).is_none());
+        })
+    }
+
+    fn running(processed: u64, total_estimated: u64) -> ReindexStatus {
+        ReindexStatus::Running { processed, total_estimated }
+    }
+
+    fn finish_task(tasks: &mut ReindexTasks, domain: &str, id: &str) {
+        tasks.start(id, domain, running(0, 0));
+        tasks.finish(id, ReindexStatus::Completed { processed: 0, duration_secs: 0 });
+    }
+
+    // 12. The oldest finished task goes first by start order, not by id order;
+    //     progress lands on a kept task; a removed task stays removed.
+    #[test]
+    fn test_reindex_tasks_keep_start_order_and_stay_removed() {
+        let mut tasks = ReindexTasks::default();
+        finish_task(&mut tasks, "d", "z");
+        for i in 0..MAX_FINISHED_REINDEX_TASKS {
+            finish_task(&mut tasks, "d", &format!("a{i:02}"));
+        }
+        assert!(tasks.status("d", "z").is_none());
+        assert!(tasks.status("d", "a00").is_some());
+
+        tasks.start("held", "d", running(0, 0));
+        tasks.set_running("held", running(1, 2));
+        let status = tasks.status("d", "held");
+        assert!(
+            matches!(status, Some(ReindexStatus::Running { processed: 1, total_estimated: 2 })),
+            "got: {status:?}"
+        );
+
+        tasks.start("gone", "e", running(0, 0));
+        tasks.remove_domain("e");
+        tasks.set_running("gone", running(1, 2));
+        tasks.finish("gone", ReindexStatus::Completed { processed: 2, duration_secs: 0 });
+        assert!(tasks.status("e", "gone").is_none());
+    }
+
+    // 13. A running task reports its progress before the first chunk is done.
+    #[test]
+    fn test_reindex_reports_progress_while_running() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            json.put_document("default", "a", json!({"city": "X"})).await.unwrap();
+            json.put_document("default", "b", json!({"city": "Y"})).await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            // The first chunk waits for this shard, after the total is known.
+            let guard = json.doc_write_locks[0].lock().await;
+            let result = json.reindex_domain("default").unwrap();
+            let mut status = None;
+            for _ in 0..500 {
+                status = json.get_reindex_status("default", &result.task_id);
+                if matches!(status, Some(ReindexStatus::Running { total_estimated: 2, .. })) {
+                    break;
+                }
+                compio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(
+                matches!(status, Some(ReindexStatus::Running { processed: 0, total_estimated: 2 })),
+                "got: {status:?}"
+            );
+            drop(guard);
+            wait_done(&json, "default", &result.task_id).await;
         })
     }
 }

@@ -2900,9 +2900,10 @@ mod tests {
     }
 
     // Shard 0's lane of one, held by a write: the next write for a domain of
-    // shard 0 answers 503 with Retry-After, which a cross-origin client may
-    // read, one for shard 1 goes through. With the only reader thread held by a read, the reader lane of one
-    // takes one more read and turns the other away alike.
+    // shard 0 answers 503 with Retry-After, readable by a cross-origin client;
+    // one for shard 1 goes through. With the only reader thread held by a
+    // read, the reader lane of one takes one more read and turns the other
+    // away alike.
     #[test]
     #[allow(clippy::disallowed_methods, reason = "the client runs on its own tokio runtime")]
     fn a_full_lane_answers_503_while_the_other_shard_serves() {

@@ -10,12 +10,13 @@ use super::document::{doc_scan_prefix, generate_uuid_v4, parse_doc_key};
 use super::domain::JsonDomain;
 use super::error::JsonStoreError;
 use super::index::{encode_index_value, extract_field, index_key, IndexDefinition};
-use super::{JsonEngine, DOC_WRITE_SHARDS};
+use super::{JsonEngine, DOC_WRITE_SHARDS, MAX_FINISHED_REINDEX_TASKS};
 use crate::core::coop::YieldEvery;
 use crate::engines::lsm::engine::BatchOp;
 use crate::engines::StorageEngine;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +31,71 @@ pub enum ReindexStatus {
 pub struct ReindexResult {
     pub task_id: String,
     pub status: ReindexStatus,
+}
+
+struct ReindexTask {
+    domain: String,
+    /// Start order of the tasks; decides which finished task goes first.
+    seq: u64,
+    status: ReindexStatus,
+}
+
+/// Re-index tasks by id. Per domain only the newest
+/// `MAX_FINISHED_REINDEX_TASKS` finished ones are kept.
+#[derive(Default)]
+pub(super) struct ReindexTasks {
+    next_seq: u64,
+    tasks: HashMap<String, ReindexTask>,
+}
+
+impl ReindexTasks {
+    /// Status of a task, if it belongs to `domain`.
+    fn status(&self, domain: &str, task_id: &str) -> Option<ReindexStatus> {
+        self.tasks
+            .get(task_id)
+            .filter(|task| task.domain == domain)
+            .map(|task| task.status.clone())
+    }
+
+    fn start(&mut self, task_id: &str, domain: &str, status: ReindexStatus) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.tasks
+            .insert(task_id.to_string(), ReindexTask { domain: domain.to_string(), seq, status });
+    }
+
+    /// Updates a task that is still kept; a removed one stays removed.
+    fn set_running(&mut self, task_id: &str, status: ReindexStatus) {
+        if let Some(task) = self.tasks.get_mut(task_id) {
+            task.status = status;
+        }
+    }
+
+    /// Records the end of a task that is still kept and drops the oldest
+    /// finished task of its domain beyond the cap.
+    fn finish(&mut self, task_id: &str, status: ReindexStatus) {
+        let Some(task) = self.tasks.get_mut(task_id) else {
+            return;
+        };
+        task.status = status;
+        let domain = task.domain.clone();
+        let mut finished: Vec<(u64, String)> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.domain == domain && !matches!(t.status, ReindexStatus::Running { .. }))
+            .map(|(id, t)| (t.seq, id.clone()))
+            .collect();
+        if finished.len() > MAX_FINISHED_REINDEX_TASKS {
+            finished.sort_unstable();
+            for (_, id) in &finished[..finished.len() - MAX_FINISHED_REINDEX_TASKS] {
+                self.tasks.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn remove_domain(&mut self, domain: &str) {
+        self.tasks.retain(|_, task| task.domain != domain);
+    }
 }
 
 impl JsonEngine {
@@ -61,11 +127,7 @@ impl JsonEngine {
 
     /// Current status of a re-index task, if it belongs to `domain`.
     pub fn get_reindex_status(&self, domain: &str, task_id: &str) -> Option<ReindexStatus> {
-        self.reindex_tasks
-            .read()
-            .get(task_id)
-            .filter(|(d, _)| d == domain)
-            .map(|(_, status)| status.clone())
+        self.reindex_tasks.read().status(domain, task_id)
     }
 
     fn spawn_reindex(
@@ -85,9 +147,7 @@ impl JsonEngine {
             running.insert(dom.name.clone(), task_id.clone());
         }
         let status = ReindexStatus::Running { processed: 0, total_estimated: 0 };
-        self.reindex_tasks
-            .write()
-            .insert(task_id.clone(), (dom.name.clone(), status.clone()));
+        self.reindex_tasks.write().start(&task_id, &dom.name, status.clone());
 
         let engine = Arc::clone(self);
         let tid = task_id.clone();
@@ -104,10 +164,7 @@ impl JsonEngine {
                     ReindexStatus::Failed { error: e.to_string(), processed }
                 }
             };
-            engine
-                .reindex_tasks
-                .write()
-                .insert(tid, (domain_name.clone(), final_status));
+            engine.reindex_tasks.write().finish(&tid, final_status);
             engine.reindex_running.lock().remove(&domain_name);
         })
         .detach();
@@ -127,7 +184,7 @@ impl JsonEngine {
             .await
             .map_err(|e| (0, JsonStoreError::from(e)))?;
         let total = keys.len() as u64;
-        self.set_running_status(task_id, dom, 0, total);
+        self.set_running_status(task_id, 0, total);
 
         // One yield per chunk — the chunk itself is bounded.
         let mut coop = YieldEvery::new(1);
@@ -136,7 +193,7 @@ impl JsonEngine {
             self.reindex_chunk(dom, defs, chunk, &mut processed)
                 .await
                 .map_err(|e| (processed, e))?;
-            self.set_running_status(task_id, dom, processed, total);
+            self.set_running_status(task_id, processed, total);
             if self.reindex_pause_ms > 0 {
                 compio::time::sleep(std::time::Duration::from_millis(self.reindex_pause_ms)).await;
             }
@@ -144,11 +201,10 @@ impl JsonEngine {
         Ok(processed)
     }
 
-    fn set_running_status(&self, task_id: &str, dom: &JsonDomain, processed: u64, total: u64) {
-        self.reindex_tasks.write().insert(
-            task_id.to_string(),
-            (dom.name.clone(), ReindexStatus::Running { processed, total_estimated: total }),
-        );
+    fn set_running_status(&self, task_id: &str, processed: u64, total: u64) {
+        self.reindex_tasks
+            .write()
+            .set_running(task_id, ReindexStatus::Running { processed, total_estimated: total });
     }
 
     async fn reindex_chunk(
@@ -220,7 +276,7 @@ impl JsonEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{FilterCondition, IndexFieldType, JsonEngine, SearchQuery};
+    use super::super::{FilterCondition, IndexFieldType, JsonDomainPurger, JsonEngine, SearchQuery};
     use super::*;
     use crate::config::JsonStoreConfig;
     use serde_json::json;
@@ -401,6 +457,81 @@ mod tests {
             drop(guard);
             let status = wait_done(&json, "doomed", &result.task_id).await;
             assert!(matches!(status, ReindexStatus::Failed { .. }), "got: {status:?}");
+        })
+    }
+
+    async fn finished_task(json: &Arc<JsonEngine>, domain: &str) -> String {
+        let result = json.reindex_domain(domain).unwrap();
+        wait_done(json, domain, &result.task_id).await;
+        result.task_id
+    }
+
+    // 9. Only the 20 newest finished tasks of a domain stay readable; the
+    //    tasks of other domains are not counted and not displaced.
+    #[test]
+    fn test_reindex_keeps_the_last_finished_tasks_of_a_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.create_domain("other").await.unwrap();
+            let other = finished_task(&json, "other").await;
+            let mut ids = Vec::new();
+            for _ in 0..21 {
+                ids.push(finished_task(&json, "default").await);
+            }
+            assert!(json.get_reindex_status("default", &ids[0]).is_none());
+            for id in &ids[1..] {
+                assert!(json.get_reindex_status("default", id).is_some(), "task {id} was dropped");
+            }
+            assert!(json.get_reindex_status("other", &other).is_some());
+        })
+    }
+
+    // 10. A domain's tasks go when its deletion ends — not earlier, not those
+    //     of other domains, and not for a new domain of the same name.
+    #[test]
+    fn test_reindex_tasks_go_with_their_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.create_domain("doomed").await.unwrap();
+            json.create_domain("other").await.unwrap();
+            let doomed = finished_task(&json, "doomed").await;
+            let other = finished_task(&json, "other").await;
+
+            json.delete_domain("doomed").await.unwrap();
+            assert!(json.get_reindex_status("doomed", &doomed).is_some(), "kept while deleting");
+            let purger = JsonDomainPurger::new(Arc::clone(&json), 100);
+            purger.purge_tick().await.unwrap();
+            purger.purge_tick().await.unwrap();
+            assert!(json.get_reindex_status("doomed", &doomed).is_none());
+            assert!(json.get_reindex_status("other", &other).is_some());
+
+            json.create_domain("doomed").await.unwrap();
+            assert!(json.get_reindex_status("doomed", &doomed).is_none());
+        })
+    }
+
+    // 11. A task that ends after its domain is gone does not bring its entry
+    //     back.
+    #[test]
+    fn test_reindex_ending_after_its_domain_is_gone_leaves_no_task() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            json.create_domain("doomed").await.unwrap();
+            json.put_document("doomed", "a", json!({"city": "X"})).await.unwrap();
+            json.create_index("doomed", "city", IndexFieldType::String).await.unwrap();
+            let guard = json.doc_write_locks[0].lock().await;
+            let result = json.reindex_domain("doomed").unwrap();
+            json.delete_domain("doomed").await.unwrap();
+            json.finalize_deletion("doomed").await.unwrap();
+            drop(guard);
+            for _ in 0..500 {
+                if !json.reindex_running.lock().contains_key("doomed") {
+                    break;
+                }
+                compio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(!json.reindex_running.lock().contains_key("doomed"), "task did not end");
+            assert!(json.get_reindex_status("doomed", &result.task_id).is_none());
         })
     }
 }

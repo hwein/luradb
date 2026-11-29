@@ -722,7 +722,7 @@ pub async fn trigger_reindex(
     ),
     responses(
         (status = 200, description = "Current re-index status"),
-        (status = 404, description = "Unknown task id for this domain", body = String, content_type = "text/plain"),
+        (status = 404, description = "Unknown task id for this domain. The status of a finished task is kept until 20 newer ones of the domain have finished, until the domain's JSON data is deleted or replaced by a restore, or until the server restarts", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),
     tag = "JSON Indexes"

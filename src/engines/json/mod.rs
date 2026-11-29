@@ -57,6 +57,8 @@ const BULK_BATCH_SIZE: usize = 100;
 /// Documents per re-index batch and the throttle pause between batches.
 const REINDEX_BATCH_SIZE: usize = 500;
 const REINDEX_PAUSE_MS: u64 = 10;
+/// Finished re-index tasks whose status stays readable, per domain.
+const MAX_FINISHED_REINDEX_TASKS: usize = 20;
 
 /// Central entry point for all JSON-store operations.
 pub struct JsonEngine {
@@ -70,9 +72,9 @@ pub struct JsonEngine {
     bulk_body_limit_bytes: usize,
     reindex_batch_size: usize,
     reindex_pause_ms: u64,
-    /// task_id → (domain, status) of started re-index tasks; the domain
-    /// scopes status lookups (no cross-domain task reads).
-    reindex_tasks: RwLock<HashMap<String, (String, ReindexStatus)>>,
+    /// Started re-index tasks; the domain scopes status lookups (no
+    /// cross-domain task reads).
+    reindex_tasks: RwLock<reindex::ReindexTasks>,
     /// Domains with a currently running re-index (domain → task_id).
     reindex_running: SyncMutex<HashMap<String, String>>,
     /// Serializes read→write in document writes so version checks (OCC)
@@ -169,7 +171,7 @@ impl JsonEngine {
             bulk_body_limit_bytes: config.bulk_body_limit_bytes,
             reindex_batch_size: REINDEX_BATCH_SIZE,
             reindex_pause_ms: REINDEX_PAUSE_MS,
-            reindex_tasks: RwLock::new(HashMap::new()),
+            reindex_tasks: RwLock::default(),
             reindex_running: SyncMutex::new(HashMap::new()),
             doc_write_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             control: OnceLock::new(),
@@ -236,9 +238,12 @@ impl JsonEngine {
         self.domains.delete_domain(name).await
     }
 
-    /// Removes a purged domain's metadata for good.
+    /// Removes a purged domain's metadata for good, and with it the status
+    /// of its re-index tasks.
     pub(crate) async fn finalize_deletion(&self, name: &str) -> Result<(), JsonStoreError> {
-        self.domains.finalize_deletion(name).await
+        self.domains.finalize_deletion(name).await?;
+        self.reindex_tasks.write().remove_domain(name);
+        Ok(())
     }
 
     /// Removes a purged domain — through the control plane once attached.

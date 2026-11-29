@@ -78,6 +78,24 @@ impl Modify for WriteBlockedResponses {
     }
 }
 
+/// The re-index route accepts no body at all; `Option<ReindexRequest>` would
+/// also advertise a JSON `null` body, which the route refuses.
+struct ReindexBodyOptional;
+
+impl Modify for ReindexBodyOptional {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        let operation = openapi
+            .paths
+            .paths
+            .get_mut("/store-api/json/{domain}/reindex")
+            .and_then(|item| item.post.as_mut());
+        use utoipa::openapi::{RefOr, Required};
+        if let Some(RefOr::T(body)) = operation.and_then(|operation| operation.request_body.as_mut()) {
+            body.required = Some(Required::False);
+        }
+    }
+}
+
 fn write_blocked_response() -> utoipa::openapi::Response {
     use utoipa::openapi::{schema::{ObjectBuilder, Type}, ContentBuilder, HeaderBuilder, ResponseBuilder};
     ResponseBuilder::new()
@@ -93,7 +111,7 @@ fn write_blocked_response() -> utoipa::openapi::Response {
 /// API contract version (SemVer) — independent of the server version in Cargo.toml.
 /// Breaking bumps the middle digit, anything else the last. Single source of
 /// truth; the OpenAPI contract and GET /version both read from here.
-pub const API_VERSION: &str = "0.18.0";
+pub const API_VERSION: &str = "0.19.0";
 
 struct VersionInfo;
 
@@ -399,7 +417,7 @@ pub fn router_inline(state: AppState, trusted_cidrs: Arc<Vec<ParsedCidr>>) -> Ro
         // Global event stream
         events::get_events,
     ),
-    modifiers(&BearerAuth, &VersionInfo, &WriteBlockedResponses),
+    modifiers(&BearerAuth, &VersionInfo, &WriteBlockedResponses, &ReindexBodyOptional),
     components(
         schemas(
             metrics::VersionResponse,
@@ -574,6 +592,17 @@ mod contract_tests {
                 "SemVer segment is not purely numeric: {segment}"
             );
         }
+    }
+
+    #[test]
+    fn reindex_request_is_optional_and_refuses_unknown_keys() {
+        let json = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        assert_eq!(
+            json["components"]["schemas"]["ReindexRequest"]["additionalProperties"],
+            serde_json::json!(false)
+        );
+        let body = &json["paths"]["/store-api/json/{domain}/reindex"]["post"]["requestBody"];
+        assert_ne!(body["required"], serde_json::json!(true), "{body}");
     }
 
     #[test]

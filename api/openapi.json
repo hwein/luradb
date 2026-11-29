@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.18.0",
+    "version": "0.19.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -2338,7 +2338,7 @@
               }
             }
           },
-          "required": true
+          "required": false
         },
         "responses": {
           "202": {
@@ -2352,7 +2352,7 @@
             }
           },
           "400": {
-            "description": "Malformed request body",
+            "description": "Malformed request body, a key other than field, or a body that is not a JSON object",
             "content": {
               "text/plain": {
                 "schema": {
@@ -2362,7 +2362,7 @@
             }
           },
           "404": {
-            "description": "Domain not found",
+            "description": "Domain not found, or no index on the given field",
             "content": {
               "text/plain": {
                 "schema": {
@@ -6201,7 +6201,8 @@
             ],
             "description": "Optional: re-index only this field's index. Omit for all indexes."
           }
-        }
+        },
+        "additionalProperties": false
       },
       "ResourceState": {
         "type": "object",

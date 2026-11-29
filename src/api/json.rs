@@ -173,6 +173,7 @@ pub struct DocumentListResponse {
 }
 
 #[derive(Deserialize, ToSchema, Default)]
+#[serde(deny_unknown_fields)]
 pub struct ReindexRequest {
     /// Optional: re-index only this field's index. Omit for all indexes.
     pub field: Option<String>,
@@ -670,8 +671,8 @@ pub async fn export_documents(
     request_body(content = ReindexRequest, description = "Optional field restriction"),
     responses(
         (status = 202, description = "Re-index started", body = ReindexAcceptedResponse),
-        (status = 400, description = "Malformed request body", body = String, content_type = "text/plain"),
-        (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
+        (status = 400, description = "Malformed request body, a key other than field, or a body that is not a JSON object", body = String, content_type = "text/plain"),
+        (status = 404, description = "Domain not found, or no index on the given field", body = String, content_type = "text/plain"),
         (status = 409, description = "Re-index already running for this domain", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
@@ -687,15 +688,20 @@ pub async fn trigger_reindex(
 ) -> Result<(StatusCode, Json<ReindexAcceptedResponse>), ApiError> {
     let engine = json_engine(&state)?;
     // Option<Json<T>> yields None when Content-Type is missing, silently re-indexing everything, so the body is parsed by hand.
+    let invalid = |reason: &dyn std::fmt::Display| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("400 Bad Request: invalid re-index body: {reason}"),
+        )
+    };
     let request: ReindexRequest = if body.iter().all(u8::is_ascii_whitespace) {
         ReindexRequest::default()
     } else {
-        serde_json::from_slice(&body).map_err(|e| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                format!("400 Bad Request: invalid re-index body: {e}"),
-            )
-        })?
+        // A derived struct deserializer also accepts a one-element array as its field list.
+        if body.trim_ascii_start().first() != Some(&b'{') {
+            return Err(invalid(&"expected a JSON object"));
+        }
+        serde_json::from_slice(&body).map_err(|e| invalid(&e))?
     };
     let result = match request.field {
         Some(field) => engine.reindex_index(&domain, &field)?,
@@ -1028,6 +1034,68 @@ mod tests {
             assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
             let (status, body) = request(&app, Method::POST, uri, Some(&" ".repeat(limit))).await;
             assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        })
+    }
+
+    async fn reindex_and_wait(app: &axum::Router, body: Option<&str>) {
+        let uri = "/store-api/json/default/reindex";
+        let (status, text) = request(app, Method::POST, uri, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body:?}: {text}");
+        let task_id = serde_json::from_str::<Value>(&text).unwrap()["task_id"]
+            .as_str().unwrap().to_string();
+        for _ in 0..200 {
+            let (_, text) = request(app, Method::GET, &format!("{uri}/{task_id}"), None).await;
+            if serde_json::from_str::<Value>(&text).unwrap()["state"] == json!("completed") {
+                return;
+            }
+            compio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("re-index did not complete for {body:?}");
+    }
+
+    // A missing body, `{}` and a null field re-index every index, a field
+    // name re-indexes that one, and a field without an index answers 404.
+    #[test]
+    fn test_reindex_accepted_bodies() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            request(&app, Method::PUT, "/store-api/json/default/documents/r1", Some(r#"{"city": "Essen"}"#)).await;
+            request(&app, Method::POST, "/store-api/json/default/indexes",
+                Some(r#"{"field": "city", "type": "string"}"#)).await;
+            for body in [None, Some("{}"), Some(r#"{"field": null}"#), Some(r#"{"field": "city"}"#)] {
+                reindex_and_wait(&app, body).await;
+            }
+            let (status, body) = request(
+                &app, Method::POST, "/store-api/json/default/reindex", Some(r#"{"field": "nope"}"#),
+            ).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        })
+    }
+
+    // A key other than `field`, and any body that is not a JSON object, is
+    // refused before an engine call.
+    #[test]
+    fn test_reindex_unknown_key_or_non_object_rejected() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            let uri = "/store-api/json/default/reindex";
+            let prefix = "400 Bad Request: invalid re-index body: ";
+            for (body, key) in [
+                (r#"{"feild": "city"}"#, "feild"),
+                (r#"{"field": "city", "extra": 1}"#, "extra"),
+                (r#"{"field": "a", "field": "b"}"#, "field"),
+            ] {
+                let (status, text) = request(&app, Method::POST, uri, Some(body)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {text}");
+                assert!(text.starts_with(prefix) && text.contains(key), "{body}: {text}");
+            }
+            for body in [r#"["city"]"#, "[null]", r#""city""#, "null", "1", "true", "[]"] {
+                let (status, text) = request(&app, Method::POST, uri, Some(body)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {text}");
+                assert_eq!(text, format!("{prefix}expected a JSON object"), "{body}");
+            }
+            let (status, text) = request(&app, Method::POST, uri, Some(" {}")).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{text}");
         })
     }
 

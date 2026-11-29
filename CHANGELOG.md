@@ -11,6 +11,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `POST /store-api/domains` and `POST /store-api/auth/users/{name}/permissions` answer 413 instead of 400 to a request body over 2 MiB.
 - **BREAKING** API: the OpenAPI contract documents 413 for a request body over the size limit on every endpoint that has one.
 - The shipped luradb.toml states the request body limit of 2 MiB at `lsm.max_value_size`, `json.lsm.max_value_size` and `rel.max_row_size`.
+- With CORS enabled, browser clients can read the Retry-After header of 429, 503 and 507 responses.
 
 ### Security
 

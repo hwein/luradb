@@ -2900,8 +2900,8 @@ mod tests {
     }
 
     // Shard 0's lane of one, held by a write: the next write for a domain of
-    // shard 0 answers 503 with Retry-After, one for shard 1 goes through.
-    // With the only reader thread held by a read, the reader lane of one
+    // shard 0 answers 503 with Retry-After, which a cross-origin client may
+    // read, one for shard 1 goes through. With the only reader thread held by a read, the reader lane of one
     // takes one more read and turns the other away alike.
     #[test]
     #[allow(clippy::disallowed_methods, reason = "the client runs on its own tokio runtime")]
@@ -2920,6 +2920,8 @@ mod tests {
         cfg.multicore.shard_queue_capacity = 1;
         cfg.multicore.reader_queue_capacity = 1;
         cfg.multicore.reader_threads = 1;
+        cfg.cors.enabled = true;
+        cfg.cors.allowed_origins = vec!["https://console.example.com".to_string()];
         let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
         let addr = server.http_addr.expect("HTTP listener enabled");
         let client = tokio::runtime::Runtime::new().unwrap();
@@ -2937,9 +2939,14 @@ mod tests {
         let raw = held("PUT", format!("/store-api/kv/{a}/keys/held"));
         let write = client.spawn(async move { exchange(addr, &raw).await });
         gate.arrivals_once(1);
-        let (status, head, _) = client.block_on(exchange(addr, &with_body("PUT", &format!("/store-api/kv/{a}/keys/next"), "v")));
+        let cross_origin = format!(
+            "PUT /store-api/kv/{a}/keys/next HTTP/1.1\r\nHost: test\r\nOrigin: https://console.example.com\r\nContent-Length: 1\r\nConnection: close\r\n\r\nv"
+        );
+        let (status, head, _) = client.block_on(exchange(addr, &cross_origin));
         assert_eq!(status, 503, "{head}");
         assert!(head.contains("retry-after: 1"), "{head}");
+        assert!(head.contains("access-control-allow-origin: https://console.example.com"), "{head}");
+        assert!(head.contains("access-control-expose-headers: etag,x-expires-at,retry-after"), "{head}");
         let (status, _) = client.block_on(request(addr, &with_body("PUT", &format!("/store-api/kv/{b}/keys/next"), "v")));
         assert_eq!(status, 200);
 

@@ -49,7 +49,7 @@ pub fn build_layer(cfg: &CorsConfig) -> Option<CorsLayer> {
                 header::IF_NONE_MATCH,
                 HeaderName::from_static("last-event-id"),
             ])
-            .expose_headers([header::ETAG, HeaderName::from_static("x-expires-at")])
+            .expose_headers([header::ETAG, HeaderName::from_static("x-expires-at"), header::RETRY_AFTER])
             .max_age(std::time::Duration::from_secs(3600)),
     )
 }
@@ -242,9 +242,9 @@ mod tests {
         })
     }
 
-    // Test 7: Expose-Headers carries `etag` on a normal response, but is
-    // absent from a preflight response (which only gets
-    // allow_methods/allow_headers/max_age).
+    // Test 7: Expose-Headers carries `etag`, `x-expires-at` and `retry-after`
+    // on a normal response, but is absent from a preflight response (which
+    // only gets allow_methods/allow_headers/max_age).
     #[test]
     fn expose_headers_only_on_normal_responses() {
         crate::core::engine_runtime::block_on(async {
@@ -262,7 +262,7 @@ mod tests {
                 .await
                 .unwrap();
             let expose = normal.headers().get("access-control-expose-headers").unwrap().to_str().unwrap();
-            assert!(expose.contains("etag"), "{expose}");
+            assert_eq!(expose, "etag,x-expires-at,retry-after");
 
             let preflight = app
                 .oneshot(

@@ -78,8 +78,9 @@ impl Modify for WriteBlockedResponses {
     }
 }
 
-/// The re-index route accepts no body at all; `Option<ReindexRequest>` would
-/// also advertise a JSON `null` body, which the route refuses.
+/// The re-index route also accepts a request without a body;
+/// `Option<ReindexRequest>` would advertise a JSON `null` body, which the
+/// route refuses.
 struct ReindexBodyOptional;
 
 impl Modify for ReindexBodyOptional {
@@ -602,7 +603,7 @@ mod contract_tests {
             serde_json::json!(false)
         );
         let body = &json["paths"]["/store-api/json/{domain}/reindex"]["post"]["requestBody"];
-        assert_ne!(body["required"], serde_json::json!(true), "{body}");
+        assert_eq!(body["required"], serde_json::json!(false), "{body}");
     }
 
     #[test]

@@ -1053,8 +1053,8 @@ mod tests {
         panic!("re-index did not complete for {body:?}");
     }
 
-    // A missing body, `{}` and a null field re-index every index, a field
-    // name re-indexes that one, and a field without an index answers 404.
+    // A missing body, `{}`, a null field and an indexed field name are
+    // accepted; a field without an index answers 404.
     #[test]
     fn test_reindex_accepted_bodies() {
         crate::core::engine_runtime::block_on(async {
@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     // A key other than `field`, and any body that is not a JSON object, is
-    // refused before an engine call.
+    // refused with 400.
     #[test]
     fn test_reindex_unknown_key_or_non_object_rejected() {
         crate::core::engine_runtime::block_on(async {

@@ -19,6 +19,8 @@ All notable changes to LuraDB are documented in this file.
 
 - Upgraded rustix to 1.1.6, resolving RUSTSEC-2026-0486.
 - Upgraded url to 2.5.9, resolving RUSTSEC-2026-0592.
+- Upgraded serde_json to 1.0.157, resolving RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
+- Upgraded pin-project-lite to 0.2.19, replacing a yanked release.
 
 ## [0.7.1] - 2026-11-09
 

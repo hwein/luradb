@@ -14,6 +14,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** A shared-memory client names the SHM protocol version when it registers (`REGISTER <version>`); a registration without it or with another version is refused.
 - **BREAKING** The shared-memory snapshot carries a truncated flag, set when the key-value data did not fit the data buffer.
 - `json.lsm.max_key_length` bounds document keys only; index entries are stored under keys of up to 696 bytes whatever its value.
+- **BREAKING** API: `GET /store-api/json/{domain}/count` returns the number of documents of a JSON domain, and `GET`, `PUT` and `DELETE /store-api/json/{domain}/documents/count` address the document with the key `count` like any other document, also through the MCP tools, so `GET …/documents/count` no longer counts and returns that document or 404.
 
 ### Fixed
 

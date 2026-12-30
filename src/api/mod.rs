@@ -112,7 +112,7 @@ fn write_blocked_response() -> utoipa::openapi::Response {
 /// API contract version (SemVer) — independent of the server version in Cargo.toml.
 /// Breaking bumps the middle digit, anything else the last. Single source of
 /// truth; the OpenAPI contract and GET /version both read from here.
-pub const API_VERSION: &str = "0.25.0";
+pub const API_VERSION: &str = "0.26.0";
 
 struct VersionInfo;
 
@@ -209,7 +209,8 @@ pub fn create_router(state: AppState) -> Router {
             "/json/{domain}/documents",
             post(json::create_document).get(json::list_documents),
         )
-        .route("/json/{domain}/documents/count", get(json::count_documents))
+        // Document counter: a level above the `documents` collection, so a document literally named `count` stays reachable.
+        .route("/json/{domain}/count", get(json::count_documents))
         .route(
             "/json/{domain}/documents/{key}",
             put(json::put_document).get(json::get_document).delete(json::delete_document),
@@ -681,7 +682,7 @@ mod contract_tests {
             ("/store-api/json/{domain}/documents/{key}", "get"),
             ("/store-api/json/{domain}/documents/{key}", "delete"),
             ("/store-api/json/{domain}/documents", "get"),
-            ("/store-api/json/{domain}/documents/count", "get"),
+            ("/store-api/json/{domain}/count", "get"),
             ("/store-api/json/{domain}/search", "post"),
             ("/store-api/json/{domain}/indexes", "post"),
             ("/store-api/json/{domain}/indexes", "get"),
@@ -1101,7 +1102,7 @@ mod router_coverage_tests {
         ("get", "/store-api/kv/{domain}/count"),
         ("get", "/store-api/kv/{domain}/watch"),
         ("get", "/store-api/json/{domain}/documents"),
-        ("get", "/store-api/json/{domain}/documents/count"),
+        ("get", "/store-api/json/{domain}/count"),
         ("get", "/store-api/json/{domain}/indexes"),
         ("post", "/store-api/json/{domain}/search"),
         ("get", "/store-api/json/{domain}/export"),

@@ -444,6 +444,42 @@ fn an_admin_key_works_every_engine() {
     );
 }
 
+#[test]
+fn doc_named_count_mcp_tools_reach_the_document() {
+    let admin_key = "lura_mcp_count_admin";
+    with_mcp(
+        |cfg| {
+            with_admin(cfg, admin_key);
+            cfg.json.enabled = true;
+            cfg.rel.enabled = true;
+            cfg.mcp.read_only = false;
+            cfg.mcp.allow_ddl = true;
+        },
+        |_, mcp| async move {
+            let mut client = Client::new(mcp, Some(admin_key));
+            assert_eq!(client.initialize().await.status, 200);
+            let ok = |answer: Answer| {
+                assert_eq!(answer.status, 200, "{}", answer.head);
+                assert!(!answer.is_error(), "{}", answer.text());
+                answer
+            };
+            ok(client.call("create_domain", json!({"name": "zoo"})).await);
+            let doc = json!({"domain": "zoo", "key": "count"});
+            ok(client.call("json_put", json!({"domain": "zoo", "key": "count", "document": {"kind": "🦒"}})).await);
+            let got = ok(client.call("json_get", doc.clone()).await);
+            let content = &got.result()["structuredContent"];
+            assert_eq!((&content["_key"], &content["kind"]), (&json!("count"), &json!("🦒")), "{content}");
+            let counted = ok(client.call("json_count", json!({"domain": "zoo"})).await);
+            assert_eq!(counted.result()["structuredContent"]["count"], json!(1));
+            ok(client.call("json_delete", doc.clone()).await);
+            let gone = client.call("json_get", doc).await;
+            assert!(gone.is_error() && gone.text().starts_with("HTTP 404"), "{}", gone.text());
+            let counted = ok(client.call("json_count", json!({"domain": "zoo"})).await);
+            assert_eq!(counted.result()["structuredContent"]["count"], json!(0));
+        },
+    );
+}
+
 // Read-only (the default): the write tools are not offered and a direct
 // call is an MCP error.
 #[test]

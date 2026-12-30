@@ -502,7 +502,7 @@ pub(crate) fn plan(spec: &ToolSpec, arguments: &JsonObject, max_statement_len: u
             }
             Plan::single(Call::new(Method::POST, path(&["/store-api/json/", &domain()?, "/search"])).json(Value::Object(body)))
         }
-        "json_count" => Plan::single(Call::get(path(&["/store-api/json/", &domain()?, "/documents/count"]))),
+        "json_count" => Plan::single(Call::get(path(&["/store-api/json/", &domain()?, "/count"]))),
         "sql_query" => sql_call(SqlTool::Query)?,
         "kv_put" => Plan::single(
             Call::new(Method::PUT, path(&["/store-api/kv/", &domain()?, "/keys/", &key()?]))
@@ -583,12 +583,30 @@ mod tests {
             ("kv_get", "/store-api/kv/shop/keys/a%2Fb%20cl%C3%A9"),
             ("kv_count", "/store-api/kv/shop/count"),
             ("json_get", "/store-api/json/shop/documents/a%2Fb%20cl%C3%A9"),
-            ("json_count", "/store-api/json/shop/documents/count"),
+            ("json_count", "/store-api/json/shop/count"),
         ];
         for (name, target) in cases {
             let call = only_call(name, d.clone());
             assert_eq!((call.method.clone(), call.target(), call.body.clone()), (Method::GET, target.to_string(), None), "{name}");
         }
+    }
+
+    #[test]
+    fn doc_named_count_mcp_tool_targets() {
+        let target = |name: &str, arguments: Value| {
+            let call = only_call(name, arguments);
+            (call.method.clone(), call.target())
+        };
+        let doc = json!({"domain": "shop", "key": "count"});
+        let doc_path = "/store-api/json/shop/documents/count".to_string();
+        let counter = target("json_count", json!({"domain": "shop"}));
+        assert_eq!(counter, (Method::GET, "/store-api/json/shop/count".to_string()));
+        let get = target("json_get", doc.clone());
+        assert_eq!(get, (Method::GET, doc_path.clone()));
+        assert_ne!(counter.1, get.1);
+        let put = target("json_put", json!({"domain": "shop", "key": "count", "document": {"n": 1}}));
+        assert_eq!(put, (Method::PUT, doc_path.clone()));
+        assert_eq!(target("json_delete", doc), (Method::DELETE, doc_path));
     }
 
     #[test]

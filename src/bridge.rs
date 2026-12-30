@@ -187,8 +187,7 @@ fn is_point_read(path: &str) -> bool {
     match segments[..] {
         ["", "health" | "version"] => true,
         ["", "store-api", "kv", domain, "keys", key] => non_empty(domain) && non_empty(key),
-        // The router takes `documents/count` for the counter, never as a key.
-        ["", "store-api", "json", domain, "documents", key] => non_empty(domain) && non_empty(key) && key != "count",
+        ["", "store-api", "json", domain, "documents", key] => non_empty(domain) && non_empty(key),
         ["", "store-api", "rel", domain, "tables", table, "rows", pk] => non_empty(domain) && non_empty(table) && non_empty(pk),
         _ => false,
     }
@@ -927,7 +926,8 @@ mod tests {
             (Method::GET, "/store-api/kv/x/keys/k/meta", Read),
             (Method::HEAD, "/store-api/kv/x/keys/k/meta", Read),
             (Method::GET, "/store-api/json/x/documents", Read),
-            (Method::GET, "/store-api/json/x/documents/count", Read),
+            (Method::GET, "/store-api/json/x/documents/count", ReadInline),
+            (Method::GET, "/store-api/json/x/count", Read),
             (Method::GET, "/store-api/rel/x/tables/t/rows", Read),
             (Method::GET, "/store-api/rel/x/tables/t/count", Read),
             (Method::GET, "/store-api/kv/x/watch", Read),
@@ -941,6 +941,23 @@ mod tests {
             (Method::POST, "/store-api/rel/x/tables/from-file", Write),
             (Method::POST, "/store-api/json/x/y/search", Write),
             (Method::OPTIONS, "/store-api/domains", Write),
+        ];
+        for (method, path, class) in cases {
+            assert_eq!(route_class(&method, path), class, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn doc_named_count_is_a_point_read() {
+        use RouteClass::{Read, ReadInline, Write};
+        let cases = [
+            (Method::GET, "/store-api/json/x/documents/count", ReadInline),
+            (Method::HEAD, "/store-api/json/x/documents/count", ReadInline),
+            (Method::GET, "/store-api/json/x/count", Read),
+            (Method::PUT, "/store-api/json/x/documents/count", Write),
+            (Method::DELETE, "/store-api/json/x/documents/count", Write),
+            (Method::GET, "/store-api/json/x/documents/", Read),
+            (Method::GET, "/store-api/json//documents/count", Read),
         ];
         for (method, path, class) in cases {
             assert_eq!(route_class(&method, path), class, "{method} {path}");

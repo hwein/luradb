@@ -416,7 +416,7 @@ pub async fn list_documents(
 
 #[utoipa::path(
     get,
-    path = "/store-api/json/{domain}/documents/count",
+    path = "/store-api/json/{domain}/count",
     params(("domain" = String, Path, description = "JSON domain")),
     responses(
         (status = 200, description = "Document count", body = CountResponse),
@@ -1191,10 +1191,76 @@ mod tests {
             assert!(list["documents"].as_array().unwrap().is_empty());
 
             let (status, body) = request(
-                &app, Method::GET, "/store-api/json/default/documents/count", None,
+                &app, Method::GET, "/store-api/json/default/count", None,
             ).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["count"], json!(5));
+        })
+    }
+
+    #[test]
+    fn doc_named_count_rest_reads_writes_and_deletes_the_document() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            let uri = "/store-api/json/default/documents/count";
+            let line = r#"{"_key": "count", "count": 42, "n": 7}"#;
+            let (status, body) = request(&app, Method::POST, "/store-api/json/default/bulk", Some(line)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let (status, body) = request(&app, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap(),
+                json!({"_key": "count", "_version": 1, "count": 42, "n": 7})
+            );
+
+            let (status, body) = request(&app, Method::PUT, uri, Some(r#"{"n": 8}"#)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let (status, body) = request(&app, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let doc: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!((&doc["n"], &doc["_version"]), (&json!(8), &json!(2)), "{body}");
+            assert!(doc.get("count").is_none(), "{body}");
+
+            let (status, body) = request(&app, Method::DELETE, uri, None).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+            let (status, body) = request(&app, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body, "document 'count' not found in domain 'default'");
+
+            let (status, body) = request(&app, Method::PUT, uri, Some(r#"{"n": 9}"#)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        })
+    }
+
+    #[test]
+    fn doc_named_count_rest_counts_under_the_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            let counter = "/store-api/json/default/count";
+            let doc_uri = "/store-api/json/default/documents/count";
+            let count = |body: &str| serde_json::from_str::<Value>(body).unwrap();
+
+            let (status, body) = request(&app, Method::GET, counter, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(count(&body), json!({"count": 0}));
+
+            request(&app, Method::PUT, "/store-api/json/default/documents/a", Some("{}")).await;
+            request(&app, Method::PUT, doc_uri, Some("{}")).await;
+            let (_, body) = request(&app, Method::GET, counter, None).await;
+            assert_eq!(count(&body), json!({"count": 2}));
+            let (status, body) = request(&app, Method::GET, doc_uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(count(&body)["_key"], json!("count"), "{body}");
+
+            request(&app, Method::DELETE, doc_uri, None).await;
+            let (status, body) = request(&app, Method::GET, doc_uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            let (_, body) = request(&app, Method::GET, counter, None).await;
+            assert_eq!(count(&body), json!({"count": 1}));
+
+            let (status, body) = request(&app, Method::GET, "/store-api/json/ghost/count", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         })
     }
 
@@ -1939,7 +2005,7 @@ mod tests {
                 assert_eq!(status, StatusCode::NOT_FOUND, "{field}: rejected PUT must not store anything");
             }
 
-            let (status, body) = request(&app, Method::GET, "/store-api/json/default/documents/count", None).await;
+            let (status, body) = request(&app, Method::GET, "/store-api/json/default/count", None).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(
                 serde_json::from_str::<Value>(&body).unwrap()["count"],

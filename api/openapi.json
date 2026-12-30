@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.25.0",
+    "version": "0.26.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -1324,6 +1324,68 @@
         }
       }
     },
+    "/store-api/json/{domain}/count": {
+      "get": {
+        "tags": [
+          "JSON Document Store"
+        ],
+        "summary": "Counts all documents of a domain (key scan only).",
+        "operationId": "count_documents",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "path",
+            "description": "JSON domain",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Document count",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CountResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Domain not found",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Domain is being deleted",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "JSON engine disabled",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/store-api/json/{domain}/documents": {
       "get": {
         "tags": [
@@ -1513,68 +1575,6 @@
                 }
               }
             },
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/store-api/json/{domain}/documents/count": {
-      "get": {
-        "tags": [
-          "JSON Document Store"
-        ],
-        "summary": "Counts all documents of a domain (key scan only).",
-        "operationId": "count_documents",
-        "parameters": [
-          {
-            "name": "domain",
-            "in": "path",
-            "description": "JSON domain",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Document count",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CountResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Domain not found",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "410": {
-            "description": "Domain is being deleted",
-            "content": {
-              "text/plain": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "JSON engine disabled",
             "content": {
               "text/plain": {
                 "schema": {

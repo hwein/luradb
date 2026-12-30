@@ -1,7 +1,7 @@
 //! The MCP listener in the full topology: JSON-RPC requests written by hand
 //! over raw TCP, as an MCP client sends them.
 
-use super::tests::{exchange, test_config};
+use super::tests::{exchange, test_config, then_shutdown};
 use super::*;
 use crate::config::AdminEntry;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -164,8 +164,7 @@ where
     let cfg = mcp_config(dir.path(), tune);
     let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
     let (rest, mcp) = (server.http_addr.unwrap(), server.mcp_addr.expect("MCP listener enabled"));
-    tokio::runtime::Runtime::new().unwrap().block_on(client(rest, mcp));
-    server.shutdown().unwrap();
+    then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client(rest, mcp)));
 }
 
 /// Creates the user `name` over REST and returns its API key.
@@ -507,7 +506,7 @@ fn a_write_tool_fails_with_507_while_writes_are_refused() {
     super::test_hook::use_probe(&system_dir, Arc::clone(&probe));
     let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
     let (rest, mcp) = (server.http_addr.unwrap(), server.mcp_addr.expect("MCP listener enabled"));
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
+    let client = async {
         let (status, _) = super::tests::request(rest, &http("PUT", "/store-api/kv/default/keys/k", &[], "clé")).await;
         assert_eq!(status, 200);
         let mut client = Client::new(mcp, None);
@@ -520,8 +519,8 @@ fn a_write_tool_fails_with_507_while_writes_are_refused() {
         assert!(put.text().contains("507 Insufficient Storage: write blocked: disk space below threshold"), "{}", put.text());
         let read = client.call("kv_get", json!({"domain": "default", "key": "k"})).await;
         assert_eq!(read.result()["structuredContent"], json!({"value": "clé"}), "{}", read.text());
-    });
-    server.shutdown().unwrap();
+    };
+    then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client));
 }
 
 // An answer above 1 MiB is a tool error, not a truncated result.

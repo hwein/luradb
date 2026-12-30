@@ -470,7 +470,9 @@ fn is_shard_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{exchange, get, open_kv_engine, request, shard_in, sql_body, test_config, with_body};
+    use super::super::tests::{
+        exchange, get, open_kv_engine, request, shard_in, sql_body, test_config, then_shutdown, with_body,
+    };
     use super::super::{test_hook, Server};
     use super::*;
     use crate::control::slots::domain_name_for_shard;
@@ -521,9 +523,7 @@ mod tests {
     {
         let server = Server::start(Arc::new(config), Path::new("luradb.toml")).unwrap();
         let addr = server.http_addr.expect("HTTP listener enabled");
-        let out = tokio::runtime::Runtime::new().unwrap().block_on(client(addr));
-        server.shutdown().unwrap();
-        out
+        then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client(addr)))
     }
 
     async fn expect(addr: SocketAddr, raw: &str, status: u16) {

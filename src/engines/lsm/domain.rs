@@ -1123,6 +1123,13 @@ mod tests {
         (registry, dir)
     }
 
+    /// The next message of a watch stream.
+    async fn next_message(rx: &mut broadcast::Receiver<WatchMessage>) -> WatchMessage {
+        // Upper bound against hanging only.
+        let next = compio::time::timeout(std::time::Duration::from_secs(10), rx.recv());
+        next.await.expect("no watch message arrives").unwrap()
+    }
+
     // 1. Create domain → get_domain returns it.
     #[test]
     fn test_create_and_get_domain() {
@@ -1555,7 +1562,7 @@ mod tests {
 
             let mut last_id = String::new();
             for _ in 0..3 {
-                match rx.recv().await.unwrap() {
+                match next_message(&mut rx).await {
                     WatchMessage::Event(e) => last_id = format_event_id(WATCH_TAG, stream_epoch(0), e.seq),
                     WatchMessage::Gap => panic!("unexpected gap"),
                 }
@@ -1595,7 +1602,7 @@ mod tests {
             }
 
             store.put(b"after", b"v").await.unwrap();
-            match resumed.rx.recv().await.unwrap() {
+            match next_message(&mut resumed.rx).await {
                 WatchMessage::Event(e) => assert_eq!(e.key, b"after"),
                 WatchMessage::Gap => panic!("unexpected gap"),
             }
@@ -1675,7 +1682,7 @@ mod tests {
             let mut rx = started.rx;
 
             store.put(b"only", b"v").await.unwrap();
-            match rx.recv().await.unwrap() {
+            match next_message(&mut rx).await {
                 WatchMessage::Event(e) => {
                     assert_eq!(e.key, b"only");
                     assert!(e.seq > 0, "seq must be assigned even without a resume attempt");
@@ -1699,7 +1706,7 @@ mod tests {
             let started = store.watch_from(None);
             let mut rx = started.rx;
             store.put(b"k", b"v").await.unwrap();
-            let last_id = match rx.recv().await.unwrap() {
+            let last_id = match next_message(&mut rx).await {
                 WatchMessage::Event(e) => {
                     assert!(e.seq > 0, "id must be assigned even with the ring disabled");
                     format_event_id(WATCH_TAG, stream_epoch(0), e.seq)
@@ -1751,7 +1758,7 @@ mod tests {
 
             store_b.put(b"other-domain-key", b"v").await.unwrap();
             store_a.put(b"mine", b"v").await.unwrap();
-            match rx.recv().await.unwrap() {
+            match next_message(&mut rx).await {
                 WatchMessage::Event(e) => {
                     assert_eq!(e.key, b"mine", "domain B's key must never reach domain A's live stream");
                 }

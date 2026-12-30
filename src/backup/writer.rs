@@ -1359,7 +1359,9 @@ mod tests {
                     go.send(()).unwrap();
                 } else if i == 1 {
                     go.send(()).unwrap();
-                    hook.reached.notified().await;
+                    // Upper bound against hanging only.
+                    let reached = compio::time::timeout(std::time::Duration::from_secs(10), hook.reached.notified());
+                    reached.await.expect("the held write never reaches its apply");
                     let job = compio::runtime::spawn({
                         let (control, out, id) = (Arc::clone(&control), out_dir.path().to_path_buf(), id.clone());
                         async move { backup(&control, &out, &id, BackupScope::Kv, false).await }

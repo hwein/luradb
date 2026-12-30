@@ -1054,10 +1054,20 @@ mod tests {
         tune(&mut cfg);
         let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
         let addr = server.http_addr.expect("HTTP listener enabled");
-        tokio::runtime::Runtime::new().unwrap().block_on(client(addr));
         // Returns only after the frontend runtime is gone and the engine
         // thread has run its graceful shutdown and exited.
-        server.shutdown().unwrap();
+        then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client(addr)));
+    }
+
+    /// Runs `client`, then shuts `server` down, and only then passes on a
+    /// panic of `client`: a handle dropped while its thread unwinds aborts
+    /// the process.
+    pub(super) fn then_shutdown<T>(server: ServerHandle, client: impl FnOnce() -> T) -> T {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(client));
+        let stopped = server.shutdown();
+        let out = out.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        stopped.unwrap();
+        out
     }
 
     pub(super) fn get(path: &str) -> String {
@@ -1972,8 +1982,7 @@ mod tests {
         let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
         let addr = server.http_addr.expect("HTTP listener enabled");
         let owners = test_hook::owners(&system_dir, shard);
-        tokio::runtime::Runtime::new().unwrap().block_on(client(addr, owners));
-        server.shutdown().unwrap();
+        then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client(addr, owners)));
     }
 
     /// Waits until `engine` has an SSTable on level 0.
@@ -2158,36 +2167,38 @@ mod tests {
         cfg.multicore.reader_threads = 4;
         let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
         let addr = server.http_addr.expect("HTTP listener enabled");
-        let client = tokio::runtime::Runtime::new().unwrap();
+        then_shutdown(server, || {
+            let client = tokio::runtime::Runtime::new().unwrap();
 
-        let keys = "/store-api/kv/default/keys";
-        assert_eq!(client.block_on(request(addr, &with_body("PUT", &format!("{keys}/parallel-1"), "v"))).0, 200);
-        let held = format!(
-            "GET {keys}?prefix=parallel HTTP/1.1\r\nHost: test\r\n{}: perf-018b-parallel\r\nConnection: close\r\n\r\n",
-            bridge::test_hook::HOLD
-        );
-        let gets: Vec<_> = (0..4).map(|_| client.spawn({
-            let held = held.clone();
-            async move { exchange(addr, &held).await }
-        })).collect();
-        let arrived = gate.arrivals_once(4);
-        assert_eq!(arrived.len(), 4, "the four reads were not in flight at once: {arrived:?}");
-        let threads: std::collections::HashSet<_> = arrived.iter().map(|(_, id)| *id).collect();
-        assert_eq!(threads.len(), 4, "{arrived:?}");
-        assert!(arrived.iter().all(|(name, _)| name.starts_with("luradb-reader")), "{arrived:?}");
+            let keys = "/store-api/kv/default/keys";
+            assert_eq!(client.block_on(request(addr, &with_body("PUT", &format!("{keys}/parallel-1"), "v"))).0, 200);
+            let held = format!(
+                "GET {keys}?prefix=parallel HTTP/1.1\r\nHost: test\r\n{}: perf-018b-parallel\r\nConnection: close\r\n\r\n",
+                bridge::test_hook::HOLD
+            );
+            let gets: Vec<_> = (0..4).map(|_| client.spawn({
+                let held = held.clone();
+                async move { exchange(addr, &held).await }
+            })).collect();
+            let arrived = gate.arrivals_once(4);
+            assert_eq!(arrived.len(), 4, "the four reads were not in flight at once: {arrived:?}");
+            let threads: std::collections::HashSet<_> = arrived.iter().map(|(_, id)| *id).collect();
+            assert_eq!(threads.len(), 4, "{arrived:?}");
+            assert!(arrived.iter().all(|(name, _)| name.starts_with("luradb-reader")), "{arrived:?}");
 
-        let (status, head, _) = client.block_on(exchange(addr, &with_body("PUT", &format!("{keys}/parallel-2"), "w")));
-        assert_eq!((status, thread_of(&head)), (200, "luradb-shard-0"));
+            let (status, head, _) =
+                client.block_on(exchange(addr, &with_body("PUT", &format!("{keys}/parallel-2"), "w")));
+            assert_eq!((status, thread_of(&head)), (200, "luradb-shard-0"));
 
-        gate.release();
-        // Scanned before the hold, so before the second PUT.
-        for get in gets {
-            let (status, head, body) = client.block_on(get).unwrap();
-            assert_eq!(status, 200);
-            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["keys"], json!(["parallel-1"]));
-            assert!(thread_of(&head).starts_with("luradb-reader"), "{head}");
-        }
-        server.shutdown().unwrap();
+            gate.release();
+            // Scanned before the hold, so before the second PUT.
+            for get in gets {
+                let (status, head, body) = client.block_on(get).unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["keys"], json!(["parallel-1"]));
+                assert!(thread_of(&head).starts_with("luradb-reader"), "{head}");
+            }
+        });
     }
 
     /// The data shard of a lower-cased response head, from the bridge's
@@ -2770,7 +2781,7 @@ mod tests {
         let addr = server.http_addr.expect("HTTP listener enabled");
         let delete = |path: &str| format!("DELETE {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
         let backup = with_body("POST", "/store-api/backups", &json!({ "scope": "all" }).to_string());
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let client = async {
             assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k", "clé")).await.0, 200);
             let sql = |statement: &str| with_body("POST", "/store-api/rel/default/sql", &sql_body(statement));
             assert_eq!(request(addr, &sql("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")).await.0, 200);
@@ -2846,8 +2857,8 @@ mod tests {
             test_hook::tick_resources(&system_dir);
             assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k", "v")).await.0, 200);
             assert_eq!(request(addr, &sql("INSERT INTO t VALUES (1, 'clé')")).await.0, 200);
-        });
-        server.shutdown().unwrap();
+        };
+        then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client));
     }
 
     // Test 8: a start on a volume with less free space than the write-ahead

@@ -131,15 +131,15 @@ fn parse_engine(value: Option<&str>) -> Result<Option<Engine>, Box<Response>> {
 /// The request body, or `400` with the reason it is unusable; a body over the
 /// size limit keeps its `413`.
 fn permission_request(body: Result<Json<serde_json::Value>, JsonRejection>) -> Result<SetPermissionRequest, Box<Response>> {
-    let bad_request = |reason: &str| Box::new(err(StatusCode::BAD_REQUEST, &format!("400 Bad Request: {reason}")));
+    let refuse = |reason: &str| Box::new(err(StatusCode::BAD_REQUEST, &bad_request(reason)));
     let Json(value) = body.map_err(|rejection| match rejection.status() {
         StatusCode::PAYLOAD_TOO_LARGE => Box::new(rejection.into_response()),
-        _ => bad_request(&rejection.body_text()),
+        _ => refuse(&rejection.body_text()),
     })?;
     if value.get("store_type").is_some() {
         return Err(Box::new(err(StatusCode::BAD_REQUEST, STORE_TYPE_REFUSED)));
     }
-    serde_json::from_value(value).map_err(|e| bad_request(&e.to_string()))
+    serde_json::from_value(value).map_err(|e| refuse(&e.to_string()))
 }
 
 #[derive(Serialize, ToSchema)]

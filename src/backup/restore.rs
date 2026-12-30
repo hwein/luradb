@@ -797,9 +797,9 @@ async fn apply_auth_perm(value: &Value, control: &ControlPlane, outcome: &mut Re
         }
     };
     let label = format!("{}:{}", perm.username, perm.domain);
-    // The grant as POST …/permissions sets it, after the same checks: the
-    // archive cannot hold a user with both a whole-domain grant and engine
-    // grants afterwards.
+    // The grant as POST …/permissions sets it, with its checks of user and
+    // domain name; the domain need not exist. The archive cannot hold a user
+    // with both a whole-domain grant and engine grants afterwards.
     if !control.user_exists(&perm.username).await {
         outcome.fail(label, USER_NOT_FOUND);
         return;
@@ -1703,6 +1703,27 @@ mod tests {
             }
             let scanned = store.scan_keys(b"").await.unwrap();
             assert_eq!(scanned, [b"abcde".to_vec(), b"b".to_vec()]);
+        })
+    }
+
+    #[test]
+    fn restore_checks_kv_refused_entry_into_another_domain_names_the_target() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(false).await;
+            src.create("shop").await;
+            src.store("shop").await.put(b"m", &[b'm'; 1025]).await.unwrap();
+            let out_dir = tempfile::TempDir::new().unwrap();
+            src.backup(out_dir.path(), "bk_into", BackupScope::KvDomain("shop".to_string()), false).await;
+
+            let dst = instance_with(DomainConfig { max_value_size: 1024, ..DomainConfig::default() }, false).await;
+            let outcome = dst
+                .restore(out_dir.path(), "bk_into", RestoreMode::FailIfExists, Some("shop-restored"), false)
+                .await
+                .unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (0, 1));
+            let refused = "key-value domain 'shop-restored': 413 Payload Too Large: value of 1025 bytes exceeds \
+                           lsm.max_value_size (1024 bytes)";
+            assert_eq!(outcome.errors, [("m".to_string(), refused.to_string())]);
         })
     }
 

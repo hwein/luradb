@@ -344,6 +344,14 @@ impl TestHook {
         self.reached.notify_one();
         self.release.notified().await;
     }
+
+    /// Waits until `task` parks here; panics if it ends instead.
+    pub async fn reached_by<T: std::fmt::Debug>(&self, task: &mut (impl std::future::Future<Output = T> + Unpin)) {
+        tokio::select! {
+            _ = self.reached.notified() => {}
+            ended = task => panic!("the task ended before it parked: {ended:?}"),
+        }
+    }
 }
 
 /// Test-only rendezvous for a synchronous path on a thread of its own: the

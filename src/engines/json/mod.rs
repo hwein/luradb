@@ -93,6 +93,10 @@ pub struct JsonEngine {
     /// Test-only: parks the next `bulk_load` between its reads and its write.
     #[cfg(test)]
     import_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+    /// Test-only: parks a `bulk_load` that found the index definitions
+    /// changed, before it plans its documents again.
+    #[cfg(test)]
+    replan_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
 }
 
 impl JsonEngine {
@@ -179,6 +183,8 @@ impl JsonEngine {
             search_parked: SyncMutex::new(None),
             #[cfg(test)]
             import_parked: SyncMutex::new(None),
+            #[cfg(test)]
+            replan_parked: SyncMutex::new(None),
         }))
     }
 

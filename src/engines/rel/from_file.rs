@@ -992,8 +992,8 @@ mod tests {
     async fn park_import(rel: &Arc<RelEngine>, domain: &'static str, body: Bytes) -> (Arc<TestHook>, Import) {
         let hook = rel.park_next_import();
         let rel = Arc::clone(rel);
-        let import = compio::runtime::spawn(async move { import(&rel, domain, body).await });
-        hook.reached.notified().await;
+        let mut import = compio::runtime::spawn(async move { import(&rel, domain, body).await });
+        hook.reached_by(&mut import).await;
         (hook, import)
     }
 
@@ -1130,8 +1130,8 @@ mod tests {
             let sweep_hook = Arc::new(TestHook::default());
             *rel.sweep_parked.lock() = Some(Arc::clone(&sweep_hook));
             let purger = RelDomainPurger::new(Arc::clone(&rel), 1000);
-            let sweep = compio::runtime::spawn(async move { purger.purge_tick().await });
-            sweep_hook.reached.notified().await;
+            let mut sweep = compio::runtime::spawn(async move { purger.purge_tick().await });
+            sweep_hook.reached_by(&mut sweep).await;
 
             hook.release.notify_one();
             assert_eq!(import.await.unwrap().unwrap().imported, 700);

@@ -241,17 +241,22 @@ impl JsonEngine {
             }
         }
         // Index definitions change without the shards, also while this reads.
-        loop {
-            let current = self.indexes.get_indexes(&dom.name);
-            if current == defs {
-                break;
+        let mut changed = self.indexes.get_indexes(&dom.name) != defs;
+        while changed {
+            defs = self.indexes.get_indexes(&dom.name);
+            #[cfg(test)]
+            {
+                let hook = self.replan_parked.lock().take();
+                if let Some(hook) = hook {
+                    hook.pause().await;
+                }
             }
-            defs = current;
             for doc in &mut docs {
                 coop.tick().await;
                 let stored = self.read_stored(&dom, &doc.key).await?;
                 self.plan_import(&dom, &defs, doc, stored);
             }
+            changed = self.indexes.get_indexes(&dom.name) != defs;
         }
 
         let mut imported = 0;
@@ -776,13 +781,19 @@ mod tests {
         compio::runtime::spawn(async move { json.bulk_load(domain, docs).await })
     }
 
+    /// Puts a new hook into `slot`.
+    fn arm(slot: &parking_lot::Mutex<Option<Arc<TestHook>>>) -> Arc<TestHook> {
+        let hook = Arc::new(TestHook::default());
+        *slot.lock() = Some(Arc::clone(&hook));
+        hook
+    }
+
     /// Starts an import and returns once it is parked between its reads and
     /// its write.
     async fn park_import(json: &Arc<JsonEngine>, domain: &'static str, docs: Docs) -> (Arc<TestHook>, Import) {
-        let hook = Arc::new(TestHook::default());
-        *json.import_parked.lock() = Some(Arc::clone(&hook));
-        let import = start_import(json, domain, docs);
-        hook.reached.notified().await;
+        let hook = arm(&json.import_parked);
+        let mut import = start_import(json, domain, docs);
+        hook.reached_by(&mut import).await;
         (hook, import)
     }
 
@@ -934,19 +945,35 @@ mod tests {
     }
 
     // An index created between the reads and the write of an import covers
-    // every document of it.
+    // every document of it, also one created while the import plans its
+    // documents again for the first; it does so once per change.
     #[test]
     fn import_atomic_json_fills_an_index_created_meanwhile() {
         crate::core::engine_runtime::block_on(async {
             let (json, _dir) = make_engine().await;
-            let docs = (0..300).map(|i| (Some(format!("d{i:03}")), json!({"city": "Lille"}))).collect();
-            let (hook, import) = park_import(&json, "default", docs).await;
+            let docs = (0..300).map(|i| (Some(format!("d{i:03}")), json!({"city": "Lille", "n": i}))).collect();
+            let (hook, mut import) = park_import(&json, "default", docs).await;
             json.create_index("default", "city", IndexFieldType::String).await.unwrap();
             json.put_document("default", "d007", json!({"city": "Nantes"})).await.unwrap();
+            let first = arm(&json.replan_parked);
             hook.release.notify_one();
-            assert_eq!(import.await.unwrap().unwrap().imported, 300);
+            first.reached_by(&mut import).await;
+            json.create_index("default", "n", IndexFieldType::Number).await.unwrap();
+            let second = arm(&json.replan_parked);
+            first.release.notify_one();
+            second.reached_by(&mut import).await;
+            let third = arm(&json.replan_parked);
+            second.release.notify_one();
+            tokio::select! {
+                _ = third.reached.notified() => panic!("planned again without a change"),
+                result = import => assert_eq!(result.unwrap().unwrap().imported, 300),
+            }
+
             assert_eq!(keys_in_city(&json, "Lille").await.len(), 300);
             assert!(keys_in_city(&json, "Nantes").await.is_empty());
+            let prefix = json.get_domain("default").unwrap().system_prefix;
+            let numbers = super::super::index::index_field_prefix(&prefix, "n");
+            assert_eq!(json.engine().scan_keys(&numbers).await.unwrap().len(), 300);
         })
     }
 

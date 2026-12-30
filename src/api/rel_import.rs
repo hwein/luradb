@@ -410,11 +410,11 @@ mod tests {
             let csv = format!("id\n{rows}");
 
             let hook = rel.park_next_import();
-            let request = compio::runtime::spawn({
+            let mut request = compio::runtime::spawn({
                 let (app, csv) = (app.clone(), csv.clone());
                 async move { upload(&app, "default", "name=imported&format=csv&pk=id", csv.as_bytes(), None).await }
             });
-            hook.reached.notified().await;
+            hook.reached_by(&mut request).await;
             assert!(rel.catalog().is_id_reserved(&prefix, 1));
             rel.engine().resources().block_for_test(false, false);
             hook.release.notify_one();

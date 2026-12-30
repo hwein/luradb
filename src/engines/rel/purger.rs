@@ -55,7 +55,9 @@ impl RelDomainPurger {
     /// `ROW:`/`IDX:`/`SEQ:` are all empty, drops the catalog definitions and
     /// then the domain metadata. The emptiness check runs under the engine
     /// write guard, so it sees every committed writer's keys; every later
-    /// writer finds the domain `Deleting` — the finalize needs no guard.
+    /// writer finds the domain `Deleting` — the finalize needs no guard. While
+    /// a table import or `CREATE INDEX` still runs in the domain, it is left
+    /// to a later tick.
     async fn purge_one_deleting(&self, domain: &RelDomain) -> anyhow::Result<()> {
         {
             let _wg = self.engine.write_guard.lock().await;
@@ -82,7 +84,9 @@ impl RelDomainPurger {
                 self.engine.metrics.record_rel_purged_keys(purged);
                 return Ok(());
             }
-            self.engine.catalog.purge_domain_definitions(domain).await?;
+            if !self.engine.catalog.purge_domain_definitions(domain).await? {
+                return Ok(());
+            }
         }
         // Without the guard: a domain delete waits for it, and the finalize
         // may queue behind one.
@@ -109,17 +113,23 @@ impl RelDomainPurger {
     /// Reaps orphaned `ROW:`/`SEQ:`/`IDX:` ranges of one active domain: the
     /// prefix ranges of `table_id`/`index_id`s that were allocated (`≤` the
     /// high-water mark) but are no longer catalog-live (dropped tables/indexes;
-    /// ids are never reused). Candidates are re-derived fresh each
-    /// tick from `high-water mark \ live` and confirmed by a prefix probe, so
-    /// the sweep is crash-trivial and idempotent. Bounded by the per-tick
-    /// delete budget; drained candidates yield cheap empty probes that consume
-    /// none of it, so progress is guaranteed and steady-state ticks are near
-    /// no-ops. No write guard: dropped ids never re-enter `live`, so a
-    /// late writer on a dropped id is harmless and reaped on a later tick.
+    /// ids are never reused). Every id up to the high-water mark is checked
+    /// against the reservations and then the current catalog, and confirmed by
+    /// a prefix probe, so the sweep is crash-trivial and idempotent. Bounded by
+    /// the per-tick delete budget; drained candidates yield cheap empty probes
+    /// that consume none of it, so progress is guaranteed and steady-state
+    /// ticks are near no-ops. No write guard: a dropped id never becomes live
+    /// again, so a late writer on it is harmless and reaped on a later tick.
     async fn sweep_one_active(&self, domain: &RelDomain) -> anyhow::Result<()> {
         let prefix = &domain.system_prefix;
-        let live = self.engine.catalog.live_object_ids(domain);
         let hwm = self.engine.catalog.allocated_id_high_watermark(domain);
+        #[cfg(test)]
+        {
+            let hook = self.engine.sweep_parked.lock().take();
+            if let Some(hook) = hook {
+                hook.pause().await;
+            }
+        }
 
         let mut deleted = 0u64;
         let mut ranges = 0u64;
@@ -127,12 +137,9 @@ impl RelDomainPurger {
             if deleted >= self.batch_size as u64 {
                 break; // rest follows in later ticks
             }
-            if live.contains(id) {
-                continue;
-            }
-            // A reserved index id (in-flight CREATE INDEX) is not an
-            // orphan yet — its backfilled IDX bytes must survive this sweep.
-            if self.engine.catalog.is_id_reserved(prefix, id) {
+            // Reservation first: an id gives it up only once it is live or
+            // will never be, so one found in neither is an orphan.
+            if self.engine.catalog.is_id_reserved(prefix, id) || self.engine.catalog.is_id_live(prefix, id) {
                 continue;
             }
             let (d, r) = self.reap_dropped_id(prefix, id, self.batch_size as u64 - deleted).await?;
@@ -672,6 +679,36 @@ mod tests {
                     .is_empty(),
                 "a reserved index id's IDX bytes must survive the orphan sweep"
             );
+            rel.shutdown().await;
+        })
+    }
+
+    // A deleting domain with a reserved index id is not finalized until the
+    // reservation is gone; a reservation in another domain does not matter.
+    #[test]
+    fn test_purge_waits_for_a_reserved_index_id() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make().await;
+            let mut guards = Vec::new();
+            for domain in ["doomed", "other"] {
+                rel.create_domain(domain).await.unwrap();
+                ok(&rel, domain, "CREATE TABLE t (id INTEGER PRIMARY KEY, city TEXT)").await;
+                let (dom, _, meta) = rel
+                    .catalog()
+                    .create_index_reserve(&rel.domains, domain, "t", "t_city", "city", false)
+                    .await
+                    .unwrap();
+                guards.push(rel.catalog().id_reservation_guard(&dom.system_prefix, meta.index_id));
+            }
+            rel.delete_domain("doomed").await.unwrap();
+            let p = purger(&rel, 100);
+            p.purge_tick().await.unwrap();
+            p.purge_tick().await.unwrap();
+            assert_eq!(rel.get_domain_any("doomed").unwrap().state, RelDomainState::Deleting);
+
+            drop(guards.remove(0));
+            p.purge_tick().await.unwrap();
+            assert!(rel.get_domain_any("doomed").is_none());
             rel.shutdown().await;
         })
     }

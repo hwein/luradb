@@ -342,48 +342,4 @@ mod tests {
             );
         })
     }
-
-    // Regression: bulk_load re-checks the domain state per batch
-    // flush, so no import batch lands after the domain started deleting.
-    #[test]
-    fn test_bulk_flush_aborts_when_domain_deleted_mid_import() {
-        crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let metrics = MetricsStore::new(MetricsConfig::default());
-            let mut json = JsonEngine::bootstrap(&config_for(&dir), metrics).await.unwrap();
-            Arc::get_mut(&mut json).unwrap().bulk_batch_size = 1;
-            json.create_domain("doomed").await.unwrap();
-            let prefix = json.get_domain("doomed").unwrap().system_prefix;
-
-            // Park the import's first batch flush on the write shard of its key.
-            let guard = json.doc_write_locks[JsonEngine::shard("doomed", "a")].lock().await;
-            let loader = compio::runtime::spawn({
-                let json = Arc::clone(&json);
-                async move {
-                    let docs = vec![
-                        (Some("a".to_string()), json!({"n": 1})),
-                        (Some("b".to_string()), json!({"n": 2})),
-                    ];
-                    json.bulk_load("doomed", docs).await
-                }
-            });
-            for _ in 0..5 {
-                tokio::task::yield_now().await;
-            }
-            json.delete_domain("doomed").await.unwrap();
-            drop(guard);
-            assert!(
-                loader.await.unwrap().is_err(),
-                "batch flush must fail once the domain is deleting"
-            );
-
-            let p = purger(&json, 100);
-            p.purge_tick().await.unwrap();
-            assert!(json.domains.get_domain_any("doomed").is_none());
-            assert!(
-                json.engine().scan_keys(&doc_scan_prefix(&prefix)).await.unwrap().is_empty(),
-                "no orphan DOC keys may survive the purge"
-            );
-        })
-    }
 }

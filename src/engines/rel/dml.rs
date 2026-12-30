@@ -235,7 +235,8 @@ impl RelEngine {
     /// One INSERT row's checks and batch ops: NOT NULL/text size
     /// → PK dup → row size → UNIQUE → REFERENCES → cross-engine links → index
     /// entries → row `Put`; `checks` may skip the two link checks. Returns
-    /// the row's PK, for `exec_insert`'s single-row `last_pk`.
+    /// the row's PK, for `exec_insert`'s single-row `last_pk`. On an error
+    /// `seen_pk`, `seen_unique` and `ops` are as before the call.
     pub(super) async fn stage_insert_row(
         &self,
         domain: &str,
@@ -259,7 +260,7 @@ impl RelEngine {
         let row_key = keys::row_key(prefix, schema.table_id, &pk_enc);
         self.guard_key_len(&row_key)?;
 
-        if !seen_pk.insert(pk_enc.clone())
+        if seen_pk.contains(&pk_enc)
             || self.engine.get_with_snapshot(&row_key, snap).await?.into_option().is_some()
         {
             return Err(RelStoreError::DuplicateKey { table: schema.name.clone() });
@@ -273,16 +274,19 @@ impl RelEngine {
             });
         }
 
-        self.check_row_unique(schema, &row.values, prefix, &pk_enc, seen_unique).await?;
+        let unique = self.check_row_unique(schema, &row.values, prefix, &pk_enc, seen_unique).await?;
         if checks == InsertChecks::All {
             self.check_row_references(domain, schema, &row.values, prefix, snap).await?;
             self.check_row_cross_engine_links(domain, schema, &row.values, auth).await?;
         }
 
-        for k in row_index_keys(schema, &row.values, prefix, &pk_enc) {
-            self.guard_key_len(&k)?;
-            ops.push(BatchOp::Put { key: k, value: Vec::new() });
+        let index_keys = row_index_keys(schema, &row.values, prefix, &pk_enc);
+        for k in &index_keys {
+            self.guard_key_len(k)?;
         }
+        seen_pk.insert(pk_enc);
+        seen_unique.extend(unique);
+        ops.extend(index_keys.into_iter().map(|key| BatchOp::Put { key, value: Vec::new() }));
         ops.push(BatchOp::Put { key: row_key, value: row_bytes });
         Ok(pk_v)
     }
@@ -389,7 +393,8 @@ impl RelEngine {
             let new_v = new.get(&col.col_id).unwrap_or(&ScalarValue::Null);
             if ix.unique {
                 if let Some(val_enc) = encode_sortable(new_v) {
-                    self.check_unique(prefix, ix, &val_enc, pk_enc, seen_unique).await?;
+                    let value = self.check_unique(prefix, ix, val_enc, pk_enc, seen_unique).await?;
+                    seen_unique.insert(value);
                 }
             }
             if let Some(oe) = old.get(&col.col_id).and_then(encode_sortable) {
@@ -511,46 +516,51 @@ impl RelEngine {
         Ok(())
     }
 
+    /// Checks the row's value on every unique index and returns those values
+    /// for the caller to add to `seen`.
     async fn check_row_unique(
         &self,
         schema: &TableSchema,
         values: &HashMap<u16, ScalarValue>,
         prefix: &[u8],
         pk_enc: &[u8],
-        seen: &mut HashSet<(u32, Vec<u8>)>,
-    ) -> Result<(), RelStoreError> {
+        seen: &HashSet<(u32, Vec<u8>)>,
+    ) -> Result<Vec<(u32, Vec<u8>)>, RelStoreError> {
+        let mut unique = Vec::new();
         for ix in schema.indexes.iter().filter(|ix| ix.unique) {
             let Some(col) = schema.columns.iter().find(|c| c.name == ix.column) else {
                 continue;
             };
             if let Some(val_enc) = values.get(&col.col_id).and_then(encode_sortable) {
-                self.check_unique(prefix, ix, &val_enc, pk_enc, seen).await?;
+                unique.push(self.check_unique(prefix, ix, val_enc, pk_enc, seen).await?);
             }
         }
-        Ok(())
+        Ok(unique)
     }
 
     /// A non-NULL value on a unique index must not exist under a different PK,
-    /// nor be duplicated within this statement.
+    /// nor be duplicated within this statement, whose earlier values are in
+    /// `seen`. Returns the entry to add there.
     async fn check_unique(
         &self,
         prefix: &[u8],
         ix: &super::catalog::IndexMeta,
-        val_enc: &[u8],
+        val_enc: Vec<u8>,
         pk_enc: &[u8],
-        seen: &mut HashSet<(u32, Vec<u8>)>,
-    ) -> Result<(), RelStoreError> {
-        let scan = keys::index_value_prefix(prefix, ix.index_id, val_enc);
-        let our = keys::index_key(prefix, ix.index_id, val_enc, pk_enc);
+        seen: &HashSet<(u32, Vec<u8>)>,
+    ) -> Result<(u32, Vec<u8>), RelStoreError> {
+        let scan = keys::index_value_prefix(prefix, ix.index_id, &val_enc);
+        let our = keys::index_key(prefix, ix.index_id, &val_enc, pk_enc);
         for k in self.engine.scan_keys(&scan).await? {
             if k != our {
                 return Err(RelStoreError::UniqueViolation { index: ix.name.clone() });
             }
         }
-        if !seen.insert((ix.index_id, val_enc.to_vec())) {
+        let value = (ix.index_id, val_enc);
+        if seen.contains(&value) {
             return Err(RelStoreError::UniqueViolation { index: ix.name.clone() });
         }
-        Ok(())
+        Ok(value)
     }
 
     async fn check_row_references(
@@ -1635,6 +1645,66 @@ mod tests {
             ok(&rel3, "CREATE TABLE t (k TEXT PRIMARY KEY)").await;
             let huge = "y".repeat(300); // ROW key > max_key_length (256)
             assert!(matches!(err(&rel3, &format!("INSERT INTO t VALUES ('{huge}')"), &[]).await, RelStoreError::KeyTooLong { .. }));
+        })
+    }
+
+    // A row whose key for the second index is too long leaves no batch
+    // operation and neither its primary key nor its UNIQUE value behind; an
+    // accepted row leaves all three.
+    #[test]
+    fn import_failed_row_leaves_nothing_staged() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE, s TEXT)").await;
+            ok(&rel, "CREATE INDEX t_s ON t (s)").await;
+            let (prefix, schema) = table_of(&rel, "t");
+            let snapshot = rel.engine().snapshot().await;
+            let row = |id: i64, u: i64, s: &str| {
+                let values = [ScalarValue::Integer(id), ScalarValue::Integer(u), ScalarValue::Text(s.to_string())];
+                RowPlan::new(values_by_col_id(&schema, &values))
+            };
+            let (mut seen_pk, mut seen_unique, mut ops) = (HashSet::new(), HashSet::new(), Vec::new());
+            macro_rules! stage {
+                ($row:expr) => {
+                    rel.stage_insert_row(
+                        "default",
+                        &schema,
+                        &prefix,
+                        &$row,
+                        snapshot.snapshot(),
+                        &mut seen_pk,
+                        &mut seen_unique,
+                        &mut ops,
+                        LinkAuth::full(),
+                        InsertChecks::All,
+                    )
+                    .await
+                };
+            }
+
+            let e = stage!(row(1, 7, &"x".repeat(300))).unwrap_err();
+            assert!(matches!(e, RelStoreError::KeyTooLong { .. }), "got: {e}");
+            assert_eq!(ops.len(), 0, "the entry of the first index is not kept");
+            assert_eq!(stage!(row(1, 7, "short")).unwrap(), ScalarValue::Integer(1));
+            assert_eq!(ops.len(), 3, "two index entries and the row");
+
+            let e = stage!(row(1, 8, "same key")).unwrap_err();
+            assert!(matches!(e, RelStoreError::DuplicateKey { .. }), "got: {e}");
+            let e = stage!(row(2, 7, "same value")).unwrap_err();
+            assert!(matches!(e, RelStoreError::UniqueViolation { .. }), "got: {e}");
+            assert_eq!(ops.len(), 3);
+        })
+    }
+
+    // One UPDATE cannot give two rows the same value of a UNIQUE column.
+    #[test]
+    fn test_update_unique_violation_within_the_statement() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, u INTEGER UNIQUE)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 5), (2, 6)").await;
+            let e = err(&rel, "UPDATE t SET u = 7", &[]).await;
+            assert!(matches!(e, RelStoreError::UniqueViolation { .. }), "got: {e}");
         })
     }
 

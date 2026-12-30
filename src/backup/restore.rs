@@ -467,8 +467,8 @@ async fn wait_for_purge(name: &str, timeout: Duration, is_gone: impl Fn() -> boo
 /// are already prepared, so `kv-domain`/`json-domain`/`manifest`/`checksum`
 /// lines are no-ops here. KV writes are throttled individually (a pause
 /// every `scan_batch_size` entries); JSON documents are grouped into
-/// per-domain batches and imported via [`JsonEngine::bulk_load`] (its
-/// index entries are maintained synchronously, like `load_batch`), flushed
+/// per-domain batches and imported via [`JsonEngine::bulk_load`], one atomic
+/// write per batch with its index entries, flushed
 /// on a domain change, a full batch, or end of stream. Relational rows are
 /// grouped the same way per table; relational tables, views and
 /// AUTOINCREMENT marks apply one by one.

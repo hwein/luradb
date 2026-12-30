@@ -14,6 +14,9 @@ All notable changes to LuraDB are documented in this file.
 - With CORS enabled, browser clients can read the Retry-After header of 429, 503 and 507 responses.
 - **BREAKING** API: `POST /store-api/json/{domain}/reindex` answers 400 for a body with a key other than `field` and for a JSON array; `{}` or no body still re-indexes every index of the domain.
 - **BREAKING** API: the status of a finished re-index task is kept until 20 newer ones of its JSON domain have finished; after that, and once the domain's JSON data is deleted or replaced by a restore, its task id answers 404.
+- **BREAKING** API: `POST /store-api/json/{domain}/bulk` stores the documents of a request in one step, all or none; a failed request no longer leaves a part of them stored.
+- **BREAKING** API: `POST /store-api/rel/{domain}/tables/from-file` creates the table and its rows in one step, all or none; a failed request no longer leaves a partly filled table.
+- **BREAKING** API: `POST /store-api/rel/{domain}/tables/from-file` no longer rejects a valid row as a duplicate after a failed row with the same primary key.
 
 ### Security
 

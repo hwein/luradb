@@ -67,7 +67,7 @@ pub enum IndexFieldType {
     Boolean,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexDefinition {
     pub field: String,
     pub field_type: IndexFieldType,

@@ -6,18 +6,20 @@ use super::document::{
     reject_reserved_fields, validate_document_key, Document, StoredDocument,
 };
 use super::error::JsonStoreError;
-use super::JsonEngine;
+use super::{IndexDefinition, JsonDomain, JsonEngine};
 use crate::core::coop::{self, YieldEvery};
 use crate::engines::lsm::engine::BatchOp;
 use crate::engines::lsm::reader::Snapshot;
 use crate::metrics::EngineKind;
 use futures::Stream;
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Documents or document keys processed between two yields.
 const DOC_LOOP_YIELD_INTERVAL: u32 = 4096;
+/// Stored documents an import reads between two yields.
+const IMPORT_YIELD_INTERVAL: u32 = 100;
 
 #[derive(Debug, Default)]
 pub struct BulkLoadResult {
@@ -25,6 +27,30 @@ pub struct BulkLoadResult {
     pub failed: u64,
     /// `(document key or "line N", error message)` per failed document.
     pub errors: Vec<(String, String)>,
+}
+
+/// One document key of an import.
+struct ImportDoc {
+    key: String,
+    /// The lines with this key, `(line, content)` in input order.
+    lines: Vec<(usize, Value)>,
+    /// The [`stored_state`] that `plan` follows.
+    base: Option<(u64, u64)>,
+    plan: ImportPlan,
+}
+
+/// What an import does to one document key.
+#[derive(Default)]
+struct ImportPlan {
+    ops: Vec<BatchOp>,
+    imported: u64,
+    /// `(line, error message)` per failed line.
+    errors: Vec<(usize, String)>,
+}
+
+/// Generation and version of a stored document; every write changes them.
+fn stored_state(stored: &Option<StoredDocument>) -> Option<(u64, u64)> {
+    stored.as_ref().map(|o| (o.generation, o.version))
 }
 
 /// Parses one NDJSON line: extracts `_key` (optional), strips `_version`
@@ -92,123 +118,151 @@ pub fn document_to_ndjson_line(doc: &Document) -> String {
 }
 
 impl JsonEngine {
-    /// Reads, versions and writes one import batch entirely under the write
-    /// shards of its own keys, so the read→write cycle cannot race put/delete
-    /// and no batch lands after the purger finalized the domain — the purger
-    /// holds every shard.
-    async fn load_batch(
+    /// Plans the lines of `doc` on top of `stored`, one version per line that
+    /// fits; only the content of the last such line gets written and indexed.
+    fn plan_import(
         &self,
-        domain: &str,
-        batch: Vec<(String, Value)>,
-        result: &mut BulkLoadResult,
-    ) -> Result<(), JsonStoreError> {
-        let shards = batch.iter().map(|(key, _)| Self::shard(domain, key)).collect();
-        let _guards = self.lock_shards(shards).await;
-        let dom = self.domains.require_active(domain)?;
-        let mut ops: Vec<BatchOp> = Vec::new();
-        for (key, content) in batch {
-            if let Err(e) = reject_reserved_fields(&content) {
-                result.failed += 1;
-                result.errors.push((key, e.to_string()));
-                continue;
-            }
-            let old = self.read_stored(&dom, &key).await?;
-            let (generation, version) = match &old {
-                Some(o) => (o.generation, o.version + 1),
-                None => (new_generation(), 1),
-            };
-            let stored = StoredDocument { version, generation, content };
-            let payload = match serde_json::to_vec(&stored) {
-                Ok(p) => p,
-                Err(e) => {
-                    result.failed += 1;
-                    result.errors.push((key, format!("serialization error: {e}")));
+        dom: &JsonDomain,
+        defs: &[IndexDefinition],
+        doc: &mut ImportDoc,
+        stored: Option<StoredDocument>,
+    ) {
+        doc.base = stored_state(&stored);
+        doc.plan = ImportPlan::default();
+        let (generation, mut version) = doc.base.unwrap_or_else(|| (new_generation(), 0));
+        let mut last = None;
+        for (line, content) in &doc.lines {
+            let next = StoredDocument { version: version + 1, generation, content };
+            let error = match serde_json::to_vec(&next) {
+                Ok(payload) if payload.len() <= self.max_value_size => {
+                    version = next.version;
+                    doc.plan.imported += 1;
+                    last = Some((content, payload));
                     continue;
                 }
+                Ok(payload) => JsonStoreError::PayloadTooLarge { size: payload.len(), max: self.max_value_size },
+                Err(e) => JsonStoreError::SerializationError(e),
             };
-            if payload.len() > self.max_value_size {
-                result.failed += 1;
-                result.errors.push((
-                    key,
-                    format!(
-                        "payload of {} bytes exceeds maximum of {} bytes",
-                        payload.len(),
-                        self.max_value_size
-                    ),
-                ));
-                continue;
-            }
-            let new_keys = self.index_entry_keys(&dom, &key, &stored.content);
-            let old_keys = old
-                .as_ref()
-                .map(|o| self.index_entry_keys(&dom, &key, &o.content))
-                .unwrap_or_default();
-            for stale in old_keys.difference(&new_keys) {
-                ops.push(BatchOp::Delete { key: stale.clone() });
-            }
-            ops.push(BatchOp::Put {
-                key: doc_key(&dom.system_prefix, &key),
-                value: payload,
-            });
-            for idx_key in new_keys {
-                ops.push(BatchOp::Put { key: idx_key, value: Vec::new() });
-            }
-            result.imported += 1;
+            doc.plan.errors.push((*line, error.to_string()));
         }
-        if !ops.is_empty() {
-            self.engine.write_batch(ops).await?;
-        }
-        Ok(())
+        let Some((content, payload)) = last else { return };
+        let new_keys = self.index_entry_keys_by(defs, dom, &doc.key, content);
+        let old_keys = stored
+            .map(|o| self.index_entry_keys_by(defs, dom, &doc.key, &o.content))
+            .unwrap_or_default();
+        let ops = &mut doc.plan.ops;
+        ops.extend(old_keys.difference(&new_keys).cloned().map(|key| BatchOp::Delete { key }));
+        ops.push(BatchOp::Put { key: doc_key(&dom.system_prefix, &doc.key), value: payload });
+        ops.extend(new_keys.into_iter().map(|key| BatchOp::Put { key, value: Vec::new() }));
     }
 
-    /// Imports documents in atomic batches of `bulk_batch_size`. Per-document
-    /// errors are recorded and skipped; engine/storage errors abort the call
-    /// (already flushed batches stay imported). The shards are held per batch,
-    /// not across the whole import, so single-document writers are not
-    /// starved by large imports.
+    /// Imports documents in one atomic write: an error of the call never
+    /// leaves a part of them stored. Per-document errors are recorded and
+    /// skipped.
+    ///
+    /// The documents are read and planned without a lock; the write shards
+    /// of all keys are held for [`Self::write_import`] alone, so an import
+    /// does not keep single-document writers waiting while it reads.
     pub async fn bulk_load(
         &self,
         domain: &str,
         documents: Vec<(Option<String>, Value)>,
     ) -> Result<BulkLoadResult, JsonStoreError> {
         let start = std::time::Instant::now();
-        self.domains.require_active(domain)?;
-        let mut result = BulkLoadResult::default();
+        let dom = self.domains.require_active(domain)?;
+        let mut errors = Vec::new();
+        let mut failed_lines: Vec<(usize, String, String)> = Vec::new();
 
-        // Pre-validate keys and split into batches. A repeated key must not
-        // share a batch (one timestamp per batch would make the apply order
-        // ambiguous) — it starts a new one.
-        let mut batches: Vec<Vec<(String, Value)>> = Vec::new();
-        let mut batch: Vec<(String, Value)> = Vec::new();
-        let mut keys_in_batch: HashSet<String> = HashSet::new();
+        let mut docs: Vec<ImportDoc> = Vec::new();
+        let mut positions: HashMap<String, usize> = HashMap::new();
         let mut coop = YieldEvery::new(DOC_LOOP_YIELD_INTERVAL);
-        for (maybe_key, content) in documents {
+        for (line, (maybe_key, content)) in documents.into_iter().enumerate() {
             coop.tick().await;
             let key = maybe_key.unwrap_or_else(generate_uuid_v4);
             if let Err(e) = validate_document_key(&key, self.max_document_key_length) {
-                result.failed += 1;
-                result.errors.push((key, e.to_string()));
+                errors.push((key, e.to_string()));
                 continue;
             }
-            if keys_in_batch.contains(&key) || batch.len() >= self.bulk_batch_size {
-                batches.push(std::mem::take(&mut batch));
-                keys_in_batch.clear();
+            if let Err(e) = reject_reserved_fields(&content) {
+                failed_lines.push((line, key, e.to_string()));
+                continue;
             }
-            keys_in_batch.insert(key.clone());
-            batch.push((key, content));
-        }
-        if !batch.is_empty() {
-            batches.push(batch);
+            let position = *positions.entry(key.clone()).or_insert(docs.len());
+            if position == docs.len() {
+                docs.push(ImportDoc { key, lines: Vec::new(), base: None, plan: ImportPlan::default() });
+            }
+            docs[position].lines.push((line, content));
         }
 
-        // One yield per batch — the batch itself is bounded by `bulk_batch_size`.
-        let mut coop = YieldEvery::new(1);
-        for batch in batches {
+        let defs = self.indexes.get_indexes(&dom.name);
+        let mut coop = YieldEvery::new(IMPORT_YIELD_INTERVAL);
+        for doc in &mut docs {
             coop.tick().await;
-            self.load_batch(domain, batch, &mut result).await?;
+            let stored = self.read_stored(&dom, &doc.key).await?;
+            self.plan_import(&dom, &defs, doc, stored);
         }
+        #[cfg(test)]
+        {
+            let hook = self.import_parked.lock().take();
+            if let Some(hook) = hook {
+                hook.pause().await;
+            }
+        }
+        let imported = self.write_import(domain, docs, defs, &mut failed_lines).await?;
+
+        failed_lines.sort_unstable_by_key(|(line, ..)| *line);
+        errors.extend(failed_lines.into_iter().map(|(_, key, message)| (key, message)));
         self.metrics.record_engine_write(EngineKind::Json, start.elapsed().as_micros() as u64);
-        Ok(result)
+        Ok(BulkLoadResult { imported, failed: errors.len() as u64, errors })
+    }
+
+    /// Writes planned documents as one batch under the write shards of all
+    /// their keys, so no other write of them and no purge of the domain comes
+    /// in between. Plans a document again if it changed since it was read,
+    /// and every document if the index definitions are no longer `defs`.
+    /// Adds the failed lines to `failed` and returns the number of imported
+    /// ones.
+    async fn write_import(
+        &self,
+        domain: &str,
+        mut docs: Vec<ImportDoc>,
+        mut defs: Vec<IndexDefinition>,
+        failed: &mut Vec<(usize, String, String)>,
+    ) -> Result<u64, JsonStoreError> {
+        let shards = docs.iter().map(|doc| Self::shard(domain, &doc.key)).collect();
+        let _guards = self.lock_shards(shards).await;
+        let dom = self.domains.require_active(domain)?;
+        let mut coop = YieldEvery::new(IMPORT_YIELD_INTERVAL);
+        for doc in &mut docs {
+            coop.tick().await;
+            let stored = self.read_stored(&dom, &doc.key).await?;
+            if stored_state(&stored) != doc.base {
+                self.plan_import(&dom, &defs, doc, stored);
+            }
+        }
+        // Index definitions change without the shards, also while this reads.
+        loop {
+            let current = self.indexes.get_indexes(&dom.name);
+            if current == defs {
+                break;
+            }
+            defs = current;
+            for doc in &mut docs {
+                coop.tick().await;
+                let stored = self.read_stored(&dom, &doc.key).await?;
+                self.plan_import(&dom, &defs, doc, stored);
+            }
+        }
+
+        let mut imported = 0;
+        let mut ops: Vec<BatchOp> = Vec::new();
+        for ImportDoc { key, plan, .. } in docs {
+            imported += plan.imported;
+            ops.extend(plan.ops);
+            failed.extend(plan.errors.into_iter().map(|(line, message)| (line, key.clone(), message)));
+        }
+        self.engine.write_batch(ops).await?;
+        Ok(imported)
     }
 
     /// NDJSON convenience wrapper around [`JsonEngine::bulk_load`]. Unparseable
@@ -309,11 +363,13 @@ mod tests {
     use super::super::{IndexFieldType, JsonEngine};
     use super::*;
     use crate::config::JsonStoreConfig;
+    use crate::control::resources::WriteBlocked;
+    use crate::engines::lsm::engine::TestHook;
     use futures::StreamExt;
     use serde_json::json;
     use std::sync::Arc;
 
-    async fn make_engine_with_batch(batch: usize) -> (Arc<JsonEngine>, tempfile::TempDir) {
+    async fn make_engine() -> (Arc<JsonEngine>, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         let config = JsonStoreConfig {
             wal_path: dir.path().join("json.wal").to_string_lossy().into_owned(),
@@ -322,18 +378,17 @@ mod tests {
             ..JsonStoreConfig::default()
         };
         let metrics = crate::metrics::MetricsStore::new(crate::metrics::MetricsConfig::default());
-        let mut engine = JsonEngine::bootstrap(&config, metrics).await.unwrap();
-        Arc::get_mut(&mut engine).unwrap().bulk_batch_size = batch;
+        let engine = JsonEngine::bootstrap(&config, metrics).await.unwrap();
         (engine, dir)
     }
 
     // A 10 000-line NDJSON import hands the
-    // thread back between its batches — parsing runs off the engine thread
+    // thread back while it reads the stored documents — parsing runs off the engine thread
     // entirely — so a `get_document` on another domain answers first.
     #[test]
     fn test_bulk_load_ndjson_interleaves_with_get_document() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(500).await;
+            let (json, _dir) = make_engine().await;
             json.create_domain("other").await.unwrap();
             json.put_document("other", "small", json!({"n": 1})).await.unwrap();
             let ndjson: String =
@@ -356,11 +411,11 @@ mod tests {
         })
     }
 
-    // 1. Bulk load across batch boundaries → every doc retrievable.
+    // 1. Bulk load → every doc retrievable.
     #[test]
     fn test_bulk_load_basic() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(2).await;
+            let (json, _dir) = make_engine().await;
             let docs = (0..5)
                 .map(|i| (Some(format!("d{i}")), json!({"n": i})))
                 .collect();
@@ -378,7 +433,7 @@ mod tests {
     #[test]
     fn test_bulk_load_with_index() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             json.create_index("default", "city", IndexFieldType::String).await.unwrap();
             let docs = vec![
                 (Some("a".to_string()), json!({"city": "Essen"})),
@@ -402,7 +457,7 @@ mod tests {
     #[test]
     fn test_bulk_load_continues_on_error() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             let docs = vec![
                 (Some("ok-1".to_string()), json!({"n": 1})),
                 (Some("bad:key".to_string()), json!({"n": 2})),
@@ -418,11 +473,11 @@ mod tests {
     }
 
     // 4. Existing keys are updated with incremented versions — also when the
-    //    same key repeats within one bulk call (forces an early batch flush).
+    //    same key repeats within one bulk call.
     #[test]
     fn test_bulk_load_updates_versions() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             json.put_document("default", "k", json!({"v": "pre"})).await.unwrap();
             let docs = vec![
                 (Some("k".to_string()), json!({"v": "first"})),
@@ -440,7 +495,7 @@ mod tests {
     #[test]
     fn test_bulk_export() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             for i in 0..4 {
                 json.put_document("default", &format!("e{i}"), json!({"n": i})).await.unwrap();
             }
@@ -460,7 +515,7 @@ mod tests {
     #[test]
     fn test_export_with_snapshot_hides_later_writes() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             json.put_document("default", "d1", json!({"n": 1})).await.unwrap();
             let snap = json.engine().snapshot().await;
 
@@ -491,7 +546,7 @@ mod tests {
     #[test]
     fn test_export_with_snapshot_sees_doc_deleted_after_snapshot() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             json.put_document("default", "gone", json!({"n": 1})).await.unwrap();
             let snap = json.engine().snapshot().await;
             json.delete_document("default", "gone").await.unwrap();
@@ -525,7 +580,7 @@ mod tests {
             assert!(parse_ndjson_line("not json").is_err());
             assert!(parse_ndjson_line(r#"[1, 2]"#).is_err());
 
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             json.bulk_load_ndjson("default", "{\"city\": \"Lyon\"}\n".to_string()).await.unwrap();
             let stream = json.bulk_export("default").await.unwrap();
             let docs: Vec<Document> = stream.collect().await;
@@ -541,7 +596,7 @@ mod tests {
     #[test]
     fn test_ndjson_roundtrip() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             let ndjson = concat!(
                 "{\"_key\": \"r1\", \"city\": \"Essen\", \"n\": 1}\n",
                 "{\"_key\": \"r2\", \"city\": \"Berlin\", \"n\": 2}\n",
@@ -573,7 +628,7 @@ mod tests {
     #[test]
     fn test_bulk_load_rejects_leftover_reserved_field() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             let ndjson = concat!(
                 "{\"_key\":\"a\",\"_content\":1,\"x\":2}\n",
                 "{\"_key\":\"b\",\"city\":\"Lyon\"}\n",
@@ -598,7 +653,7 @@ mod tests {
     #[test]
     fn test_bulk_load_skips_overlong_key() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             let long_key = "k".repeat(250); // 250 + 21 bytes overhead > LSM limit 256
             let docs = vec![
                 (Some("ok-1".to_string()), json!({"n": 1})),
@@ -620,7 +675,7 @@ mod tests {
     #[test]
     fn test_bulk_load_serialized_with_put() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             json.create_index("default", "city", IndexFieldType::String).await.unwrap();
             json.put_document("default", "k", json!({"city": "Essen"})).await.unwrap();
 
@@ -654,13 +709,13 @@ mod tests {
         })
     }
 
-    // 11. Deadlock probe: two concurrent batches over the same
+    // 11. Deadlock probe: two concurrent imports over the same
     //     keys in opposite order finish — the ascending shard acquisition is
     //     the proof object; a naive per-key order would deadlock here.
     #[test]
     fn test_concurrent_bulk_loads_with_opposite_key_order() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(100).await;
+            let (json, _dir) = make_engine().await;
             let keys: Vec<String> = (0..8).map(|i| format!("k{i}")).collect();
             let forward: Vec<_> = keys.iter().map(|k| (Some(k.clone()), json!({"v": "f"}))).collect();
             let backward: Vec<_> =
@@ -687,12 +742,11 @@ mod tests {
 
     // Test 6: bulk_load with N documents increments json.write_ops by
     // exactly 1, not N, with exactly one latency sample -- proof of the
-    // "one call = one op" rule, regardless of how many batches the import
-    // splits into internally.
+    // "one call = one op" rule.
     #[test]
     fn test_bulk_load_counts_as_one_write_op() {
         crate::core::engine_runtime::block_on(async {
-            let (json, _dir) = make_engine_with_batch(2).await; // small batch: several internal flushes
+            let (json, _dir) = make_engine().await;
             let docs = (0..7)
                 .map(|i| (Some(format!("d{i}")), json!({"n": i})))
                 .collect();
@@ -704,8 +758,254 @@ mod tests {
             let m = json.metrics.engine_metrics();
             assert_eq!(
                 m[EngineKind::Json as usize].write_ops, 1,
-                "one call, one op -- not one per document or batch"
+                "one call, one op -- not one per document"
             );
+        })
+    }
+
+    type Docs = Vec<(Option<String>, Value)>;
+    type Import = compio::runtime::JoinHandle<Result<BulkLoadResult, JsonStoreError>>;
+
+    /// `n` documents under the keys `d000`, `d001`, ...
+    fn numbered(n: usize) -> Docs {
+        (0..n).map(|i| (Some(format!("d{i:03}")), json!({"n": i}))).collect()
+    }
+
+    fn start_import(json: &Arc<JsonEngine>, domain: &'static str, docs: Docs) -> Import {
+        let json = Arc::clone(json);
+        compio::runtime::spawn(async move { json.bulk_load(domain, docs).await })
+    }
+
+    /// Starts an import and returns once it is parked between its reads and
+    /// its write.
+    async fn park_import(json: &Arc<JsonEngine>, domain: &'static str, docs: Docs) -> (Arc<TestHook>, Import) {
+        let hook = Arc::new(TestHook::default());
+        *json.import_parked.lock() = Some(Arc::clone(&hook));
+        let import = start_import(json, domain, docs);
+        hook.reached.notified().await;
+        (hook, import)
+    }
+
+    /// The keys of the documents in `default` whose `city` is `value`.
+    async fn keys_in_city(json: &JsonEngine, value: &str) -> Vec<String> {
+        let query = super::super::SearchQuery {
+            filters: std::collections::HashMap::from([(
+                "city".to_string(),
+                super::super::FilterCondition::Eq(json!(value)),
+            )]),
+            limit: 1000,
+            ..Default::default()
+        };
+        let found = json.search_documents("default", query).await.unwrap();
+        found.documents.into_iter().map(|d| d.key).collect()
+    }
+
+    // A reader running between the yields of an import sees none of its
+    // documents or all of them.
+    #[test]
+    fn import_atomic_json_readers_see_none_or_all_documents() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let import = start_import(&json, "default", numbered(1000));
+            let (mut counts, mut polls) = (Vec::new(), 0);
+            while !import.is_finished() {
+                counts.push(json.count_documents("default").await.unwrap());
+                counts.dedup();
+                polls += 1;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(import.await.unwrap().unwrap().imported, 1000);
+            assert!(polls > 5, "the import yields");
+            assert!(counts.iter().all(|count| [0, 1000].contains(count)), "{counts:?}");
+            assert_eq!(json.count_documents("default").await.unwrap(), 1000);
+        })
+    }
+
+    // An unreadable stored document under one of the keys fails the import;
+    // no other document is stored.
+    #[test]
+    fn import_atomic_json_unreadable_document_stores_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let prefix = json.get_domain("default").unwrap().system_prefix;
+            let unreadable = doc_key(&prefix, "d149");
+            json.engine().put(&unreadable, b"not a document").await.unwrap();
+
+            let err = json.bulk_load("default", numbered(300)).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::SerializationError(_)), "got: {err}");
+            assert_eq!(json.engine().scan_keys(&doc_scan_prefix(&prefix)).await.unwrap(), [unreadable]);
+        })
+    }
+
+    // Writes refused at the write step: nothing is stored, and the same
+    // import then creates every document.
+    #[test]
+    fn import_atomic_json_refused_write_stores_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let (hook, import) = park_import(&json, "default", numbered(300)).await;
+            json.engine().resources().block_for_test(false, false);
+            hook.release.notify_one();
+            match import.await.unwrap() {
+                Err(JsonStoreError::StorageError(e)) => assert!(WriteBlocked::in_chain(&e).is_some(), "got: {e}"),
+                other => panic!("the write must be refused, got: {other:?}"),
+            }
+            assert_eq!(json.count_documents("default").await.unwrap(), 0);
+
+            json.engine().resources().unblock_for_test();
+            assert_eq!(json.bulk_load("default", numbered(300)).await.unwrap().imported, 300);
+            assert_eq!(json.get_document("default", "d000").await.unwrap().unwrap().version, 1);
+        })
+    }
+
+    // A key repeated in one import counts and versions every line, but only
+    // the last content is ever visible or indexed.
+    #[test]
+    fn import_atomic_json_repeated_key_shows_its_last_line_only() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            json.put_document("default", "k", json!({"city": "Lyon"})).await.unwrap();
+            let mut docs = numbered(300);
+            docs[0] = (Some("k".to_string()), json!({"city": "Nantes"}));
+            docs[249] = (Some("k".to_string()), json!({"city": "Lille"}));
+
+            let import = start_import(&json, "default", docs);
+            let (mut versions, mut polls) = (Vec::new(), 0);
+            while !import.is_finished() {
+                versions.push(json.get_document("default", "k").await.unwrap().unwrap().version);
+                versions.dedup();
+                polls += 1;
+                tokio::task::yield_now().await;
+            }
+            let result = import.await.unwrap().unwrap();
+            assert_eq!((result.imported, result.failed), (300, 0));
+            assert!(polls > 2, "the import yields");
+            assert!(versions.iter().all(|version| [1, 3].contains(version)), "{versions:?}");
+
+            let doc = json.get_document("default", "k").await.unwrap().unwrap();
+            assert_eq!((doc.version, doc.content), (3, json!({"city": "Lille"})));
+            assert_eq!(keys_in_city(&json, "Lille").await, ["k"]);
+            assert!(keys_in_city(&json, "Nantes").await.is_empty());
+            assert!(keys_in_city(&json, "Lyon").await.is_empty());
+        })
+    }
+
+    // A document written between the reads and the write of an import counts
+    // as its predecessor: version and index entries follow from it.
+    #[test]
+    fn import_atomic_json_builds_on_a_document_written_meanwhile() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let docs = (0..300).map(|i| (Some(format!("d{i:03}")), json!({"city": "Lille"}))).collect();
+            let (hook, import) = park_import(&json, "default", docs).await;
+            let written = json.put_document("default", "d000", json!({"city": "Nantes"})).await.unwrap();
+            hook.release.notify_one();
+            assert_eq!(import.await.unwrap().unwrap().imported, 300);
+
+            let doc = json.get_document("default", "d000").await.unwrap().unwrap();
+            assert_eq!((doc.version, doc.generation), (2, written.generation));
+            assert_eq!(doc.content, json!({"city": "Lille"}));
+            assert!(keys_in_city(&json, "Nantes").await.is_empty());
+            assert_eq!(keys_in_city(&json, "Lille").await.len(), 300);
+        })
+    }
+
+    // A domain deleted between the reads and the write of an import gets
+    // none of its documents.
+    #[test]
+    fn import_atomic_json_into_a_deleted_domain_stores_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_domain("doomed").await.unwrap();
+            let prefix = json.get_domain("doomed").unwrap().system_prefix;
+            let (hook, import) = park_import(&json, "doomed", numbered(300)).await;
+            json.delete_domain("doomed").await.unwrap();
+            hook.release.notify_one();
+            let err = import.await.unwrap().unwrap_err();
+            assert!(matches!(err, JsonStoreError::DomainDeleting(_)), "got: {err}");
+
+            let purger = super::super::JsonDomainPurger::new(Arc::clone(&json), 100);
+            purger.purge_tick().await.unwrap();
+            assert!(json.get_domain_any("doomed").is_none(), "there was nothing to purge");
+            assert!(json.engine().scan_keys(&doc_scan_prefix(&prefix)).await.unwrap().is_empty());
+        })
+    }
+
+    // An index created between the reads and the write of an import covers
+    // every document of it.
+    #[test]
+    fn import_atomic_json_fills_an_index_created_meanwhile() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let docs = (0..300).map(|i| (Some(format!("d{i:03}")), json!({"city": "Lille"}))).collect();
+            let (hook, import) = park_import(&json, "default", docs).await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            json.put_document("default", "d007", json!({"city": "Nantes"})).await.unwrap();
+            hook.release.notify_one();
+            assert_eq!(import.await.unwrap().unwrap().imported, 300);
+            assert_eq!(keys_in_city(&json, "Lille").await.len(), 300);
+            assert!(keys_in_city(&json, "Nantes").await.is_empty());
+        })
+    }
+
+    // The size limit holds for the document as written: with the stored
+    // version at 7 the second line just fits as version 9; at 8 it no longer
+    // does, fails, and the valid line before it stays.
+    #[test]
+    fn import_atomic_json_checks_the_size_of_the_written_document() {
+        crate::core::engine_runtime::block_on(async {
+            let long = json!("x".repeat(100));
+            for (stored, imported, content) in [(7, 2, long.clone()), (8, 1, json!("short"))] {
+                let (mut json, _dir) = make_engine().await;
+                let generation = json.put_document("default", "k", json!("v1")).await.unwrap().generation;
+                let fits = StoredDocument { version: 9, generation, content: &long };
+                let limit = serde_json::to_vec(&fits).unwrap().len();
+                Arc::get_mut(&mut json).unwrap().max_value_size = limit;
+
+                let docs = vec![(Some("k".to_string()), json!("short")), (Some("k".to_string()), long.clone())];
+                let (hook, import) = park_import(&json, "default", docs).await;
+                for version in 2..=stored {
+                    assert_eq!(json.put_document("default", "k", json!("between")).await.unwrap().version, version);
+                }
+                hook.release.notify_one();
+                let result = import.await.unwrap().unwrap();
+                assert_eq!((result.imported, result.failed), (imported, 2 - imported));
+                if imported == 1 {
+                    let message = format!("payload of {} bytes exceeds maximum of {limit} bytes", limit + 1);
+                    assert_eq!(result.errors, [("k".to_string(), message)]);
+                }
+                let doc = json.get_document("default", "k").await.unwrap().unwrap();
+                assert_eq!((doc.version, doc.content), (9, content));
+            }
+        })
+    }
+
+    // Failed lines are listed in input order, invalid keys first; a failed
+    // line of a repeated key takes no version.
+    #[test]
+    fn test_bulk_load_error_order() {
+        crate::core::engine_runtime::block_on(async {
+            let (mut json, _dir) = make_engine().await;
+            Arc::get_mut(&mut json).unwrap().max_value_size = 200;
+            let large = json!("x".repeat(200));
+            let line = |key: &str, content: Value| (Some(key.to_string()), content);
+            let docs = vec![
+                line("k", large.clone()),
+                line("r", json!({"_key": 1})),
+                line("bad:key", json!(1)),
+                line("m", large.clone()),
+                line("k", json!("fits")),
+                line("k", large),
+            ];
+            let result = json.bulk_load("default", docs).await.unwrap();
+            assert_eq!((result.imported, result.failed), (1, 5));
+            let keys: Vec<&str> = result.errors.iter().map(|(key, _)| key.as_str()).collect();
+            assert_eq!(keys, ["bad:key", "k", "r", "m", "k"]);
+            let doc = json.get_document("default", "k").await.unwrap().unwrap();
+            assert_eq!((doc.version, doc.content), (1, json!("fits")));
+            assert_eq!(json.count_documents("default").await.unwrap(), 1);
         })
     }
 }

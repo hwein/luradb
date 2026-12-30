@@ -2731,6 +2731,42 @@ mod tests {
         engine
     }
 
+    // A batch whose log record is larger than a segment comes back whole
+    // after a crash, as do the writes before and after it.
+    #[test]
+    fn import_atomic_wal_batch_larger_than_a_segment_survives_a_crash() {
+        const SEGMENT: u64 = 4096;
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let wal_path = dir.path().join("wal.log");
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = (0..100u8)
+                .map(|i| (format!("k{i:03}").into_bytes(), vec![i; if i % 10 == 0 { 2048 } else { 100 }]))
+                .collect();
+            {
+                let hub = TestHub::with_segment_bytes(&[(WalTarget::Kv, &wal_path)], SEGMENT);
+                let engine = engine_on_hub(&dir, &hub).await;
+                engine.put(b"before", b"1").await.unwrap();
+                let ops = entries.iter().cloned().map(|(key, value)| BatchOp::Put { key, value }).collect();
+                engine.write_batch(ops).await.unwrap();
+                engine.put(b"after", b"2").await.unwrap();
+            } // crash
+            let segments: Vec<u64> = crate::core::wal::segments_in(&wal_path)
+                .unwrap()
+                .into_iter()
+                .map(|(_, path)| std::fs::metadata(path).unwrap().len())
+                .collect();
+            assert!(segments.len() > 1 && segments[0] > SEGMENT, "{segments:?}");
+
+            let hub = TestHub::with_segment_bytes(&[(WalTarget::Kv, &wal_path)], SEGMENT);
+            let engine = engine_on_hub(&dir, &hub).await;
+            assert_eq!(engine.get(b"before").await.unwrap(), Some(b"1".to_vec()));
+            for (key, value) in entries {
+                assert_eq!(engine.get(&key).await.unwrap(), Some(value), "{}", String::from_utf8_lossy(&key));
+            }
+            assert_eq!(engine.get(b"after").await.unwrap(), Some(b"2".to_vec()));
+        })
+    }
+
     // Wake + join: without the shutdown wake-up the Janitor's default 60s
     // sleep would blow this timeout; without the join nothing here would
     // prove the loops actually stopped. Bound chosen generously on purpose

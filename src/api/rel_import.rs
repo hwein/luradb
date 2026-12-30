@@ -80,8 +80,9 @@ pub struct CreateFromFileResponse {
     tag = "Relational Import"
 )]
 /// Creates a table from an uploaded CSV/TSV file, with one type per column
-/// inferred from its values, and imports its rows; a row that fails is logged
-/// and the import continues. Requires DDL access.
+/// inferred from its values, and stores the table and its rows in one atomic write:
+/// the table exists with all of its accepted rows or not at all.
+/// A row that fails is skipped and reported in errors. Requires DDL access.
 ///
 /// Recommended headers: lowercase letters `a`-`z`, digits and `_`, starting
 /// with a letter, at most 50 characters, each used only once, and not a LuraSQL
@@ -385,6 +386,48 @@ mod tests {
 
             let (status, _) = upload(&app, "ghost", "name=t&format=csv", b"a\n1\n", None).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
+        })
+    }
+
+    /// The body of `GET .../tables` of the default domain.
+    async fn tables(app: &axum::Router) -> String {
+        let req = Request::builder().uri("/store-api/rel/default/tables").body(Body::empty()).unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap()
+    }
+
+    // Writes refused when the import writes: 507 and no table; the same
+    // request then creates it with all of its rows.
+    #[test]
+    fn import_atomic_rel_refused_write_creates_no_table() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, _dir) = make_state(Some(crate::config::RelStoreConfig::default()), false).await;
+            let rel = state.rel_engine.clone().unwrap();
+            let app = crate::api::router_inline(state, std::sync::Arc::new(vec![]));
+            let prefix = rel.get_domain("default").unwrap().system_prefix;
+            let rows: String = (0..700).map(|i| format!("{i}\n")).collect();
+            let csv = format!("id\n{rows}");
+
+            let hook = rel.park_next_import();
+            let request = compio::runtime::spawn({
+                let (app, csv) = (app.clone(), csv.clone());
+                async move { upload(&app, "default", "name=imported&format=csv&pk=id", csv.as_bytes(), None).await }
+            });
+            hook.reached.notified().await;
+            assert!(rel.catalog().is_id_reserved(&prefix, 1));
+            rel.engine().resources().block_for_test(false, false);
+            hook.release.notify_one();
+            let (status, body) = request.await.unwrap();
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+            assert!(!tables(&app).await.contains("imported"));
+            assert!(!rel.catalog().is_id_reserved(&prefix, 1));
+
+            rel.engine().resources().unblock_for_test();
+            let (status, body) = upload(&app, "default", "name=imported&format=csv&pk=id", csv.as_bytes(), None).await;
+            assert_eq!((status, &body["imported"]), (StatusCode::CREATED, &json!(700)), "{body}");
+            let (_, count) = sql(&app, "default", "SELECT COUNT(*) FROM imported").await;
+            assert_eq!(count["rows"], json!([[700]]), "{count}");
         })
     }
 

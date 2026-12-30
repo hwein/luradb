@@ -36,13 +36,14 @@ pub struct Document {
 }
 
 /// Persisted payload — key and domain live in the LSM key, not the value.
+/// `C` is a reference where the content is only serialized.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct StoredDocument {
+pub(crate) struct StoredDocument<C = Value> {
     pub version: u64,
     /// See [`Document::generation`]; default keeps legacy payloads readable.
     #[serde(default)]
     pub generation: u64,
-    pub content: Value,
+    pub content: C,
 }
 
 /// The incarnation and version an `If-Match` put or delete expects.

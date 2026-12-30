@@ -228,7 +228,7 @@ vlog_path = "luradb_json.vlog"
 # SSTable directory.
 sstable_dir = "luradb_json_sstables"
 # Largest request body of POST /store-api/json/{domain}/bulk in bytes.
-# The whole request body is held in memory.
+# The whole import is held in memory and written in one step.
 bulk_body_limit_bytes = 67108864
 
 [json.lsm]
@@ -276,6 +276,7 @@ max_sort_rows = 100000
 # failing with 400.
 allow_unindexed_joins = false
 # Body-size cap for POST .../tables/from-file.
+# The whole import is held in memory and written in one step.
 import_body_limit_bytes = 67108864
 
 [rel.lsm]

@@ -150,7 +150,7 @@ pub async fn execute_create_index(
     // Frees the reserved index id if the backfill below aborts (KeyTooLong /
     // UniqueViolation / scan error) so its orphaned IDX bytes get reaped by the
     // orphan sweep; the success path disarms it after commit.
-    let reservation = catalog.index_reservation_guard(prefix, meta.index_id);
+    let reservation = catalog.id_reservation_guard(prefix, meta.index_id);
     let col = schema
         .columns
         .iter()

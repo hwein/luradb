@@ -140,6 +140,14 @@ pub struct RelEngine {
     /// Publishes the DDL events of `execute_checked` and finishes purges.
     /// Unset for a standalone engine, which then publishes nothing.
     control: OnceLock<Arc<ControlPlane>>,
+    /// Test-only: parks the next `create_table_from_file` between building
+    /// its rows and writing them.
+    #[cfg(test)]
+    import_parked: parking_lot::Mutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+    /// Test-only: parks the next orphan sweep of a domain after it read the
+    /// id counter.
+    #[cfg(test)]
+    sweep_parked: parking_lot::Mutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
 }
 
 impl RelEngine {
@@ -241,6 +249,10 @@ impl RelEngine {
             rate_limiters: RwLock::new(HashMap::new()),
             domain_quota: quota,
             control: OnceLock::new(),
+            #[cfg(test)]
+            import_parked: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            sweep_parked: parking_lot::Mutex::new(None),
         }))
     }
 
@@ -311,6 +323,14 @@ impl RelEngine {
     #[cfg(test)]
     pub(crate) async fn write_guard_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.write_guard.lock().await
+    }
+
+    /// The hook at which the next `create_table_from_file` parks.
+    #[cfg(test)]
+    pub(crate) fn park_next_import(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
+        let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
+        *self.import_parked.lock() = Some(Arc::clone(&hook));
+        hook
     }
 
     /// Programmatic catalog API for the DDL/REST layers.

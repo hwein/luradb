@@ -609,7 +609,10 @@ fn build_search_query(req: SearchRequest) -> Result<SearchQuery, ApiError> {
     ),
     tag = "JSON Document Store"
 )]
-/// Imports documents from an NDJSON body in atomic batches; bulk writes take
+/// Imports documents from an NDJSON body in one atomic write:
+/// the documents of a request are stored all together or not at all, never in part.
+/// Lines that fail validation are skipped and reported in errors;
+/// they do not fail the request. Bulk writes take
 /// no preconditions and are not subject to `require_conditional_writes`.
 pub async fn bulk_load(
     State(state): State<AppState>,

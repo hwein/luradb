@@ -52,8 +52,6 @@ const DOC_WRITE_SHARDS: usize = 64;
 
 /// Upper bound on document keys; `json.lsm.max_key_length` may cap it further.
 const MAX_DOCUMENT_KEY_LENGTH: usize = 256;
-/// Documents per atomic write batch during bulk load.
-const BULK_BATCH_SIZE: usize = 100;
 /// Documents per re-index batch and the throttle pause between batches.
 const REINDEX_BATCH_SIZE: usize = 500;
 const REINDEX_PAUSE_MS: u64 = 10;
@@ -68,7 +66,6 @@ pub struct JsonEngine {
     max_value_size: usize,
     max_document_key_length: usize,
     max_lsm_key_length: usize,
-    bulk_batch_size: usize,
     bulk_body_limit_bytes: usize,
     reindex_batch_size: usize,
     reindex_pause_ms: u64,
@@ -93,6 +90,9 @@ pub struct JsonEngine {
     /// before it reads the page.
     #[cfg(test)]
     search_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+    /// Test-only: parks the next `bulk_load` between its reads and its write.
+    #[cfg(test)]
+    import_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
 }
 
 impl JsonEngine {
@@ -167,7 +167,6 @@ impl JsonEngine {
             max_document_key_length: MAX_DOCUMENT_KEY_LENGTH
                 .min(config.lsm.max_key_length.saturating_sub(DOC_KEY_OVERHEAD)),
             max_lsm_key_length: config.lsm.max_key_length,
-            bulk_batch_size: BULK_BATCH_SIZE,
             bulk_body_limit_bytes: config.bulk_body_limit_bytes,
             reindex_batch_size: REINDEX_BATCH_SIZE,
             reindex_pause_ms: REINDEX_PAUSE_MS,
@@ -178,6 +177,8 @@ impl JsonEngine {
             metrics,
             #[cfg(test)]
             search_parked: SyncMutex::new(None),
+            #[cfg(test)]
+            import_parked: SyncMutex::new(None),
         }))
     }
 
@@ -569,8 +570,19 @@ impl JsonEngine {
     /// All index-entry keys for `content` under the domain's active index
     /// definitions. Non-indexable values and oversized keys produce no entry.
     fn index_entry_keys(&self, dom: &JsonDomain, key: &str, content: &Value) -> HashSet<Vec<u8>> {
+        self.index_entry_keys_by(&self.indexes.get_indexes(&dom.name), dom, key, content)
+    }
+
+    /// [`Self::index_entry_keys`] under the index definitions `defs`.
+    fn index_entry_keys_by(
+        &self,
+        defs: &[IndexDefinition],
+        dom: &JsonDomain,
+        key: &str,
+        content: &Value,
+    ) -> HashSet<Vec<u8>> {
         let mut keys = HashSet::new();
-        for def in self.indexes.get_indexes(&dom.name) {
+        for def in defs {
             let Some(value) = index::extract_field(content, &def.field) else {
                 continue;
             };

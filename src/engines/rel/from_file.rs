@@ -1,9 +1,9 @@
 //! CSV/TSV file import: CREATE TABLE + bulk INSERT with inferred column
 //! types -- the rel counterpart of the JSON bulk load. Two passes over the
 //! fully-buffered file (no sampling, no streaming): Pass 1 infers one
-//! LuraDB type per column; Pass 2 creates the table through the existing catalog path
-//! (`RelEngine::create_table`) and inserts rows in batches through the existing per-row
-//! DML staging (`dml.rs`'s `stage_insert_row`) -- no SQL text is ever built from file data.
+//! LuraDB type per column; Pass 2 reserves the table in the catalog, builds the rows through
+//! the existing per-row DML staging (`dml.rs`'s `stage_insert_row`) and writes table and rows
+//! in one atomic batch -- no SQL text is ever built from file data.
 
 use super::catalog::{ColumnInput, TableInput, MAX_IDENTIFIER_LEN};
 use super::cross_engine::LinkAuth;
@@ -19,10 +19,6 @@ use bytes::Bytes;
 use csv::{ReaderBuilder, StringRecord};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-
-/// Rows staged per `write_batch` group, mirroring the DDL backfill
-/// chunk size (`ddl.rs`'s `BACKFILL_CHUNK`) rather than a new config knob.
-const IMPORT_BATCH_SIZE: usize = 500;
 
 /// Rows staged between two cooperative yields.
 const IMPORT_ROW_YIELD_INTERVAL: u32 = 64;
@@ -86,13 +82,15 @@ struct PlannedColumn {
 }
 
 impl RelEngine {
-    /// Creates a table from an uploaded CSV/TSV file and imports its rows.
+    /// Creates a table from an uploaded CSV/TSV file with its rows, in one
+    /// atomic write: an error or a dropped request never leaves the table
+    /// without its rows or rows without their table.
     /// `pk` is the caller's raw query value, if any; matched against the
     /// normalized column names case-insensitively, with the same keyword
     /// suffix a column header gets.
     /// Parsing, header normalization and Pass-1 inference are pure CPU work
     /// and run on the blocking pool, which is why the body
-    /// arrives owned; the insert pass below stays on the engine thread.
+    /// arrives owned; the row pass below stays on the engine thread.
     pub async fn create_table_from_file(
         &self,
         domain: &str,
@@ -130,11 +128,14 @@ impl RelEngine {
             planned.push(PlannedColumn { source: ColumnSource::Csv(i), input, header: raw_headers[i].clone() });
         }
 
-        // Pass 2, part 1: CREATE TABLE through the existing
-        // catalog path -- nothing is persisted if this fails (400/404/409/410).
+        // Pass 2, part 1: validates the table and reserves its id -- nothing
+        // else is persisted, and the table is not visible yet.
         let table_input =
             TableInput { name: table.to_string(), columns: planned.iter().map(|p| p.input.clone()).collect() };
-        let schema = self.create_table(domain, table_input).await?;
+        // Dropped on every way out, after the commit on success.
+        let (dom, schema, _reservation) =
+            self.catalog.create_table_reserve(&self.domains, domain, table_input).await?;
+        let prefix = &dom.system_prefix;
 
         let columns: Vec<ImportColumn> = planned
             .iter()
@@ -147,98 +148,91 @@ impl RelEngine {
             })
             .collect();
 
-        // Pass 2, part 2: insert rows in `IMPORT_BATCH_SIZE` groups through
-        // the same per-row staging (NOT NULL/PK-dup/size/UNIQUE/REFERENCES
-        // checks, index entries) the SQL/REST write paths use -- a row that
-        // fails is logged and the import continues.
-        let dom = self.domains.require_active(domain)?;
-        let prefix = dom.system_prefix.clone();
-        let lock = self.table_locks.get(&prefix, schema.table_id);
-        let _guard = lock.lock().await;
-
+        // Pass 2, part 2: builds every row through the same per-row staging
+        // (NOT NULL/PK-dup/size/UNIQUE/REFERENCES checks, index entries) the
+        // SQL/REST write paths use -- a row that fails is logged and skipped.
         let mut imported = 0u64;
         let mut errors: Vec<ImportRowError> = Vec::new();
         let mut seen_pk: HashSet<Vec<u8>> = HashSet::new();
         let mut seen_unique: HashSet<(u32, Vec<u8>)> = HashSet::new();
+        let mut ops: Vec<BatchOp> = Vec::new();
 
         let write_start = std::time::Instant::now();
+        let snapshot = self.engine.snapshot().await;
         let mut coop = YieldEvery::new(IMPORT_ROW_YIELD_INTERVAL);
-        let mut start = 0usize;
-        while start < data_records.len() {
-            let end = (start + IMPORT_BATCH_SIZE).min(data_records.len());
-            // A fresh snapshot per group: it must see the previous groups'
-            // own commits for the PK-duplicate check inside `stage_insert_row`.
-            let snapshot = self.engine.snapshot().await;
-            let snap = snapshot.snapshot();
-            let mut ops: Vec<BatchOp> = Vec::new();
-
-            for (offset, record_result) in data_records[start..end].iter().enumerate() {
-                coop.tick().await;
-                let row_number = (start + offset + 1) as u64;
-                let record = match record_result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        errors.push(ImportRowError { row: row_number, error: e.to_string() });
-                        continue;
-                    }
-                };
-
-                let mut values: HashMap<u16, ScalarValue> = HashMap::with_capacity(schema.columns.len());
-                let mut cell_error: Option<String> = None;
-                for (p, col) in planned.iter().zip(&schema.columns) {
-                    let scalar = match p.source {
-                        ColumnSource::RowNumber => ScalarValue::Integer(row_number as i64),
-                        ColumnSource::Csv(i) => match record.get(i).filter(|v| !v.is_empty()) {
-                            None => ScalarValue::Null,
-                            Some(raw) => match coerce_cell(col.col_type, raw) {
-                                Ok(v) => v,
-                                Err(msg) => {
-                                    cell_error = Some(msg);
-                                    break;
-                                }
-                            },
-                        },
-                    };
-                    values.insert(col.col_id, scalar);
-                }
-                if let Some(msg) = cell_error {
-                    errors.push(ImportRowError { row: row_number, error: msg });
+        for (row_number, record_result) in (1u64..).zip(&data_records) {
+            coop.tick().await;
+            let record = match record_result {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(ImportRowError { row: row_number, error: e.to_string() });
                     continue;
                 }
+            };
 
-                let plan = RowPlan::new(values);
-                match self
-                    .stage_insert_row(
-                        domain,
-                        &schema,
-                        &prefix,
-                        &plan,
-                        snap,
-                        &mut seen_pk,
-                        &mut seen_unique,
-                        &mut ops,
-                        LinkAuth::full(), // no KVREF/JSONREF column is ever inferred
-                        InsertChecks::All,
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        imported += 1;
-                        self.metrics.record_rel_dml_statement("insert");
-                    }
-                    Err(e) => errors.push(ImportRowError { row: row_number, error: e.to_string() }),
-                }
+            let mut values: HashMap<u16, ScalarValue> = HashMap::with_capacity(schema.columns.len());
+            let mut cell_error: Option<String> = None;
+            for (p, col) in planned.iter().zip(&schema.columns) {
+                let scalar = match p.source {
+                    ColumnSource::RowNumber => ScalarValue::Integer(row_number as i64),
+                    ColumnSource::Csv(i) => match record.get(i).filter(|v| !v.is_empty()) {
+                        None => ScalarValue::Null,
+                        Some(raw) => match coerce_cell(col.col_type, raw) {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                cell_error = Some(msg);
+                                break;
+                            }
+                        },
+                    },
+                };
+                values.insert(col.col_id, scalar);
+            }
+            if let Some(msg) = cell_error {
+                errors.push(ImportRowError { row: row_number, error: msg });
+                continue;
             }
 
-            if !ops.is_empty() {
-                self.commit_guarded(domain, ops).await?;
+            let plan = RowPlan::new(values);
+            match self
+                .stage_insert_row(
+                    domain,
+                    &schema,
+                    prefix,
+                    &plan,
+                    snapshot.snapshot(),
+                    &mut seen_pk,
+                    &mut seen_unique,
+                    &mut ops,
+                    LinkAuth::full(), // no KVREF/JSONREF column is ever inferred
+                    InsertChecks::All,
+                )
+                .await
+            {
+                Ok(_) => imported += 1,
+                Err(e) => errors.push(ImportRowError { row: row_number, error: e.to_string() }),
             }
-            start = end;
+        }
+        #[cfg(test)]
+        {
+            let hook = self.import_parked.lock().take();
+            if let Some(hook) = hook {
+                hook.pause().await;
+            }
+        }
+
+        // Pass 2, part 3: table and rows in one batch.
+        {
+            let _wg = self.write_guard.lock().await;
+            self.catalog.create_table_commit(&self.domains, domain, &schema, ops).await?;
+        }
+        for _ in 0..imported {
+            self.metrics.record_rel_dml_statement("insert");
         }
         self.metrics.record_engine_write(EngineKind::Rel, write_start.elapsed().as_micros() as u64);
 
         let failed = errors.len() as u64;
-        Ok(CreateFromFileResult { table: schema.name.clone(), columns, imported, failed, errors })
+        Ok(CreateFromFileResult { table: schema.name, columns, imported, failed, errors })
     }
 }
 
@@ -476,7 +470,8 @@ fn coerce_cell(col_type: ColumnType, raw: &str) -> Result<ScalarValue, String> {
 mod tests {
     use super::*;
     use crate::config::RelStoreConfig;
-    use crate::engines::rel::ExecOutcome;
+    use crate::engines::lsm::engine::TestHook;
+    use crate::engines::rel::{keys, ExecOutcome, RelDomainPurger, RelDomainState};
     use crate::metrics::{MetricsConfig, MetricsStore};
     use std::sync::Arc;
 
@@ -526,7 +521,7 @@ mod tests {
     }
 
     // Import vs SELECT on another table of the same domain: the import
-    // hands the thread back between its row batches.
+    // hands the thread back between its rows.
     #[test]
     fn test_import_interleaves_with_select_on_another_table() {
         crate::core::engine_runtime::block_on(async {
@@ -774,6 +769,27 @@ mod tests {
         })
     }
 
+    // A row rejected for its size does not make a later valid row with the
+    // same primary key a duplicate.
+    #[test]
+    fn import_failed_row_does_not_block_its_primary_key() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine_with(RelStoreConfig { max_row_size: 4096, ..Default::default() }).await;
+            let csv = format!("id,label\n1,{}\n1,short\n2,b\n", "x".repeat(5000));
+            let result = rel
+                .create_table_from_file("default", "t", FileFormat::Csv, true, Some("id"), Bytes::from(csv))
+                .await
+                .unwrap();
+            assert_eq!((result.imported, result.failed), (2, 1), "{:?}", result.errors);
+            assert_eq!(result.errors[0].row, 1);
+            assert!(result.errors[0].error.contains("4096"), "{}", result.errors[0].error);
+
+            let (_, rows) = select_all(&rel, "SELECT id, label FROM t ORDER BY id").await;
+            let row = |id, label: &str| vec![ScalarValue::Integer(id), ScalarValue::Text(label.to_string())];
+            assert_eq!(rows, vec![row(1, "short"), row(2, "b")]);
+        })
+    }
+
     // 7b. Invalid UTF-8 in a data row fails just that row; the import
     //     continues.
     #[test]
@@ -962,6 +978,192 @@ mod tests {
             assert!(result.columns.iter().find(|c| c.name == "_row").unwrap().primary_key);
             let (_, rows) = select_all(&rel, "SELECT _row FROM t2").await;
             assert_eq!(rows[0][0], ScalarValue::Integer(5), "uses the file's own value, not a generated row number");
+        })
+    }
+
+    type Import = compio::runtime::JoinHandle<Result<CreateFromFileResult, RelStoreError>>;
+
+    /// Imports `body` as table `t` of `domain`.
+    async fn import(rel: &RelEngine, domain: &str, body: Bytes) -> Result<CreateFromFileResult, RelStoreError> {
+        rel.create_table_from_file(domain, "t", FileFormat::Csv, true, Some("id"), body).await
+    }
+
+    /// Starts [`import`] and returns once it is parked before its write.
+    async fn park_import(rel: &Arc<RelEngine>, domain: &'static str, body: Bytes) -> (Arc<TestHook>, Import) {
+        let hook = rel.park_next_import();
+        let rel = Arc::clone(rel);
+        let import = compio::runtime::spawn(async move { import(&rel, domain, body).await });
+        hook.reached.notified().await;
+        (hook, import)
+    }
+
+    async fn count_rows(rel: &RelEngine) -> i64 {
+        match select_all(rel, "SELECT COUNT(*) FROM t").await.1[0][0] {
+            ScalarValue::Integer(n) => n,
+            ref other => panic!("expected a count, got {other:?}"),
+        }
+    }
+
+    /// The row keys under the prefix of `domain`.
+    async fn row_keys(rel: &RelEngine, domain: &str) -> Vec<Vec<u8>> {
+        let prefix = rel.get_domain(domain).unwrap().system_prefix;
+        rel.engine().scan_keys(&keys::row_domain_prefix(&prefix)).await.unwrap()
+    }
+
+    // A reader running between the yields of an import finds no table or
+    // the table with all of its rows.
+    #[test]
+    fn import_atomic_rel_readers_see_no_table_or_all_rows() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            let importer = Arc::clone(&rel);
+            let import = compio::runtime::spawn(async move { import(&importer, "default", wide_csv(2000)).await });
+            let (mut counts, mut polls) = (Vec::new(), 0);
+            while !import.is_finished() {
+                if rel.get_object("default", "t").is_ok() {
+                    counts.push(count_rows(&rel).await);
+                    counts.dedup();
+                }
+                polls += 1;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(import.await.unwrap().unwrap().imported, 2000);
+            assert!(polls > 5, "the import yields");
+            assert!(counts.iter().all(|count| *count == 2000), "{counts:?}");
+            assert_eq!(count_rows(&rel).await, 2000);
+        })
+    }
+
+    // A table created under the same name before the import writes stays as
+    // it is, and the import fails.
+    #[test]
+    fn import_atomic_rel_name_taken_meanwhile_fails_the_import() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            let (hook, import) = park_import(&rel, "default", wide_csv(700)).await;
+            rel.execute("default", "CREATE TABLE t (own INTEGER PRIMARY KEY)", &[]).await.unwrap();
+            hook.release.notify_one();
+            let err = import.await.unwrap().unwrap_err();
+            assert!(matches!(err, RelStoreError::TableAlreadyExists { .. }), "got: {err}");
+
+            let (columns, rows) = select_all(&rel, "SELECT * FROM t").await;
+            assert_eq!(columns, [("own".to_string(), ColumnType::Integer)]);
+            assert!(rows.is_empty());
+            assert!(row_keys(&rel, "default").await.is_empty());
+        })
+    }
+
+    // The table limit holds when the import writes, too.
+    #[test]
+    fn import_atomic_rel_table_limit_reached_meanwhile_fails_the_import() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine_with(RelStoreConfig { max_tables_per_domain: 1, ..Default::default() }).await;
+            let (hook, import) = park_import(&rel, "default", wide_csv(700)).await;
+            rel.execute("default", "CREATE TABLE other (id INTEGER PRIMARY KEY)", &[]).await.unwrap();
+            hook.release.notify_one();
+            let err = import.await.unwrap().unwrap_err();
+            assert!(matches!(err, RelStoreError::LimitExceeded { max: 1, .. }), "got: {err}");
+            assert!(rel.get_object("default", "t").is_err());
+            assert!(row_keys(&rel, "default").await.is_empty());
+        })
+    }
+
+    // A domain deleted before the import writes stays "being deleted" until
+    // the import ended, and keeps nothing of it.
+    #[test]
+    fn import_atomic_rel_deleted_domain_waits_for_the_import() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            rel.create_domain("doomed").await.unwrap();
+            let prefix = rel.get_domain("doomed").unwrap().system_prefix;
+            let (hook, import) = park_import(&rel, "doomed", wide_csv(700)).await;
+            rel.delete_domain("doomed").await.unwrap();
+            let purger = RelDomainPurger::new(Arc::clone(&rel), 1000);
+            purger.purge_tick().await.unwrap();
+            purger.purge_tick().await.unwrap();
+            let state = rel.get_domain_any("doomed").map(|d| d.state);
+            assert_eq!(state, Some(RelDomainState::Deleting));
+
+            hook.release.notify_one();
+            let err = import.await.unwrap().unwrap_err();
+            assert!(matches!(err, RelStoreError::DomainDeleting(_)), "got: {err}");
+            purger.purge_tick().await.unwrap();
+            assert!(rel.get_domain_any("doomed").is_none());
+            let catalog = [b"CAT:", prefix.as_slice(), b":"].concat();
+            for family in [keys::row_domain_prefix(&prefix), catalog] {
+                assert!(rel.engine().scan_keys(&family).await.unwrap().is_empty());
+            }
+        })
+    }
+
+    // A dropped request leaves neither table nor rows nor a reserved id; the
+    // same import then succeeds.
+    #[test]
+    fn import_atomic_rel_dropped_request_leaves_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            let prefix = rel.get_domain("default").unwrap().system_prefix;
+            let hook = rel.park_next_import();
+            let mut request = Box::pin(import(&rel, "default", wide_csv(700)));
+            tokio::select! {
+                _ = &mut request => panic!("the import must park"),
+                _ = hook.reached.notified() => {}
+            }
+            assert!(rel.catalog().is_id_reserved(&prefix, 1));
+            drop(request);
+
+            assert!(rel.get_object("default", "t").is_err());
+            assert!(!rel.catalog().is_id_reserved(&prefix, 1));
+            assert!(row_keys(&rel, "default").await.is_empty());
+            assert_eq!(import(&rel, "default", wide_csv(700)).await.unwrap().imported, 700);
+            assert_eq!(count_rows(&rel).await, 700);
+        })
+    }
+
+    // An orphan sweep that began before the import wrote its table spares
+    // the rows.
+    #[test]
+    fn import_atomic_rel_sweep_in_progress_spares_the_rows() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            let (hook, import) = park_import(&rel, "default", wide_csv(700)).await;
+            let sweep_hook = Arc::new(TestHook::default());
+            *rel.sweep_parked.lock() = Some(Arc::clone(&sweep_hook));
+            let purger = RelDomainPurger::new(Arc::clone(&rel), 1000);
+            let sweep = compio::runtime::spawn(async move { purger.purge_tick().await });
+            sweep_hook.reached.notified().await;
+
+            hook.release.notify_one();
+            assert_eq!(import.await.unwrap().unwrap().imported, 700);
+            sweep_hook.release.notify_one();
+            sweep.await.unwrap().unwrap();
+            assert_eq!(count_rows(&rel).await, 700);
+        })
+    }
+
+    // The counters of created tables and inserted rows move with the write,
+    // not before it.
+    #[test]
+    fn test_import_counts_after_its_write() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            let counters = || {
+                let system = &rel.metrics.system;
+                let load = |counter: &std::sync::atomic::AtomicU64| counter.load(std::sync::atomic::Ordering::Relaxed);
+                (load(&system.rel_ddl_create_total), load(&system.rel_dml_statements_insert_total))
+            };
+            let (created, inserted) = counters();
+            let (hook, parked) = park_import(&rel, "default", wide_csv(700)).await;
+            assert_eq!(counters(), (created, inserted));
+            rel.engine().resources().block_for_test(false, false);
+            hook.release.notify_one();
+            assert!(parked.await.unwrap().is_err());
+            assert_eq!(counters(), (created, inserted));
+
+            rel.engine().resources().unblock_for_test();
+            import(&rel, "default", wide_csv(700)).await.unwrap();
+            assert_eq!(counters(), (created + 1, inserted + 700));
+            assert_eq!(rel.metrics.rel_catalog_objects("default"), Some(1));
         })
     }
 }

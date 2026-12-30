@@ -228,35 +228,22 @@ pub struct CatalogLimits {
     pub max_tables_per_domain: usize,
 }
 
-/// The set of catalog-live object ids of a domain — every `table_id` plus
-/// every `index_id` (for the orphan sweep). An id `≤` the high-water mark
-/// but absent here is an orphan candidate (a dropped table/index; ids are
-/// never reused).
-pub(crate) struct LiveIds(HashSet<u32>);
-
-impl LiveIds {
-    /// Whether `id` still belongs to a live table or index.
-    pub(crate) fn contains(&self, id: u32) -> bool {
-        self.0.contains(&id)
-    }
-}
-
 type ReservedIds = Arc<parking_lot::Mutex<HashSet<(Vec<u8>, u32)>>>;
 
-/// RAII cleanup for an index id reserved by [`RelCatalog::create_index_reserve`]
-/// but not yet catalog-visible. `ddl.rs` holds it across the index
-/// backfill: its `Drop` frees the reservation on any early abort (`KeyTooLong`,
-/// `UniqueViolation`, a scan error), so the orphaned `IDX:` bytes become
-/// reapable again. The success path calls [`disarm`](Self::disarm) after
-/// `create_index_commit`, which already freed the reservation and made the
-/// index catalog-live.
-pub(crate) struct IndexReservationGuard {
+/// RAII cleanup for an id reserved by [`RelCatalog::create_index_reserve`] or
+/// [`RelCatalog::create_table_reserve`] but not yet catalog-visible. Held
+/// across the index backfill or the table import, its `Drop` frees the
+/// reservation however that ends, a dropped request included, so orphaned
+/// `IDX:` bytes become reapable again. `CREATE INDEX` calls
+/// [`disarm`](Self::disarm) after `create_index_commit`, which already freed
+/// the reservation and made the index catalog-live.
+pub(crate) struct IdReservationGuard {
     reserved: ReservedIds,
     key: (Vec<u8>, u32),
     armed: bool,
 }
 
-impl IndexReservationGuard {
+impl IdReservationGuard {
     /// Success path: the reservation is already gone (freed by
     /// `create_index_commit`), so drop without touching the set.
     pub(crate) fn disarm(mut self) {
@@ -264,7 +251,7 @@ impl IndexReservationGuard {
     }
 }
 
-impl Drop for IndexReservationGuard {
+impl Drop for IdReservationGuard {
     fn drop(&mut self) {
         if self.armed {
             self.reserved.lock().remove(&self.key);
@@ -279,10 +266,11 @@ pub struct RelCatalog {
     /// domain name → highest id handed out so far (0 = none).
     seq: RwLock<HashMap<String, u32>>,
     /// `(system_prefix, id)` reserved between `create_index_reserve` and
-    /// `create_index_commit`: the id is already past the high-water mark but
-    /// not yet catalog-live, so the orphan sweep must spare it and its
-    /// in-flight `IDX:` backfill. Never persisted — after a crash
-    /// the set is empty and the then-orphaned bytes are reaped normally.
+    /// `create_index_commit`, or `create_table_reserve` and
+    /// `create_table_commit`: the id is already past the high-water mark but
+    /// not yet catalog-live, so the orphan sweep must spare it and the bytes
+    /// under it, and its domain is not finalized. Never persisted — after a
+    /// crash the set is empty and the then-orphaned bytes are reaped normally.
     reserved_ids: ReservedIds,
     engine: Arc<LsmStorageEngine>,
     /// Serializes check-then-act catalog mutations.
@@ -329,21 +317,88 @@ impl RelCatalog {
         let name = normalize_identifier(&input.name)?;
         let _guard = self.ddl_lock.lock().await;
         let dom = domains.require_active(domain)?;
-        let prefix = dom.system_prefix.clone();
+        let (schema, new_last) = self.plan_table(&dom, name, &input)?;
+        let entry = CatalogEntry::Table(schema.clone());
+        self.engine
+            .write_batch(vec![
+                BatchOp::Put {
+                    key: seq_key(&dom.name),
+                    value: serde_json::to_vec(&new_last)?,
+                },
+                BatchOp::Put {
+                    key: cat_key(&dom.system_prefix, &schema.name),
+                    value: serde_json::to_vec(&entry)?,
+                },
+            ])
+            .await?;
 
-        if self
-            .entries
-            .read()
-            .get(&prefix)
-            .is_some_and(|m| m.contains_key(&name))
-        {
-            return Err(RelStoreError::TableAlreadyExists {
-                domain: dom.name.clone(),
-                name,
-            });
-        }
+        self.seq.write().insert(dom.name.clone(), new_last);
+        self.table_created(&dom, entry);
+        Ok(schema)
+    }
 
-        let (columns, unique_columns) = self.validate_columns(&prefix, &dom.name, &input)?;
+    /// First half of creating a table together with its rows: validates it
+    /// like [`Self::create_table`] and assigns its id, but writes the id
+    /// counter alone. The table stays invisible until
+    /// [`Self::create_table_commit`]; until the returned guard drops, the
+    /// orphan sweep spares the `table_id` and the domain is not finalized.
+    /// Index ids are not reserved: the input must have no UNIQUE column.
+    pub(crate) async fn create_table_reserve(
+        &self,
+        domains: &RelDomainRegistry,
+        domain: &str,
+        input: TableInput,
+    ) -> Result<(RelDomain, TableSchema, IdReservationGuard), RelStoreError> {
+        let name = normalize_identifier(&input.name)?;
+        let _guard = self.ddl_lock.lock().await;
+        let dom = domains.require_active(domain)?;
+        let (schema, new_last) = self.plan_table(&dom, name, &input)?;
+        self.engine.put(&seq_key(&dom.name), &serde_json::to_vec(&new_last)?).await?;
+        self.seq.write().insert(dom.name.clone(), new_last);
+        self.reserved_ids.lock().insert((dom.system_prefix.clone(), schema.table_id));
+        let reservation = self.id_reservation_guard(&dom.system_prefix, schema.table_id);
+        Ok((dom, schema, reservation))
+    }
+
+    /// Second half: writes the catalog entry of a reserved table and `rows`,
+    /// its row operations, in one atomic batch. The caller holds the engine
+    /// write guard, which is always taken before the `ddl_lock`, so the
+    /// purger finds the domain without rows or with all of these.
+    pub(crate) async fn create_table_commit(
+        &self,
+        domains: &RelDomainRegistry,
+        domain: &str,
+        schema: &TableSchema,
+        rows: Vec<BatchOp>,
+    ) -> Result<(), RelStoreError> {
+        let _guard = self.ddl_lock.lock().await;
+        let dom = domains.require_active(domain)?;
+        self.check_name_free(&dom, &schema.name)?;
+        self.check_object_limit(&dom)?;
+        let entry = CatalogEntry::Table(schema.clone());
+        let mut ops = rows;
+        ops.push(BatchOp::Put {
+            key: cat_key(&dom.system_prefix, &schema.name),
+            value: serde_json::to_vec(&entry)?,
+        });
+        self.engine.write_batch(ops).await?;
+        self.table_created(&dom, entry);
+        Ok(())
+    }
+
+    /// Validates a table to create in `dom` under the normalized `name` and
+    /// assigns `table_id` and `index_id`s. Returns it with the id counter to
+    /// write.
+    fn plan_table(
+        &self,
+        dom: &RelDomain,
+        name: String,
+        input: &TableInput,
+    ) -> Result<(TableSchema, u32), RelStoreError> {
+        let prefix = &dom.system_prefix;
+        self.check_name_free(dom, &name)?;
+
+        let (columns, unique_columns) = self.validate_columns(prefix, &dom.name, input)?;
 
         if columns.len() > self.limits.max_columns {
             return Err(RelStoreError::LimitExceeded {
@@ -357,22 +412,15 @@ impl RelCatalog {
                 max: self.limits.max_indexes_per_table,
             });
         }
-        let object_count = self.entries.read().get(&prefix).map_or(0, |m| m.len());
-        if object_count >= self.limits.max_tables_per_domain {
-            return Err(RelStoreError::LimitExceeded {
-                which: "max_tables_per_domain".to_string(),
-                max: self.limits.max_tables_per_domain,
-            });
-        }
+        self.check_object_limit(dom)?;
 
         // Reserve 1 table_id + one index_id per unique column.
-        let last = self.last_allocated_id(&dom.name, &prefix);
+        let last = self.last_allocated_id(&dom.name, prefix);
         let need = 1 + unique_columns.len() as u64;
         let new_last = (last as u64)
             .checked_add(need)
             .filter(|v| *v <= u32::MAX as u64)
             .ok_or_else(|| RelStoreError::IdSpaceExhausted(dom.name.clone()))? as u32;
-        let table_id = last + 1;
         let indexes: Vec<IndexMeta> = unique_columns
             .iter()
             .enumerate()
@@ -386,34 +434,43 @@ impl RelCatalog {
 
         let next_col_id = columns.len() as u16 + 1;
         let schema = TableSchema {
-            name: name.clone(),
-            table_id,
+            name,
+            table_id: last + 1,
             schema_version: 1,
             columns,
             indexes,
             created_at: now_secs(),
             next_col_id,
         };
-        let entry = CatalogEntry::Table(schema.clone());
+        Ok((schema, new_last))
+    }
 
-        self.engine
-            .write_batch(vec![
-                BatchOp::Put {
-                    key: seq_key(&dom.name),
-                    value: serde_json::to_vec(&new_last)?,
-                },
-                BatchOp::Put {
-                    key: cat_key(&prefix, &name),
-                    value: serde_json::to_vec(&entry)?,
-                },
-            ])
-            .await?;
+    fn check_name_free(&self, dom: &RelDomain, name: &str) -> Result<(), RelStoreError> {
+        if self.entries.read().get(&dom.system_prefix).is_some_and(|m| m.contains_key(name)) {
+            return Err(RelStoreError::TableAlreadyExists {
+                domain: dom.name.clone(),
+                name: name.to_string(),
+            });
+        }
+        Ok(())
+    }
 
-        self.seq.write().insert(dom.name.clone(), new_last);
-        let count = self.cache_insert(prefix, name, entry);
+    fn check_object_limit(&self, dom: &RelDomain) -> Result<(), RelStoreError> {
+        let object_count = self.entries.read().get(&dom.system_prefix).map_or(0, |m| m.len());
+        if object_count >= self.limits.max_tables_per_domain {
+            return Err(RelStoreError::LimitExceeded {
+                which: "max_tables_per_domain".to_string(),
+                max: self.limits.max_tables_per_domain,
+            });
+        }
+        Ok(())
+    }
+
+    /// Makes a written table visible and counts it.
+    fn table_created(&self, dom: &RelDomain, entry: CatalogEntry) {
+        let count = self.cache_insert(dom.system_prefix.clone(), entry.name().to_string(), entry);
         self.metrics.record_rel_ddl_create();
         self.metrics.set_rel_catalog_objects(&dom.name, count as u64);
-        Ok(schema)
     }
 
     /// Recreates a table from a backup with exactly the given columns and
@@ -685,12 +742,18 @@ impl RelCatalog {
 
     /// Removes every `CAT:` entry and the id counter of a domain — called by
     /// the domain purger during finalization, after the data keys are
-    /// gone.
+    /// gone. Returns `false` and removes nothing while an id of the domain is
+    /// reserved: a new domain of the same name would share its key prefix and
+    /// hand out the same ids, so a table import or `CREATE INDEX` still
+    /// running must not outlive this one.
     pub(crate) async fn purge_domain_definitions(
         &self,
         domain: &RelDomain,
-    ) -> Result<(), RelStoreError> {
+    ) -> Result<bool, RelStoreError> {
         let _guard = self.ddl_lock.lock().await;
+        if self.reserved_ids.lock().iter().any(|(prefix, _)| *prefix == domain.system_prefix) {
+            return Ok(false);
+        }
         let mut scan = CAT_PREFIX.to_vec();
         scan.extend_from_slice(&domain.system_prefix);
         scan.push(b':');
@@ -701,22 +764,18 @@ impl RelCatalog {
         self.entries.write().remove(&domain.system_prefix);
         self.seq.write().remove(&domain.name);
         self.metrics.set_rel_catalog_objects(&domain.name, 0);
-        Ok(())
+        Ok(true)
     }
 
-    /// The live object ids (table + index) of a domain (for the orphan
-    /// sweep). Cache-only read. Empty for an unknown / catalog-empty domain.
-    pub(crate) fn live_object_ids(&self, domain: &RelDomain) -> LiveIds {
-        let mut ids = HashSet::new();
-        if let Some(map) = self.entries.read().get(&domain.system_prefix) {
-            for entry in map.values() {
-                if let CatalogEntry::Table(t) = entry {
-                    ids.insert(t.table_id);
-                    ids.extend(t.indexes.iter().map(|ix| ix.index_id));
-                }
-            }
-        }
-        LiveIds(ids)
+    /// Whether `id` belongs to a live table or index under `prefix` (for the
+    /// orphan sweep). Cache-only read.
+    pub(crate) fn is_id_live(&self, prefix: &[u8], id: u32) -> bool {
+        self.entries.read().get(prefix).is_some_and(|m| {
+            m.values().any(|entry| match entry {
+                CatalogEntry::Table(t) => t.table_id == id || t.indexes.iter().any(|ix| ix.index_id == id),
+                CatalogEntry::View(_) => false,
+            })
+        })
     }
 
     /// The domain's catalog id high-water mark (`__sys:rel_catalog_seq:{name}`),
@@ -727,18 +786,18 @@ impl RelCatalog {
     }
 
     /// Whether `(prefix, id)` is currently reserved by an in-flight
-    /// `create_index_reserve`. The orphan sweep calls this
-    /// to spare a reserved-but-not-yet-catalog-live index id. Lock held only
+    /// `CREATE INDEX` or table import. The orphan sweep calls this
+    /// to spare a reserved-but-not-yet-catalog-live id. Lock held only
     /// for the probe.
     pub(crate) fn is_id_reserved(&self, prefix: &[u8], id: u32) -> bool {
         self.reserved_ids.lock().contains(&(prefix.to_vec(), id))
     }
 
-    /// A cleanup guard for an id already reserved by `create_index_reserve`
-    /// — see [`IndexReservationGuard`]. `ddl.rs` builds one right
+    /// A cleanup guard for an id already reserved — see
+    /// [`IdReservationGuard`]. `ddl.rs` builds one right
     /// after reserving so a backfill abort frees the reservation via `Drop`.
-    pub(crate) fn index_reservation_guard(&self, prefix: &[u8], id: u32) -> IndexReservationGuard {
-        IndexReservationGuard {
+    pub(crate) fn id_reservation_guard(&self, prefix: &[u8], id: u32) -> IdReservationGuard {
+        IdReservationGuard {
             reserved: Arc::clone(&self.reserved_ids),
             key: (prefix.to_vec(), id),
             armed: true,
@@ -1378,7 +1437,7 @@ impl RelCatalog {
         let index_id = meta.index_id;
         schema.indexes.push(meta);
         self.persist_table(&prefix, &schema).await?;
-        // The index is catalog-live now (live_object_ids covers it), so free
+        // The index is catalog-live now (is_id_live covers it), so free
         // its reservation.
         self.reserved_ids.lock().remove(&(prefix, index_id));
         self.metrics.record_rel_ddl_create();
@@ -2405,14 +2464,14 @@ mod tests {
             assert!(c.is_id_reserved(&prefix, meta.index_id), "reserved between reserve and commit");
 
             // A backfill abort: the ddl.rs guard's Drop frees the reservation.
-            let guard = c.index_reservation_guard(&prefix, meta.index_id);
+            let guard = c.id_reservation_guard(&prefix, meta.index_id);
             drop(guard);
             assert!(!c.is_id_reserved(&prefix, meta.index_id), "freed after the guard drops");
 
             // A committed index frees its reservation even while a guard is held.
             let (_dom2, _s2, meta2) =
                 c.create_index_reserve(&d, "default", "t", "idx2", "a", false).await.unwrap();
-            let guard2 = c.index_reservation_guard(&prefix, meta2.index_id);
+            let guard2 = c.id_reservation_guard(&prefix, meta2.index_id);
             let id2 = meta2.index_id;
             assert!(c.is_id_reserved(&prefix, id2));
             c.create_index_commit(&d, "default", "t", meta2).await.unwrap();

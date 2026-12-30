@@ -227,7 +227,7 @@ fn watch_item(
     params(
         ("domain" = String, Path, description = "Domain name"),
         ("key"    = String, Path, description = "Key (valid UTF-8, max 256 bytes)"),
-        ("ttl"    = Option<u64>, Query, description = "TTL in seconds (optional)"),
+        ("ttl"    = Option<u64>, Query, minimum = 1, maximum = 3153600000u64, description = "TTL in seconds, 1 to 3153600000; omit it to store the key without expiry"),
         ("If-Match" = Option<String>, Header, description = "ETag from a prior read: write only if it is still the key's current version, else 412"),
         ("If-None-Match" = Option<String>, Header, description = "Only `*`: write only if the key does not exist, else 412. Evaluated after If-Match"),
     ),
@@ -235,7 +235,7 @@ fn watch_item(
     responses(
         (status = 200, description = "Key upserted"),
         (status = 429, description = "Rate limit exceeded", body = String, content_type = "text/plain", headers(("Retry-After" = u64))),
-        (status = 400, description = "Invalid key, or invalid If-Match / If-None-Match header", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid key, ttl outside 1 to 3153600000, or invalid If-Match / If-None-Match header", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 412, description = "If-Match or If-None-Match does not hold; nothing was written", body = String, content_type = "text/plain",
@@ -247,7 +247,7 @@ fn watch_item(
     tag = "Key-Value Store"
 )]
 /// Inserts or updates a value for the given key (upsert semantics).
-/// The optional `ttl` query parameter sets an expiry in seconds; omitting it stores the key indefinitely.
+/// The optional `ttl` query parameter sets an expiry in seconds (1 to 3153600000); omitting it stores the key indefinitely.
 /// `If-Match` (an ETag from a prior read) or `If-None-Match: *` (create only) make the write conditional;
 /// without them the last writer wins.
 pub async fn put_key(
@@ -1019,38 +1019,101 @@ mod tests {
         })
     }
 
-    // Test 3: an already-expired TTL (ttl=0) -> GET 404 with no header;
-    // …/meta 404 too.
+    // Test 3: an already-expired key -> GET 404 with no header; …/meta 404
+    // too.
     #[test]
     fn test_expired_ttl_key_get_and_meta_404() {
         crate::core::engine_runtime::block_on(async {
-            let (app, _dir) = make_app().await;
+            let (state, _dir) = make_state(crate::engines::lsm::domain::DomainConfig::default(), false).await;
+            let store = state.registry.store("testdom").await.unwrap();
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
             let uri = "/store-api/kv/testdom/keys/expiredkey";
-            send(&app, Method::PUT, &format!("{uri}?ttl=0"), Body::from("v")).await;
+            store.put_expired_for_test(b"expiredkey", b"v").await.unwrap();
 
-            // Bounded retry: a backwards wall-clock step (WSL2) can briefly
-            // un-expire a ttl=0 key.
-            let mut resp = send(&app, Method::GET, uri, Body::empty()).await;
-            for _ in 0..100 {
-                if resp.status() == StatusCode::NOT_FOUND {
-                    break;
-                }
-                compio::time::sleep(std::time::Duration::from_millis(100)).await;
-                resp = send(&app, Method::GET, uri, Body::empty()).await;
-            }
+            let resp = send(&app, Method::GET, uri, Body::empty()).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
             assert!(resp.headers().get("x-expires-at").is_none());
 
-            let mut meta_resp = send(&app, Method::GET, &format!("{uri}/meta"), Body::empty()).await;
-            for _ in 0..100 {
-                if meta_resp.status() == StatusCode::NOT_FOUND {
-                    break;
-                }
-                compio::time::sleep(std::time::Duration::from_millis(100)).await;
-                meta_resp = send(&app, Method::GET, &format!("{uri}/meta"), Body::empty()).await;
-            }
+            let meta_resp = send(&app, Method::GET, &format!("{uri}/meta"), Body::empty()).await;
             assert_eq!(meta_resp.status(), StatusCode::NOT_FOUND);
         })
+    }
+
+    const TTL_ZERO: &str =
+        "400 Bad Request: ttl must be at least 1 second; write the key without a ttl to keep it until it is deleted";
+    const TTL_ABOVE_MAX: &str = "400 Bad Request: ttl of 3153600001 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted";
+
+    async fn assert_answer(resp: axum::http::Response<Body>, status: StatusCode, text: &str) {
+        assert_eq!(resp.status(), status);
+        assert_eq!(to_bytes(resp.into_body(), usize::MAX).await.unwrap(), text.as_bytes());
+    }
+
+    #[test]
+    fn ttl_range_rest_answers_400_and_keeps_the_stored_value() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app().await;
+            let uri = "/store-api/kv/testdom/keys/k";
+            assert_eq!(send(&app, Method::PUT, uri, Body::from("v1")).await.status(), StatusCode::OK);
+
+            let refusals = [
+                ("0", TTL_ZERO),
+                ("3153600001", TTL_ABOVE_MAX),
+                ("18446744073709551615", "400 Bad Request: ttl of 18446744073709551615 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted"),
+            ];
+            for (ttl, text) in refusals {
+                let resp = send(&app, Method::PUT, &format!("{uri}?ttl={ttl}"), Body::from("v2")).await;
+                assert_answer(resp, StatusCode::BAD_REQUEST, text).await;
+                let resp = send(&app, Method::GET, uri, Body::empty()).await;
+                assert!(resp.headers().get("x-expires-at").is_none(), "ttl {ttl}");
+                assert_answer(resp, StatusCode::OK, "v1").await;
+            }
+
+            let zero = format!("{uri}?ttl=0");
+            let resp = send_with(&app, Method::PUT, &zero, &[("if-none-match", "*")], Body::from("v2")).await;
+            assert_answer(resp, StatusCode::BAD_REQUEST, TTL_ZERO).await;
+            let resp = send_with(&app, Method::PUT, &zero, &[("if-none-match", "x")], Body::from("v2")).await;
+            let header_text = "400 Bad Request: If-None-Match supports only the literal '*'";
+            assert_answer(resp, StatusCode::BAD_REQUEST, header_text).await;
+            let resp = send(&app, Method::PUT, "/store-api/kv/nodomain/keys/k?ttl=0", Body::from("v2")).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+            let resp = send(&app, Method::PUT, "/store-api/kv/testdom/keys/a?ttl=1", Body::from("v")).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let longest = "/store-api/kv/testdom/keys/b";
+            let resp = send(&app, Method::PUT, &format!("{longest}?ttl=3153600000"), Body::from("v")).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let resp = send(&app, Method::GET, longest, Body::empty()).await;
+            let expires_at: u64 = resp.headers().get("x-expires-at").unwrap().to_str().unwrap().parse().unwrap();
+            assert!(expires_at > 3_153_600_000, "{expires_at}");
+        })
+    }
+
+    #[test]
+    fn ttl_range_rest_refused_ttl_spends_no_write_token() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, _dir) = make_state(crate::engines::lsm::domain::DomainConfig::default(), false).await;
+            let store = state.registry.store("testdom").await.unwrap();
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            let uri = "/store-api/kv/testdom/keys/k";
+
+            store.drain_write_budget_for_test();
+            let resp = send(&app, Method::PUT, &format!("{uri}?ttl=0"), Body::from("v")).await;
+            assert_answer(resp, StatusCode::BAD_REQUEST, TTL_ZERO).await;
+            let resp = send(&app, Method::PUT, &format!("{uri}?ttl=3153600001"), Body::from("v")).await;
+            assert_answer(resp, StatusCode::BAD_REQUEST, TTL_ABOVE_MAX).await;
+            let resp = send(&app, Method::PUT, uri, Body::from("v")).await;
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        })
+    }
+
+    #[test]
+    fn ttl_range_contract_states_minimum_and_maximum() {
+        use utoipa::OpenApi;
+        let doc = serde_json::to_value(crate::api::ApiDoc::openapi()).unwrap();
+        let params = doc["paths"]["/store-api/kv/{domain}/keys/{key}"]["put"]["parameters"].as_array().unwrap();
+        let schema = &params.iter().find(|p| p["name"] == "ttl").unwrap()["schema"];
+        assert_eq!(schema["minimum"].as_u64(), Some(1));
+        assert_eq!(schema["maximum"].as_u64(), Some(crate::engines::lsm::domain::MAX_TTL_SECS));
     }
 
     // Test 4: PATCH …/null -> GET 204 without X-Expires-At; …/meta 200 with

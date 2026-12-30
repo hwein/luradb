@@ -757,6 +757,36 @@ mod tests {
         })
     }
 
+    #[test]
+    fn ttl_range_shm_put_keeps_zero_as_no_expiry_and_refuses_a_ttl_above_the_maximum() {
+        use crate::engines::lsm::domain::MAX_TTL_SECS;
+        crate::core::engine_runtime::block_on(async {
+            let mut h = harness().await;
+            h.registry.create_domain("d1").await.unwrap();
+            let store = h.registry.store("d1").await.unwrap();
+            let put = |request_id, key: &[u8], ttl_secs| ShmCommand::Put {
+                request_id,
+                domain: "d1".into(),
+                key: key.to_vec(),
+                value: b"v".to_vec(),
+                ttl_secs,
+            };
+
+            let resp = send_and_dispatch(&mut h, put(1, b"z", 0)).await;
+            assert_eq!(resp, ShmResponse::Ok { request_id: 1 });
+            assert_eq!(store.get_meta(b"z").await.unwrap().unwrap().expire_at, 0);
+
+            let resp = send_and_dispatch(&mut h, put(2, b"o", MAX_TTL_SECS + 1)).await;
+            let message = "400 Bad Request: ttl of 3153600001 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted";
+            assert_eq!(resp, ShmResponse::Error { request_id: 2, code: 400, message: message.into() });
+            assert_eq!(store.get(b"o").await.unwrap(), GetResult::Absent);
+
+            let resp = send_and_dispatch(&mut h, put(3, b"m", MAX_TTL_SECS)).await;
+            assert_eq!(resp, ShmResponse::Ok { request_id: 3 });
+            assert_eq!(store.get(b"m").await.unwrap(), GetResult::Present(b"v".to_vec()));
+        })
+    }
+
     // 10. Unknown domain -> Error with code 404.
     #[test]
     fn test_dispatch_unknown_domain_is_404() {

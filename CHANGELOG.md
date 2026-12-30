@@ -47,6 +47,8 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: a completed JSON re-index reports `skipped`, the number of documents it could not read or index, and removes index entries that match no document.
 - **BREAKING** API: `POST /store-api/json/{domain}/indexes` no longer answers 500 for a valid field when `json.lsm.max_key_length` is small.
 - Memory use of the block cache no longer grows without limit with reads and compactions.
+- **BREAKING** API: `PUT /store-api/kv/{domain}/keys/{key}` answers 400 to a `ttl` of 0 or above 3153600000 seconds.
+- **BREAKING** A put over the shared-memory interface with a TTL above 3153600000 seconds is refused with code 400.
 
 ### Security
 

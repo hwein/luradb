@@ -165,7 +165,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         description: "Sets the value of a key in a key-value domain, replacing any value it had.",
         access: Access::Write,
         admin_only: false,
-        params: &[DOMAIN, KEY, ("value", "string", "The value", true), ("ttl", "integer", "Seconds until the key expires", false)],
+        params: &[DOMAIN, KEY, ("value", "string", "The value", true), ("ttl", "integer", "Seconds until the key expires, 1 to 3153600000; omit it for no expiry", false)],
     },
     ToolSpec { name: "kv_delete", description: "Deletes a key of a key-value domain.", access: Access::Write, admin_only: false, params: &[DOMAIN, KEY] },
     ToolSpec {

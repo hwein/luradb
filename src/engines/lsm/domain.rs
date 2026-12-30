@@ -123,6 +123,23 @@ pub(crate) fn now_secs() -> u64 {
         .as_secs()
 }
 
+/// Longest TTL of a key: 100 years of 365 days.
+pub(crate) const MAX_TTL_SECS: u64 = 3_153_600_000;
+
+/// Accepts a TTL of 1 to [`MAX_TTL_SECS`] seconds.
+pub(crate) fn check_ttl(ttl_secs: u64) -> Result<()> {
+    anyhow::ensure!(
+        ttl_secs != 0,
+        "400 Bad Request: ttl must be at least 1 second; write the key without a ttl to keep it until it is deleted"
+    );
+    anyhow::ensure!(
+        ttl_secs <= MAX_TTL_SECS,
+        "400 Bad Request: ttl of {ttl_secs} seconds exceeds the maximum of {MAX_TTL_SECS}; \
+         write the key without expiry to keep it until it is deleted"
+    );
+    Ok(())
+}
+
 /// [`expire_at_from`] at the current wall-clock second.
 pub(crate) fn expire_at_from_ttl(ttl_secs: u64) -> u64 {
     expire_at_from(now_secs(), ttl_secs)
@@ -132,7 +149,7 @@ pub(crate) fn expire_at_from_ttl(ttl_secs: u64) -> u64 {
 /// extra second compensates the sub-second remainder the truncation drops,
 /// which would expire the entry early.
 pub(crate) fn expire_at_from(now: u64, ttl_secs: u64) -> u64 {
-    if ttl_secs == 0 { now } else { now + ttl_secs + 1 }
+    now + ttl_secs + 1
 }
 
 pub(crate) fn fnv64(data: &[u8]) -> u64 {
@@ -635,7 +652,7 @@ impl DomainStore {
     /// visible version; otherwise fails with [`PreconditionFailed`] and
     /// writes nothing. A domain that requires conditional writes rejects one
     /// without preconditions with [`PreconditionRequired`], after key
-    /// validation, the value size check (puts only) and the rate limit; the
+    /// validation, the TTL and value size checks (puts only) and the rate limit; the
     /// shorthands such as [`Self::put`] never do. Check and write run under
     /// the key's write lock, so no
     /// other single-key write of the domain falls in between —
@@ -652,7 +669,8 @@ impl DomainStore {
         require_preconditions: bool,
     ) -> Result<()> {
         self.validate_user_key(key)?;
-        if let KeyWrite::Put { value, .. } = &op {
+        if let KeyWrite::Put { value, ttl_secs } = op {
+            ttl_secs.map_or(Ok(()), check_ttl)?;
             self.check_value_size(value)?;
         }
         if !self.runtime.rate_limiter.check_write() {
@@ -1440,6 +1458,54 @@ mod tests {
 
             let err = store.set_null(bad_key).await.unwrap_err();
             assert!(err.to_string().starts_with("400"), "set_null: {err}");
+        })
+    }
+
+    const TTL_ZERO: &str =
+        "400 Bad Request: ttl must be at least 1 second; write the key without a ttl to keep it until it is deleted";
+
+    #[test]
+    fn ttl_range_store_accepts_one_to_the_maximum_and_refuses_the_rest() {
+        crate::core::engine_runtime::block_on(async {
+            assert_eq!(MAX_TTL_SECS, 3_153_600_000);
+            let (_, registry, _dir) = make_setup().await;
+            let store = registry.default_store().await.unwrap();
+            store.put(b"k", b"v").await.unwrap();
+
+            let refusals = [
+                (0, TTL_ZERO),
+                (MAX_TTL_SECS + 1, "400 Bad Request: ttl of 3153600001 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted"),
+                (u64::MAX, "400 Bad Request: ttl of 18446744073709551615 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted"),
+            ];
+            for (ttl, text) in refusals {
+                let err = store.put_with_ttl(b"k", b"new", ttl).await.unwrap_err();
+                assert_eq!(err.to_string(), text);
+                assert_eq!(store.get(b"k").await.unwrap(), GetResult::Present(b"v".to_vec()), "ttl {ttl}");
+                assert_eq!(store.get_meta(b"k").await.unwrap().unwrap().expire_at, 0, "ttl {ttl}");
+            }
+
+            // Not read back: it may expire while the test runs.
+            store.put_with_ttl(b"a", b"v", 1).await.unwrap();
+            store.put_with_ttl(b"b", b"v", MAX_TTL_SECS).await.unwrap();
+            assert_eq!(store.get(b"b").await.unwrap(), GetResult::Present(b"v".to_vec()));
+            assert!(store.get_meta(b"b").await.unwrap().unwrap().expire_at > MAX_TTL_SECS);
+        })
+    }
+
+    #[test]
+    fn ttl_range_store_checks_the_ttl_after_the_key_and_before_value_size_and_preconditions() {
+        crate::core::engine_runtime::block_on(async {
+            let (_, registry, _dir) = make_setup().await;
+            registry.create_domain_with("strict", true).await.unwrap();
+            let store = registry.store("strict").await.unwrap();
+            let value = vec![b'v'; store.max_value_size + 1];
+            let op = KeyWrite::Put { value: &value, ttl_secs: Some(0) };
+
+            let err = store.write(b"k", op, &[]).await.unwrap_err();
+            assert_eq!(err.to_string(), TTL_ZERO);
+            let long_key = vec![b'k'; store.max_user_key_len + 1];
+            let err = store.write(&long_key, op, &[]).await.unwrap_err();
+            assert!(err.to_string().starts_with("400 Bad Request: Key length"), "{err}");
         })
     }
 

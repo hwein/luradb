@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.26.0",
+    "version": "0.27.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -2985,7 +2985,7 @@
         "tags": [
           "Key-Value Store"
         ],
-        "summary": "Inserts or updates a value for the given key (upsert semantics).\nThe optional `ttl` query parameter sets an expiry in seconds; omitting it stores the key indefinitely.\n`If-Match` (an ETag from a prior read) or `If-None-Match: *` (create only) make the write conditional;\nwithout them the last writer wins.",
+        "summary": "Inserts or updates a value for the given key (upsert semantics).\nThe optional `ttl` query parameter sets an expiry in seconds (1 to 3153600000); omitting it stores the key indefinitely.\n`If-Match` (an ETag from a prior read) or `If-None-Match: *` (create only) make the write conditional;\nwithout them the last writer wins.",
         "operationId": "put_key",
         "parameters": [
           {
@@ -3009,12 +3009,13 @@
           {
             "name": "ttl",
             "in": "query",
-            "description": "TTL in seconds (optional)",
+            "description": "TTL in seconds, 1 to 3153600000; omit it to store the key without expiry",
             "required": false,
             "schema": {
               "type": "integer",
               "format": "int64",
-              "minimum": 0
+              "maximum": 3153600000,
+              "minimum": 1
             }
           },
           {
@@ -3057,7 +3058,7 @@
             "description": "Key upserted"
           },
           "400": {
-            "description": "Invalid key, or invalid If-Match / If-None-Match header",
+            "description": "Invalid key, ttl outside 1 to 3153600000, or invalid If-Match / If-None-Match header",
             "content": {
               "text/plain": {
                 "schema": {

@@ -1805,13 +1805,14 @@ impl LsmStorageEngine {
         async move {
             validate_key(key, self.engine_config.max_key_length)?;
             validate_value(value, self.engine_config.max_value_size)?;
+            super::domain::check_ttl(ttl_secs)?;
             let expire_at = super::domain::expire_at_from_ttl(ttl_secs);
             self.write_kv_pair(key, value, Some(expire_at)).await
         }
     }
 
     /// Test-only: an already-expired entry (`expire_at = 1`) via the path of
-    /// [`Self::put_with_ttl`]; unlike ttl 0 it survives wall-clock steps.
+    /// [`Self::put_with_ttl`].
     #[cfg(test)]
     pub fn put_expired_for_test<'a>(
         &'a self,
@@ -3583,6 +3584,30 @@ mod tests {
         })
     }
 
+    #[test]
+    fn ttl_range_engine_accepts_one_to_the_maximum_and_refuses_the_rest() {
+        use crate::engines::lsm::domain::MAX_TTL_SECS;
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _dir) = make_engine().await;
+            let err = engine.put_with_ttl(b"k", b"v", 0).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "400 Bad Request: ttl must be at least 1 second; write the key without a ttl to keep it until it is deleted"
+            );
+            let err = engine.put_with_ttl(b"k", b"v", MAX_TTL_SECS + 1).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "400 Bad Request: ttl of 3153600001 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted"
+            );
+            assert_eq!(engine.get(b"k").await.unwrap(), None);
+
+            // Not read back: it may expire while the test runs.
+            engine.put_with_ttl(b"a", b"v", 1).await.unwrap();
+            engine.put_with_ttl(b"b", b"v", MAX_TTL_SECS).await.unwrap();
+            assert_eq!(engine.get(b"b").await.unwrap(), Some(b"v".to_vec()));
+        })
+    }
+
     // Worst case for the stamp: written at second W.95, read 1.1 s later in
     // second W + 2.
     #[test]
@@ -3596,13 +3621,13 @@ mod tests {
     // format::is_expired treats `Some(0)` as "no TTL",
     // not "expired" -- this only stays correct because no write path ever
     // produces it. Covers all three write paths: `put` (None),
-    // `put_with_ttl` (including ttl_secs == 0), and WAL replay.
+    // `put_with_ttl` (including the smallest TTL), and WAL replay.
     #[test]
     fn test_ttl_paths_never_produce_some_zero_expire_at() {
         crate::core::engine_runtime::block_on(async {
             let (engine, dir) = make_engine().await;
             engine.put(b"no_ttl", b"v").await.unwrap();
-            engine.put_with_ttl(b"expired_now", b"v", 0).await.unwrap();
+            engine.put_with_ttl(b"smallest", b"v", 1).await.unwrap();
             engine.put_with_ttl(b"future", b"v", 60).await.unwrap();
 
             fn assert_no_some_zero(value: &Value) {

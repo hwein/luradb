@@ -167,7 +167,7 @@ fn shm_shards_child() {
 
     // Held to the end: its EOF would disconnect this client.
     let mut stream = std::os::unix::net::UnixStream::connect(&sock).expect("connect registration socket");
-    stream.write_all(b"REGISTER\n").expect("write REGISTER");
+    stream.write_all(format!("REGISTER {}\n", StateHeader::PROTOCOL_VERSION).as_bytes()).expect("write REGISTER");
     let mut line = String::new();
     BufReader::new(stream.try_clone().expect("clone socket")).read_line(&mut line).expect("read registration reply");
     let parts: Vec<&str> = line.split_whitespace().collect();
@@ -198,7 +198,7 @@ fn shm_shards_child() {
             ),
         )
     };
-    header.check_compatible().expect("protocol version 2");
+    header.check_compatible().expect("the server's SHM protocol version");
 
     // (a) One snapshot with both domains, sorted by name across the shards.
     let snapshot = wait_for_snapshot(header, slot, a, b, &domains).expect("no snapshot with both domains");

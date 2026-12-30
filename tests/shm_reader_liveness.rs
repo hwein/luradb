@@ -271,7 +271,9 @@ fn shm_reader_liveness_child() {
 
     let mut stream =
         std::os::unix::net::UnixStream::connect(&sock).expect("connect registration socket");
-    stream.write_all(b"REGISTER\n").expect("write REGISTER");
+    stream
+        .write_all(format!("REGISTER {}\n", StateHeader::PROTOCOL_VERSION).as_bytes())
+        .expect("write REGISTER");
     let mut line = String::new();
     BufReader::new(stream.try_clone().expect("clone socket"))
         .read_line(&mut line)
@@ -300,7 +302,7 @@ fn shm_reader_liveness_child() {
             std::slice::from_raw_parts(data_b.as_ptr(), data_b.len()),
         )
     };
-    header.check_compatible().expect("protocol version 2");
+    header.check_compatible().expect("the server's SHM protocol version");
     let guard = SnapshotGuard::acquire(header, slot, a, b).expect("acquire the published snapshot");
 
     // Report what we read (rename = the parent never sees a partial file), then

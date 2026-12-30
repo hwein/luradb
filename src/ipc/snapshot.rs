@@ -5,9 +5,11 @@
 //! per-domain, key-sorted index of the live inline values);
 //! [`SnapshotPublisher`] pushes it through the [`SnapshotWriter`] whenever its
 //! content may have changed, checked on an interval and after every MemTable
-//! flush. Local clients read it lock-free via `SnapshotGuard` — for
-//! VLog-backed values the entry carries only a `is_vlog_pointer` flag and the
-//! client falls back to a command-ring GET.
+//! flush. Local clients read it lock-free via `SnapshotGuard`. A client falls
+//! back to a command-ring GET for a VLog-backed value (the entry carries only
+//! `is_vlog_pointer`) and, in a snapshot marked `truncated`,
+//! for a key it does not find in the last listed domain or in a domain that
+//! sorts after it.
 
 use crate::control::{slots, ControlPlane, Engine, Lifecycle};
 use crate::engines::lsm::domain::now_secs;
@@ -38,13 +40,15 @@ const SKIP_WARN_EVERY: u32 = 10;
 /// read back by clients via a validated pointer-cast (`rkyv::access`).
 #[derive(Archive, Deserialize, Serialize, Debug, PartialEq)]
 pub struct ShmSnapshot {
-    /// Position in the key-value write-ahead log up to which every record is
-    /// in the snapshot; never decreases from one snapshot to the next.
+    /// Position in the key-value write-ahead log the snapshot was cut at; never decreases from one snapshot to the next.
+    /// Unless `truncated`, every record up to it is in the snapshot.
     pub version: u64,
     /// Newest stamp among the shards' read snapshots.
     pub timestamp: u64,
     /// Active domains, sorted by name (allows the client a binary search).
     pub domains: Vec<ShmDomainIndex>,
+    /// True when the data did not fit the budget (7/8 of the data buffer): the last domain in `domains` may lack keys, and every active domain whose name sorts after it is left out. All other domains are complete.
+    pub truncated: bool,
 }
 
 /// One domain's key index inside the snapshot.
@@ -143,8 +147,8 @@ impl SnapshotBuilder {
     /// the cut runs on the calling thread; the reads and the serialization
     /// run on a thread of their own. Accumulation stops once a conservative
     /// budget (7/8 of the buffer) is hit; the domains after that one are left
-    /// out, the truncated result is logged and still published. Whether it
-    /// fits after serialization is the final call of
+    /// out, the result is marked `truncated`, logged and still published.
+    /// Whether it fits after serialization is the final call of
     /// [`SnapshotWriter::publish`].
     pub async fn build(&self) -> Result<BuiltSnapshot> {
         let directory = self.control.directory();
@@ -218,7 +222,8 @@ fn build_at(
         );
     }
 
-    let snapshot = ShmSnapshot { version: marks.lsn, timestamp, domains: domain_indices };
+    let snapshot =
+        ShmSnapshot { version: marks.lsn, timestamp, domains: domain_indices, truncated: truncation.is_some() };
     Ok(BuiltSnapshot { earliest_expiry: earliest_expiry(&snapshot), bytes: serialize_snapshot(&snapshot), marks })
 }
 
@@ -765,6 +770,7 @@ mod tests {
                     ShmEntry { key: b"c".to_vec(), value: Vec::new(), expire_at: 0, is_vlog_pointer: false, is_null: true },
                 ],
             }],
+            truncated: true,
         };
         let bytes = serialize_snapshot(&snap);
         assert_eq!(decode(&bytes), snap);
@@ -873,6 +879,110 @@ mod tests {
             assert!(total > 0, "at least one entry fits");
             assert!(total < 200, "snapshot must be truncated, got {total}");
         })
+    }
+
+    /// `max_snapshot_size` whose budget holds exactly seven entries of a
+    /// 2-byte key and a 7-byte value, 73 bytes each.
+    const SEVEN_ENTRIES: usize = 584;
+    /// The next smaller budget: the seventh of these entries does not fit.
+    const SIX_ENTRIES: usize = 576;
+
+    /// Puts `<prefix>0` up to `<prefix><n - 1>` into `domain`.
+    async fn put_entries(registry: &DomainRegistry, domain: &str, prefix: &str, n: usize) {
+        let store = registry.store(domain).await.unwrap();
+        for i in 0..n {
+            store.put(format!("{prefix}{i}").as_bytes(), b"vvvvvvv").await.unwrap();
+        }
+    }
+
+    async fn build_with(fx: &Fixture, max: usize) -> ShmSnapshot {
+        decode(&builder(fx, max).build().await.unwrap().bytes)
+    }
+
+    /// The keys of `name`, in snapshot order.
+    fn keys_of(snap: &ShmSnapshot, name: &str) -> Vec<String> {
+        let entries = &find(snap, name).unwrap().entries;
+        entries.iter().map(|e| String::from_utf8(e.key.clone()).unwrap()).collect()
+    }
+
+    // The flag is set exactly when an entry does not fit, not already when the
+    // budget is used up.
+    #[test]
+    fn shm_truncated_is_set_only_when_an_entry_does_not_fit() {
+        crate::core::engine_runtime::block_on(async {
+            let (_, registry, fx) = make_setup().await;
+            put_entries(&registry, "default", "k", 7).await;
+
+            let full = build_with(&fx, SEVEN_ENTRIES).await;
+            assert!(!full.truncated);
+            assert_eq!(keys_of(&full, "default").len(), 7);
+
+            let cut = build_with(&fx, SIX_ENTRIES).await;
+            assert!(cut.truncated);
+            assert_eq!(keys_of(&cut, "default"), ["k0", "k1", "k2", "k3", "k4", "k5"]);
+
+            assert!(!build_with(&fx, 1 << 20).await.truncated);
+        })
+    }
+
+    // The domain the budget ran out in is the last one listed, here without
+    // an entry; the domains sorting after it are left out.
+    #[test]
+    fn shm_truncated_snapshot_lists_the_cut_domain_last_and_omits_the_rest() {
+        crate::core::engine_runtime::block_on(async {
+            let (_, registry, fx) = make_setup().await;
+            for (name, prefix, n) in [("alpha", "k", 7), ("beta", "b", 1), ("gamma", "g", 1)] {
+                create(&fx, &registry, name).await;
+                put_entries(&registry, name, prefix, n).await;
+            }
+
+            let cut = build_with(&fx, SEVEN_ENTRIES).await;
+            assert!(cut.truncated);
+            assert_eq!(domain_names(&cut), ["alpha", "beta"]);
+            assert_eq!(keys_of(&cut, "alpha").len(), 7);
+            assert!(keys_of(&cut, "beta").is_empty());
+
+            let full = build_with(&fx, 1 << 20).await;
+            assert!(!full.truncated);
+            assert_eq!(domain_names(&full), ["alpha", "beta", "default", "gamma"]);
+        })
+    }
+
+    // A cut in the last domain leaves no domain out and still sets the flag.
+    #[test]
+    fn shm_truncated_in_the_last_domain_omits_no_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let (_, registry, fx) = make_setup().await;
+            create(&fx, &registry, "zeta").await;
+            put_entries(&registry, "zeta", "k", 7).await;
+
+            let cut = build_with(&fx, SIX_ENTRIES).await;
+            assert!(cut.truncated);
+            assert_eq!(domain_names(&cut), ["default", "zeta"]);
+            assert!(keys_of(&cut, "default").is_empty());
+            assert_eq!(keys_of(&cut, "zeta"), ["k0", "k1", "k2", "k3", "k4", "k5"]);
+        })
+    }
+
+    // Clients read the archive in place: the flag is one byte behind every
+    // other field of the root, which ends the buffer.
+    #[test]
+    fn shm_truncated_is_the_last_field_of_the_archived_snapshot() {
+        use std::mem::{offset_of, size_of};
+        let at = offset_of!(ArchivedShmSnapshot, truncated);
+        assert!(at > offset_of!(ArchivedShmSnapshot, version));
+        assert!(at > offset_of!(ArchivedShmSnapshot, timestamp));
+        assert!(at > offset_of!(ArchivedShmSnapshot, domains));
+
+        let bytes = |truncated| {
+            serialize_snapshot(&ShmSnapshot { version: 1, timestamp: 2, domains: Vec::new(), truncated })
+        };
+        let (whole, cut) = (bytes(false), bytes(true));
+        assert_eq!(whole.len(), cut.len());
+        let differing: Vec<usize> = (0..whole.len()).filter(|&i| whole[i] != cut[i]).collect();
+        let flag = whole.len() - size_of::<ArchivedShmSnapshot>() + at;
+        assert_eq!(differing, [flag]);
+        assert_eq!((whole[flag], cut[flag]), (0, 1));
     }
 
     // A domain four times the budget is read only up to the budget: the build

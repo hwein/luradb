@@ -4,6 +4,11 @@ All notable changes to LuraDB are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING** A shared-memory client names the SHM protocol version when it registers (`REGISTER <version>`); a registration without it or with another version is refused.
+- **BREAKING** The shared-memory snapshot carries a truncated flag, set when the key-value data did not fit the data buffer.
+
 ### Fixed
 
 - **BREAKING** Startup rejects a domains.default_domain that is not a valid domain name instead of creating that domain.

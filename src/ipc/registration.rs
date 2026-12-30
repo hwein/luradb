@@ -4,10 +4,16 @@
 //! its own cmd/resp ring quartet. Wire format is newline-framed text:
 //!
 //! ```text
-//!   request : REGISTER\n
+//!   request : REGISTER <protocol version>\n
 //!   success : OK <client_id> <cmd> <cmd_hdr> <resp> <resp_hdr>\n  + SCM_RIGHTS: doorbell pipe write end
-//!   failure : ERR <message>\n
+//!   failure : ERR unknown request\n
+//!             ERR unauthorized\n
+//!             ERR unsupported protocol version: …\n
+//!             ERR <message>\n  (the segments could not be created)
 //! ```
+//!
+//! The version is `StateHeader::PROTOCOL_VERSION`; a registration without it
+//! or with any other is refused.
 //!
 //! Segment names never contain spaces, so the reply is a single space-split
 //! line. The success line carries the write end of the client's doorbell pipe
@@ -28,6 +34,7 @@
 //! open, matching REST without auth.
 
 use super::dispatcher::{ClientConnection, ClientEvent};
+use super::protocol::StateHeader;
 use super::readers::ReaderRegistry;
 use crate::uds;
 use anyhow::{Context, Result};
@@ -38,7 +45,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Interest};
-use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::unix::{OwnedWriteHalf, UCred};
 use tokio::net::UnixListener;
 use tokio::sync::{mpsc, watch, Notify};
 
@@ -120,7 +127,7 @@ async fn handle_connection(
     mut shutdown: watch::Receiver<bool>,
 ) {
     // peer_cred must be read before the stream is split into halves.
-    let peer_trusted = !config.auth_enabled || peer_is_trusted(&stream, &config.trusted_uids);
+    let peer = stream.peer_cred().ok();
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -135,7 +142,7 @@ async fn handle_connection(
             return;
         }
     }
-    if line.trim() != REGISTER_REQUEST {
+    if line.split_whitespace().next() != Some(REGISTER_REQUEST) {
         let _ = write_half.write_all(b"ERR unknown request\n").await;
         return;
     }
@@ -143,13 +150,27 @@ async fn handle_connection(
     // 2. Trust gate (same UID check as serve_uds). The ring
     // protocol has no API-key path, so with auth on only trusted_uids may mint a
     // quartet; reject everyone else without touching shm.
-    if !peer_trusted {
+    if config.auth_enabled && !peer_is_trusted(peer.as_ref(), &config.trusted_uids) {
         tracing::warn!("[shm-reg] rejecting unauthorized registration (client {client_id})");
         let _ = write_half.write_all(b"ERR unauthorized\n").await;
         return;
     }
 
-    // 3. Mint the segment quartet + the server ring ends.
+    // 3. Version gate, before anything is created for the client.
+    if let Err(refusal) = check_version(&line) {
+        let or_unknown = |id: Option<String>| id.unwrap_or_else(|| "?".to_string());
+        let pid = or_unknown(peer.and_then(|c| c.pid()).map(|pid| pid.to_string()));
+        let uid = or_unknown(peer.map(|c| c.uid().to_string()));
+        let (sent, remedy) = (&refusal.sent, refusal.remedy());
+        tracing::warn!(
+            "[shm-reg] rejecting client {client_id} (pid {pid}, uid {uid}): sent SHM protocol version {sent}, this server speaks {}; {remedy}",
+            StateHeader::PROTOCOL_VERSION
+        );
+        let _ = write_half.write_all(refusal.reply().as_bytes()).await;
+        return;
+    }
+
+    // 4. Mint the segment quartet + the server ring ends.
     let kick = Arc::new(Notify::new());
     let (conn, names, slot_handle, doorbell) =
         match ClientConnection::create(
@@ -167,19 +188,19 @@ async fn handle_connection(
             }
         };
 
-    // 4. Hand the server ends to the dispatcher (which now owns the segments).
+    // 5. Hand the server ends to the dispatcher (which now owns the segments).
     if events.send(ClientEvent::Connect(Box::new(conn))).is_err() {
         return; // dispatcher gone (shutdown); the channel dropped `conn`, unlinking
     }
 
-    // 5. Register the reader slot — strictly before the reply:
+    // 6. Register the reader slot — strictly before the reply:
     // the client may pin as soon as it has read the `OK`, and a pin the
     // publisher cannot see would let it flip a buffer that is being read. The
     // event channel above is asynchronous and therefore no substitute. `lease`
     // frees the slot on every exit below, cancellation at an `.await` included.
     let lease = config.readers.register(slot_handle);
 
-    // 6. Reply with the segment names, the doorbell's write end attached.
+    // 7. Reply with the segment names, the doorbell's write end attached.
     // Ours closes right after: only the client's copy stays open.
     let reply = format!("OK {} {} {} {} {}\n", client_id, names[0], names[1], names[2], names[3]);
     let sent = send_with_fd(&write_half, reply.as_bytes(), doorbell.as_fd()).await;
@@ -191,7 +212,7 @@ async fn handle_connection(
         return;
     }
 
-    // 7. Keep the socket open; EOF/error = disconnect. Also stop on shutdown,
+    // 8. Keep the socket open; EOF/error = disconnect. Also stop on shutdown,
     // and on a kick: the publisher disconnects a client that blocks it too long.
     let mut buf = [0u8; 32];
     loop {
@@ -213,8 +234,56 @@ async fn handle_connection(
 /// A peer is trusted iff its kernel-verified UID is in `trusted_uids` — the same
 /// gate `serve_uds` applies. A missing UCred (should not happen on a UDS) counts
 /// as untrusted.
-fn peer_is_trusted(stream: &tokio::net::UnixStream, trusted_uids: &[u32]) -> bool {
-    stream.peer_cred().is_ok_and(|c| trusted_uids.contains(&c.uid()))
+fn peer_is_trusted(peer: Option<&UCred>, trusted_uids: &[u32]) -> bool {
+    peer.is_some_and(|c| trusted_uids.contains(&c.uid()))
+}
+
+/// A registration refused for its protocol version.
+#[derive(Debug)]
+struct VersionRefusal {
+    /// The version sent, `none` or `invalid`; never other text of the client.
+    sent: String,
+}
+
+impl VersionRefusal {
+    fn is_newer(&self) -> bool {
+        self.sent.parse::<u16>().is_ok_and(|sent| sent > StateHeader::PROTOCOL_VERSION)
+    }
+
+    fn remedy(&self) -> &'static str {
+        if self.is_newer() {
+            "update the server"
+        } else {
+            "update the client library"
+        }
+    }
+
+    fn reply(&self) -> String {
+        if self.is_newer() {
+            format!(
+                "ERR unsupported protocol version: this server speaks SHM protocol version {}; update the server\n",
+                StateHeader::PROTOCOL_VERSION
+            )
+        } else {
+            format!(
+                "ERR unsupported protocol version: this server speaks SHM protocol version {}; update the client library\n",
+                StateHeader::PROTOCOL_VERSION
+            )
+        }
+    }
+}
+
+/// Accepts a request line that names exactly this server's protocol version,
+/// written the one way it is written: `+3` or `03` is not 3.
+fn check_version(request: &str) -> Result<(), VersionRefusal> {
+    let mut args = request.split_whitespace().skip(1);
+    let sent = match (args.next(), args.next()) {
+        (None, _) => "none",
+        (Some(version), None) if version == StateHeader::PROTOCOL_VERSION.to_string() => return Ok(()),
+        (Some(version), None) if version.parse::<u16>().is_ok_and(|v| v.to_string() == version) => version,
+        _ => "invalid",
+    };
+    Err(VersionRefusal { sent: sent.to_string() })
 }
 
 /// Writes all of `bytes` with `fd` attached as `SCM_RIGHTS` to the first
@@ -380,7 +449,7 @@ mod tests {
     }
 
     async fn register(stream: &mut UnixStream) -> String {
-        stream.write_all(b"REGISTER\n").await.unwrap();
+        stream.write_all(format!("REGISTER {}\n", StateHeader::PROTOCOL_VERSION).as_bytes()).await.unwrap();
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
@@ -497,7 +566,7 @@ mod tests {
     /// Registers like a doorbell-aware client: the reply line
     /// via `recvmsg`, plus the doorbell pipe's write end attached to it.
     async fn register_with_doorbell(stream: &mut UnixStream) -> (String, OwnedFd) {
-        stream.write_all(b"REGISTER\n").await.unwrap();
+        stream.write_all(format!("REGISTER {}\n", StateHeader::PROTOCOL_VERSION).as_bytes()).await.unwrap();
         let mut line = Vec::new();
         let mut doorbell = None;
         let mut buf = [0u8; 256];
@@ -665,6 +734,123 @@ mod tests {
             );
 
             drop(stream);
+            server.stop().await;
+        })
+    }
+
+    /// Connects, sends `line` and returns the connection with the reply. The
+    /// limit only turns a server that never answers into a failure.
+    async fn send_line(sock: &Path, line: &str) -> (UnixStream, String) {
+        let mut stream = UnixStream::connect(sock).await.unwrap();
+        stream.write_all(line.as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        compio::time::timeout(Duration::from_secs(20), BufReader::new(&mut stream).read_line(&mut reply))
+            .await
+            .expect("no reply from the server")
+            .unwrap();
+        (stream, reply)
+    }
+
+    /// The reply to a refused version that names `remedy`.
+    fn refusal(remedy: &str) -> String {
+        let version = StateHeader::PROTOCOL_VERSION;
+        format!("ERR unsupported protocol version: this server speaks SHM protocol version {version}; {remedy}\n")
+    }
+
+    // The version is compared as text; a refusal names what was sent only as a
+    // number, `none` or `invalid`, and tells the outdated side to update.
+    #[test]
+    fn shm_register_version_names_what_was_sent() {
+        let v = StateHeader::PROTOCOL_VERSION;
+        assert!(check_version(&format!("REGISTER {v}")).is_ok());
+
+        let (old, new) = ("update the client library", "update the server");
+        let refused = [
+            ("REGISTER".to_string(), "none".to_string(), old),
+            (format!("REGISTER {}", v - 1), (v - 1).to_string(), old),
+            (format!("REGISTER {}", v + 1), (v + 1).to_string(), new),
+            (format!("REGISTER +{v}"), "invalid".to_string(), old),
+            (format!("REGISTER 0{v}"), "invalid".to_string(), old),
+            ("REGISTER x".to_string(), "invalid".to_string(), old),
+            ("REGISTER 65536".to_string(), "invalid".to_string(), old),
+            (format!("REGISTER {v} {v}"), "invalid".to_string(), old),
+        ];
+        for (request, sent, remedy) in refused {
+            let error = check_version(&request).unwrap_err();
+            assert_eq!(error.sent, sent, "{request:?}");
+            assert_eq!(error.remedy(), remedy, "{request:?}");
+            assert_eq!(error.reply(), refusal(remedy), "{request:?}");
+        }
+        assert!(!VersionRefusal { sent: v.to_string() }.is_newer(), "the server's own version is not newer");
+    }
+
+    // Every registration without exactly the server's version is refused and
+    // leaves nothing behind; the check comes before the rings are created.
+    #[test]
+    fn shm_register_version_refuses_a_missing_lower_higher_or_malformed_version() {
+        crate::core::engine_runtime::block_on(async {
+            let (registry, _dir) = make_registry().await;
+            let server = start_server(Arc::clone(&registry), 4096).await;
+            let v = StateHeader::PROTOCOL_VERSION;
+            let (old, new) = (refusal("update the client library"), refusal("update the server"));
+
+            let refused = [
+                ("REGISTER\n".to_string(), &old),
+                (format!("REGISTER {}\n", v - 1), &old),
+                (format!("REGISTER {}\n", v + 1), &new),
+                (format!("REGISTER +{v}\n"), &old),
+                (format!("REGISTER 0{v}\n"), &old),
+                ("REGISTER x\n".to_string(), &old),
+                (format!("REGISTER {v} {v}\n"), &old),
+            ];
+            for (line, expected) in &refused {
+                let (_stream, reply) = send_line(&server.sock, line).await;
+                assert_eq!(&reply, *expected, "{line:?}");
+            }
+            assert!(server.readers.snapshot().is_empty(), "a refused client got a reader slot");
+            let cmd_ring = |n: usize| shm_path(&format!("/luradb_{}_cmd_{n}", server.instance_id));
+            for n in 1..=refused.len() {
+                assert!(!Path::new(&cmd_ring(n)).exists(), "segment of refused client {n}");
+            }
+
+            let (stream, reply) = send_line(&server.sock, &format!("REGISTER {v}\n")).await;
+            assert!(reply.starts_with("OK 8 "), "{reply:?}");
+            assert_eq!(reply.split_whitespace().count(), 6, "{reply:?}");
+            assert!(Path::new(&cmd_ring(8)).exists());
+            assert_eq!(server.readers.snapshot().len(), 1);
+            drop(stream);
+            server.stop().await;
+
+            // No ring can be created at this size: only a check before the
+            // creation answers with the version.
+            let server = start_server(registry, 3000).await;
+            let (_stream, reply) = send_line(&server.sock, "REGISTER\n").await;
+            assert_eq!(reply, old);
+            server.stop().await;
+        })
+    }
+
+    // An untrusted peer never learns the server's version, and an unknown
+    // request is answered as such before anything else is checked.
+    #[test]
+    fn shm_register_version_is_checked_after_the_trust_gate() {
+        crate::core::engine_runtime::block_on(async {
+            let (registry, _dir) = make_registry().await;
+            let uid = unsafe { libc::getuid() };
+            let v = StateHeader::PROTOCOL_VERSION;
+            let newer = format!("REGISTER {}\n", v + 1);
+
+            let server = start_server_with_auth(Arc::clone(&registry), 4096, true, vec![uid.wrapping_add(1)]).await;
+            assert_eq!(send_line(&server.sock, &newer).await.1, "ERR unauthorized\n");
+            assert_eq!(send_line(&server.sock, "REGISTER\n").await.1, "ERR unauthorized\n");
+            assert_eq!(send_line(&server.sock, "HELLO\n").await.1, "ERR unknown request\n");
+            server.stop().await;
+
+            let server = start_server_with_auth(registry, 4096, true, vec![uid]).await;
+            assert_eq!(send_line(&server.sock, &newer).await.1, refusal("update the server"));
+            let (_stream, reply) = send_line(&server.sock, &format!("REGISTER {v}\n")).await;
+            assert!(reply.starts_with("OK "), "{reply:?}");
+            assert_eq!(send_line(&server.sock, "HELLO\n").await.1, "ERR unknown request\n");
             server.stop().await;
         })
     }

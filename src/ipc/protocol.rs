@@ -86,10 +86,8 @@ pub struct StateHeader {
 impl StateHeader {
     /// `LURADBSH` in ASCII.
     pub const MAGIC: u64 = 0x4C55_5241_4442_5348;
-    /// Current wire-protocol version. Bumped to 2 when the reader
-    /// counters left `StateHeader` for the per-client [`ReaderSlot`], so a
-    /// version-1 client must fail the gate instead of writing into `state`.
-    pub const PROTOCOL_VERSION: u16 = 0x0002;
+    /// Current version of the SHM protocol: the state header, the snapshot layout and the command rings; a client names it at registration.
+    pub const PROTOCOL_VERSION: u16 = 0x0003;
     pub const SIZE: usize = std::mem::size_of::<Self>();
 
     /// All-zero header (valid: every field is an atomic or padding). For callers
@@ -536,18 +534,18 @@ mod tests {
         assert_eq!(addr_of!(h.protocol_version) as usize - base, 40);
     }
 
-    // 2. Protocol version 2 is the gate that keeps a version-1 client out.
+    // The current protocol version is the gate that keeps a client of the previous version out.
     #[test]
-    fn test_protocol_version_two_rejects_version_one() {
-        assert_eq!(StateHeader::PROTOCOL_VERSION, 2);
+    fn test_protocol_version_rejects_the_previous_version() {
         let header = StateHeader::zeroed();
         header.init();
         assert!(header.check_compatible().is_ok());
 
-        header.protocol_version.store(1, Ordering::Release);
+        header.protocol_version.store(u32::from(StateHeader::PROTOCOL_VERSION - 1), Ordering::Release);
         assert!(matches!(
             header.check_compatible(),
-            Err(ProtocolError::VersionMismatch { client: 2, server: 1 })
+            Err(ProtocolError::VersionMismatch { client, server })
+                if client == StateHeader::PROTOCOL_VERSION && server == StateHeader::PROTOCOL_VERSION - 1
         ));
     }
 

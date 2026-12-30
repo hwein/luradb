@@ -672,11 +672,11 @@ mod tests {
     async fn search_around(json: &Arc<JsonEngine>, write: impl std::future::Future<Output = ()>) -> SearchResult {
         let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
         *json.search_parked.lock() = Some(Arc::clone(&hook));
-        let search = compio::runtime::spawn({
+        let mut search = compio::runtime::spawn({
             let json = Arc::clone(json);
             async move { json.search_documents("default", eq_query(&[("grp", json!("a"))])).await }
         });
-        hook.reached.notified().await;
+        hook.reached_by(&mut search).await;
         let registry = json.engine().snapshot_registry();
         assert_eq!(registry.active_count(), 1, "the parked search holds its snapshot");
         write.await;

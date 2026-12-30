@@ -6,17 +6,23 @@ use super::internal::{Call, Internal, Reply};
 use super::resources;
 use super::tools::{self, Role, Switches};
 use crate::engines::rel::MAX_STATEMENT_LEN;
+use crate::server::timing::Arrival;
 use axum::extract::connect_info::ConnectInfo;
 use axum::http::{header, request::Parts, HeaderValue, StatusCode};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ErrorData, Implementation, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-    ServerCapabilities, ServerConfig,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation, JsonObject,
+    ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ServerHandler;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
+
+/// Key in the `_meta` of a tool result: microseconds from the arrival of the
+/// HTTP request to the result.
+const DURATION_KEY: &str = "org.luradb/duration-us";
 
 #[derive(Clone)]
 pub(crate) struct LuraMcp {
@@ -28,6 +34,7 @@ pub(crate) struct LuraMcp {
 struct Invocation {
     authorization: Option<HeaderValue>,
     peer: Option<SocketAddr>,
+    arrival: Option<Arrival>,
     probe: Option<AuthProbe>,
 }
 
@@ -37,6 +44,7 @@ impl Invocation {
         Self {
             authorization: parts.and_then(|p| p.headers.get(header::AUTHORIZATION)).cloned(),
             peer: parts.and_then(|p| p.extensions.get::<ConnectInfo<SocketAddr>>()).map(|info| info.0),
+            arrival: parts.and_then(|p| p.extensions.get::<Arrival>()).copied(),
             probe: parts.and_then(|p| p.extensions.get::<AuthProbe>()).cloned(),
         }
     }
@@ -46,6 +54,19 @@ impl Invocation {
             probe.report(accepted);
         }
     }
+
+    /// `result` with the time the call took so far.
+    fn timed(&self, result: CallToolResult) -> CallToolResult {
+        match self.arrival {
+            Some(arrival) => with_duration(result, arrival.0.elapsed()),
+            None => result,
+        }
+    }
+}
+
+fn with_duration(result: CallToolResult, elapsed: Duration) -> CallToolResult {
+    let meta = JsonObject::from_iter([(DURATION_KEY.to_string(), (elapsed.as_micros() as u64).into())]);
+    result.with_meta(Some(meta.into()))
 }
 
 /// Stands in for the result once the credential was refused: the response
@@ -114,7 +135,7 @@ impl ServerHandler for LuraMcp {
                 Some(Ok(plan)) => plan,
                 // Nothing runs: the credential still has to be valid.
                 Some(Err(refusal)) => {
-                    return if self.authorized(&invocation).await { Ok(refusal.into_result().into()) } else { Err(refused()) };
+                    return if self.authorized(&invocation).await { Ok(invocation.timed(refusal.into_result()).into()) } else { Err(refused()) };
                 }
                 None => {
                     return if self.authorized(&invocation).await {
@@ -125,7 +146,7 @@ impl ServerHandler for LuraMcp {
                 }
             };
             let replies = self.run(&invocation, &plan.calls).await.ok_or_else(refused)?;
-            Ok(plan.result(&replies).into())
+            Ok(invocation.timed(plan.result(&replies)).into())
         }
     }
 
@@ -159,5 +180,22 @@ impl ServerHandler for LuraMcp {
             let replies = self.run(&invocation, &read.calls()).await.ok_or_else(refused)?;
             read.result(&request.uri, &replies).map(Into::into)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_duration_is_in_whole_microseconds() {
+        let meta = |elapsed: Duration| {
+            let result = with_duration(CallToolResult::structured(json!({ "value": "clé" })), elapsed);
+            serde_json::to_value(result).unwrap()["_meta"].clone()
+        };
+        assert_eq!(meta(Duration::from_micros(1500)), json!({ "org.luradb/duration-us": 1500 }));
+        assert_eq!(meta(Duration::ZERO), json!({ "org.luradb/duration-us": 0 }));
+        assert_eq!(meta(Duration::from_secs(2)), json!({ "org.luradb/duration-us": 2_000_000 }));
     }
 }

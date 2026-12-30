@@ -112,7 +112,7 @@ fn write_blocked_response() -> utoipa::openapi::Response {
 /// API contract version (SemVer) — independent of the server version in Cargo.toml.
 /// Breaking bumps the middle digit, anything else the last. Single source of
 /// truth; the OpenAPI contract and GET /version both read from here.
-pub const API_VERSION: &str = "0.23.0";
+pub const API_VERSION: &str = "0.23.1";
 
 struct VersionInfo;
 
@@ -503,7 +503,14 @@ pub fn router_inline(state: AppState, trusted_cidrs: Arc<Vec<ParsedCidr>>) -> Ro
             Under overload, any endpoint may answer 503 Service Unavailable (text/plain) \
             with `Retry-After: 1`; the request was not processed and may be retried. \
             While disk space or memory runs short, writes answer 507 Insufficient Storage \
-            (text/plain) with `Retry-After: 5` and are not applied; reads go on."
+            (text/plain) with `Retry-After: 5` and are not applied; reads go on. \
+            Every response to a request with a valid API key, and with `auth.enabled = false` every \
+            response, carries `Server-Timing: total;dur=<milliseconds>` with three decimals: the time \
+            the server took from receiving the request head to the response head. It includes \
+            receiving the request body; for a streamed response it ends where the stream begins. \
+            With auth on, routes that check no key, such as GET /health, never carry it. \
+            An MCP tool result carries the time from the same start to the result in \
+            `_meta` as `org.luradb/duration-us`, in whole microseconds."
     )
 )]
 pub struct ApiDoc;

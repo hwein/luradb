@@ -586,3 +586,86 @@ fn an_open_event_stream_does_not_hold_the_shutdown() {
     assert_eq!(done_rx.recv_timeout(Duration::from_secs(30)), Ok(true));
     drop(stream);
 }
+
+/// The answer is a tool result with a whole number of microseconds as its only
+/// `_meta` entry, and these other fields.
+fn assert_timed_result(answer: &Answer, structured: Value, text: &str, is_error: bool) {
+    let result = answer.result();
+    let meta = result["_meta"].as_object().unwrap_or_else(|| panic!("no _meta: {result}"));
+    assert_eq!(meta.len(), 1, "{result}");
+    assert!(meta["org.luradb/duration-us"].is_u64(), "{result}");
+    assert_eq!(result["structuredContent"], structured);
+    assert_eq!(result["content"], json!([{ "type": "text", "text": text }]));
+    assert_eq!(result["isError"], json!(is_error));
+}
+
+#[test]
+fn mcp_duration_on_a_read() {
+    with_mcp(
+        |_| {},
+        |rest, mcp| async move {
+            let put = http("PUT", "/store-api/kv/default/keys/k", &[], "clé");
+            assert_eq!(super::tests::request(rest, &put).await.0, 200);
+            let mut client = Client::new(mcp, None);
+            assert_eq!(client.initialize().await.status, 200);
+            let answer = client.call("kv_get", json!({"domain": "default", "key": "k"})).await;
+            assert_timed_result(&answer, json!({"value": "clé"}), r#"{"value":"clé"}"#, false);
+        },
+    );
+}
+
+#[test]
+fn mcp_duration_on_a_write() {
+    with_mcp(
+        |cfg| cfg.mcp.read_only = false,
+        |_, mcp| async move {
+            let mut client = Client::new(mcp, None);
+            assert_eq!(client.initialize().await.status, 200);
+            let answer = client.call("kv_put", json!({"domain": "default", "key": "k", "value": "clé"})).await;
+            assert_timed_result(&answer, json!({"status": 200}), r#"{"status":200}"#, false);
+        },
+    );
+}
+
+// The route's error, with auth on.
+#[test]
+fn mcp_duration_on_a_failed_call() {
+    let admin_key = "lura_mcp_duration_admin";
+    with_mcp(
+        |cfg| with_admin(cfg, admin_key),
+        |rest, mcp| async move {
+            let key = create_user(rest, admin_key, "zoe").await;
+            let mut client = Client::new(mcp, Some(&key));
+            assert_eq!(client.initialize().await.status, 200);
+            let answer = client.call("kv_get", json!({"domain": "default", "key": "k"})).await;
+            assert_timed_result(&answer, Value::Null, "HTTP 403 Forbidden: Forbidden", true);
+        },
+    );
+}
+
+#[test]
+fn mcp_duration_on_refused_arguments() {
+    with_mcp(
+        |_| {},
+        |_, mcp| async move {
+            let mut client = Client::new(mcp, None);
+            assert_eq!(client.initialize().await.status, 200);
+            let answer = client.call("kv_get", json!({"domain": "default"})).await;
+            assert_timed_result(&answer, Value::Null, "missing argument 'key'", true);
+        },
+    );
+}
+
+#[test]
+fn mcp_duration_not_on_a_protocol_error() {
+    with_mcp(
+        |_| {},
+        |_, mcp| async move {
+            let mut client = Client::new(mcp, None);
+            assert_eq!(client.initialize().await.status, 200);
+            let message = client.call("no_such_tool", json!({})).await.message.unwrap();
+            assert_eq!(message["error"]["message"], json!("tool 'no_such_tool' is not available"));
+            assert!(!message.to_string().contains("_meta"), "{message}");
+        },
+    );
+}

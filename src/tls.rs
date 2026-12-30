@@ -6,6 +6,7 @@
 //! `auto::Builder::serve_connection_with_upgrades`.
 
 use crate::server::serve_connection;
+use crate::server::timing::ServerTiming;
 use axum::extract::connect_info::ConnectInfo;
 use axum::http::Extensions;
 use axum::Router;
@@ -67,6 +68,7 @@ pub async fn serve_tls(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     router: Router,
+    timing: ServerTiming,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut connections = tokio::task::JoinSet::new();
@@ -113,6 +115,7 @@ pub async fn serve_tls(
                         move |ext: &mut Extensions| {
                             ext.insert(ConnectInfo(peer_addr));
                         },
+                        timing,
                         shutdown,
                         "tls",
                     )
@@ -235,7 +238,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let router = Router::new().route("/ping", get(|| async { "pong" }));
         let (tx, rx) = watch::channel(false);
-        let handle = tokio::spawn(serve_tls(listener, acceptor, router, rx));
+        let handle = tokio::spawn(serve_tls(listener, acceptor, router, ServerTiming::Off, rx));
 
         // http/1.1: negotiate it explicitly and do a real request/response.
         let connector = tokio_rustls::TlsConnector::from(test_client_config(vec![b"http/1.1".to_vec()]));
@@ -268,6 +271,32 @@ mod tests {
         handle.await.unwrap();
     }
 
+    // The listener's setting decides over HTTPS as over HTTP.
+    #[tokio::test]
+    async fn server_timing_over_https() {
+        for (timing, expected) in [(ServerTiming::All, 1), (ServerTiming::Off, 0)] {
+            let acceptor = load_tls_acceptor(&fixture_cert_path(), &fixture_key_path()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = Router::new().route("/ping", get(|| async { "pong" }));
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(serve_tls(listener, acceptor, router, timing, rx));
+
+            let connector = tokio_rustls::TlsConnector::from(test_client_config(vec![b"http/1.1".to_vec()]));
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut tls = connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+            tls.write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+            let mut buf = Vec::new();
+            tls.read_to_end(&mut buf).await.unwrap();
+            let response = String::from_utf8_lossy(&buf);
+            assert!(response.contains("200 OK"), "{response}");
+            assert_eq!(response.matches("server-timing: total;dur=").count(), expected, "{timing:?}: {response}");
+
+            tx.send(true).unwrap();
+            handle.await.unwrap();
+        }
+    }
+
     // HTTP and HTTPS must serve the same router at the same time, each on
     // its own port.
     #[tokio::test]
@@ -280,7 +309,7 @@ mod tests {
 
         let router = Router::new().route("/ping", get(|| async { "pong" }));
         let (tx, rx) = watch::channel(false);
-        let tls_handle = tokio::spawn(serve_tls(tls_listener, acceptor, router.clone(), rx));
+        let tls_handle = tokio::spawn(serve_tls(tls_listener, acceptor, router.clone(), ServerTiming::Off, rx));
         let http_handle =
             tokio::spawn(async move { axum::serve(http_listener, router.into_make_service()).await });
 

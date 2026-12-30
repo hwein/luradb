@@ -4,6 +4,11 @@ All notable changes to LuraDB are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **BREAKING** API: every REST response to a request with a valid API key carries a Server-Timing header with the time the server took from the request head to the response head.
+- **BREAKING** API: every MCP tool result carries the time the server took for the call in _meta (org.luradb/duration-us).
+
 ### Changed
 
 - **BREAKING** A shared-memory client names the SHM protocol version when it registers (`REGISTER <version>`); a registration without it or with another version is refused.

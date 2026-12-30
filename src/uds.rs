@@ -6,6 +6,7 @@
 
 use crate::auth::middleware::TrustedPeer;
 use crate::server::serve_connection;
+use crate::server::timing::ServerTiming;
 use axum::extract::connect_info::ConnectInfo;
 use axum::http::Extensions;
 use axum::Router;
@@ -109,6 +110,7 @@ pub async fn serve_uds(
                             ext.insert(TrustedPeer);
                         }
                     },
+                    ServerTiming::rest(auth_enabled),
                     connection_shutdown.clone(),
                     "uds",
                 ));

@@ -3,7 +3,7 @@
 //! Sits before the existing middleware stack:
 //!   Request → AuthMiddleware → DomainResolver → RateLimiter → Handler
 
-use crate::auth::{AccessLevel, AuthCache};
+use crate::auth::{AccessLevel, AuthCache, UserRecord, UserRole};
 use crate::control::Engine;
 use axum::{
     extract::Request,
@@ -25,6 +25,10 @@ pub struct TrustedPeer;
 /// routes.
 #[derive(Clone, Copy, Debug)]
 pub struct McpInternal;
+
+/// Marker on every response to a request that passed the key check.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyAccepted;
 
 /// Extracts `(engine, domain, management)` from domain-scoped API paths;
 /// an engine of `None` is the domain as a whole:
@@ -156,14 +160,23 @@ pub async fn auth_layer(
     // UDS peers with a trusted UID are authenticated by the kernel.
     if request.extensions().get::<TrustedPeer>().is_some() {
         request.extensions_mut().insert(AuthOutcome::Full);
-        return next.run(request).await;
+        return key_accepted(next.run(request).await);
     }
 
     let user = match cache.resolve_bearer(request.headers(), mcp_internal, crate::auth::now_secs()).await {
         Some(u) => u,
         None => return unauthorized(),
     };
+    key_accepted(run_permitted(&cache, &user, &path, request, next).await)
+}
 
+fn key_accepted(mut response: Response) -> Response {
+    response.extensions_mut().insert(KeyAccepted);
+    response
+}
+
+/// Runs the request of `user` to `path` if their role or permissions allow it.
+async fn run_permitted(cache: &AuthCache, user: &UserRecord, path: &str, mut request: Request, next: Next) -> Response {
     // Whitelist (/version handshake, whoami): any valid
     // key passes for these paths, no domain permission or admin role
     // required. Must come after user resolution (so an invalid key still
@@ -173,7 +186,6 @@ pub async fn auth_layer(
         return next.run(request).await;
     }
 
-    use crate::auth::UserRole;
     if user.role == UserRole::Admin {
         request.extensions_mut().insert(AuthOutcome::Full);
         return next.run(request).await;
@@ -181,13 +193,13 @@ pub async fn auth_layer(
 
     // Domain listings are open to every user; the handler filters them by the
     // user's permissions. Creating a domain (POST) stays admin-only.
-    if is_domain_listing(&path) && matches!(*request.method(), Method::GET | Method::HEAD) {
+    if is_domain_listing(path) && matches!(*request.method(), Method::GET | Method::HEAD) {
         request.extensions_mut().insert(AuthUser(user.name.clone()));
         return next.run(request).await;
     }
 
     // Regular user: check domain permission
-    let (engine, domain, management) = match extract_domain(&path) {
+    let (engine, domain, management) = match extract_domain(path) {
         Some(x) => x,
         None => {
             // Path doesn't include a domain (e.g. /auth/*, /metrics, /config).
@@ -212,7 +224,7 @@ pub async fn auth_layer(
     // acts as Write on keys and documents. `/sql` never requires more than
     // Read here — the exact statement level is the handler's job
     // (`enforce_sql_level`).
-    let required_min = if is_write_request(request.method(), &path) {
+    let required_min = if is_write_request(request.method(), path) {
         AccessLevel::Write
     } else {
         AccessLevel::Read

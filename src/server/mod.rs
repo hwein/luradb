@@ -15,6 +15,9 @@ mod mcp_tests;
 mod migrate;
 pub(crate) mod recovery;
 mod shard;
+pub(crate) mod timing;
+#[cfg(test)]
+mod timing_tests;
 #[cfg(test)]
 mod write_phases;
 
@@ -39,7 +42,8 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use timing::{Arrival, ServerTiming};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -340,11 +344,13 @@ fn connection_builder() -> auto::Builder<TokioExecutor> {
 /// `shutdown` flips — then hyper closes it gracefully (GOAWAY on h2,
 /// `Connection: close` on HTTP/1.1) and an in-flight request still finishes,
 /// instead of the drain having to wait out its cap. `extend` adds the
-/// listener's connection info to every request.
+/// listener's connection info to every request; `timing` says which responses
+/// carry `Server-Timing`.
 pub(crate) async fn serve_connection<I, F>(
     io: I,
     router: Router,
     extend: F,
+    timing: ServerTiming,
     mut shutdown: watch::Receiver<bool>,
     tag: &str,
 ) where
@@ -352,10 +358,18 @@ pub(crate) async fn serve_connection<I, F>(
     F: Fn(&mut Extensions) + Send + 'static,
 {
     let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let arrival = Arrival(Instant::now());
         extend(req.extensions_mut());
+        req.extensions_mut().insert(arrival);
         #[cfg(test)]
         crate::core::write_trace::arrive(req.extensions_mut());
-        router.clone().oneshot(req)
+        let response = router.clone().oneshot(req);
+        async move {
+            response.await.map(|mut response| {
+                timing.add_to(&mut response, arrival.0.elapsed());
+                response
+            })
+        }
     });
     let builder = connection_builder();
     let conn = builder.serve_connection_with_upgrades(io, service);
@@ -490,16 +504,17 @@ async fn run_frontend(
             shutdown_rx.clone(),
         )));
     }
+    let timing = ServerTiming::rest(config.auth.enabled);
     if let Some((listener, acceptor)) = tls_listener {
         tracing::info!("Listening on https://{}", listener.local_addr()?);
-        tasks.push(tokio::spawn(tls::serve_tls(listener, acceptor, app.clone(), shutdown_rx.clone())));
+        tasks.push(tokio::spawn(tls::serve_tls(listener, acceptor, app.clone(), timing, shutdown_rx.clone())));
     }
     let mut http_addr = None;
     if let Some(listener) = http_listener {
         let addr = listener.local_addr()?;
         tracing::info!("Listening on http://{}", addr);
         http_addr = Some(addr);
-        tasks.push(tokio::spawn(serve_http(listener, app, shutdown_rx)));
+        tasks.push(tokio::spawn(serve_http(listener, app, timing, shutdown_rx)));
     }
 
     Ok(Listeners { http_addr, mcp_addr, shutdown_tx, tasks, uds_path: config.server.unix_socket_path.clone() })
@@ -520,8 +535,8 @@ async fn serve_mcp(
         }
     };
     match acceptor {
-        Some(acceptor) => tls::serve_tls(listener, acceptor, app, shutdown).await,
-        None => serve_http(listener, app, shutdown).await,
+        Some(acceptor) => tls::serve_tls(listener, acceptor, app, ServerTiming::Off, shutdown).await,
+        None => serve_http(listener, app, ServerTiming::Off, shutdown).await,
     }
 }
 
@@ -529,7 +544,12 @@ async fn serve_mcp(
 /// handshake: serves until `shutdown` flips, then drains in-flight
 /// connections (5 s cap) before returning.
 #[allow(clippy::disallowed_methods, reason = "runs on the frontend runtime")]
-async fn serve_http(listener: TcpListener, router: Router, mut shutdown: watch::Receiver<bool>) {
+async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    timing: ServerTiming,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut connections = JoinSet::new();
     let connection_shutdown = shutdown.clone();
     loop {
@@ -559,6 +579,7 @@ async fn serve_http(listener: TcpListener, router: Router, mut shutdown: watch::
                     move |ext: &mut Extensions| {
                         ext.insert(ConnectInfo(peer_addr));
                     },
+                    timing,
                     connection_shutdown.clone(),
                     "http",
                 ));
@@ -1044,7 +1065,7 @@ mod tests {
     }
 
     /// [`with_server`] on the test config as changed by `tune`.
-    fn with_tuned_server<F, Fut>(tune: impl FnOnce(&mut LuraConfig), client: F)
+    pub(super) fn with_tuned_server<F, Fut>(tune: impl FnOnce(&mut LuraConfig), client: F)
     where
         F: FnOnce(SocketAddr) -> Fut,
         Fut: Future<Output = ()>,

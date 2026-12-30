@@ -771,6 +771,7 @@ mod tests {
             let value = json!("a".repeat(300));
             json.put_document("default", "a", json!({"city": value})).await.unwrap();
             put_raw(&json, &whole_entry(&json, &"x".repeat(300), "a")).await;
+            put_raw(&json, &whole_entry(&json, &"a".repeat(300), "a")).await;
 
             let status = reindex(&json).await;
             assert!(matches!(status, ReindexStatus::Completed { processed: 1, skipped: 0, .. }), "got: {status:?}");

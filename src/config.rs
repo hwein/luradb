@@ -81,8 +81,8 @@ impl LuraConfig {
     /// Raises `rel.lsm.max_key_length` to the least that takes the keys of
     /// domain names up to `domains.max_name_length`, and
     /// `json.lsm.max_key_length` to its lower bound, which leaves document
-    /// keys at least that length minus 2; returns a warning for each raised
-    /// value.
+    /// keys at least that length minus 2, at most 256; returns a warning for
+    /// each raised value.
     pub fn raise_key_lengths(&mut self) -> Vec<String> {
         let names = self.domains.max_name_length;
         let mut warnings = Vec::new();

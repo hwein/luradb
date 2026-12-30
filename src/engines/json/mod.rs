@@ -52,7 +52,8 @@ const DOC_WRITE_SHARDS: usize = 64;
 
 /// Upper bound on document keys; `json.lsm.max_key_length` may cap it further.
 const MAX_DOCUMENT_KEY_LENGTH: usize = 256;
-/// Documents per re-index batch and the throttle pause between batches.
+/// Documents, then index entries, per re-index batch, and the throttle pause
+/// between batches.
 const REINDEX_BATCH_SIZE: usize = 500;
 const REINDEX_PAUSE_MS: u64 = 10;
 /// Finished re-index tasks whose status stays readable, per domain.
@@ -1466,9 +1467,9 @@ mod tests {
         })
     }
 
-    // 36. Keys valid per config but too long for the composite LSM key are
-    //     rejected upfront with InvalidKey (400), not StorageError (500);
-    //     keys at the effective limit still work.
+    // 36. Keys longer than json.lsm.max_key_length minus the internal prefix
+    //     are rejected by validate_document_key with InvalidKey (400), not
+    //     StorageError (500); keys at that limit still work.
     #[test]
     fn test_overlong_key_invalid_key_not_storage_error() {
         crate::core::engine_runtime::block_on(async {
@@ -1478,7 +1479,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(err, JsonStoreError::InvalidKey(_)), "got: {err}");
-            // 235 + 21 bytes overhead = LSM limit 256 → still valid.
+            // 235 = json.lsm.max_key_length (256) - 21 prefix bytes → still valid.
             json.put_document("default", &"x".repeat(235), json!({})).await.unwrap();
         })
     }

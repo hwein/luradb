@@ -678,13 +678,13 @@ mod tests {
         })
     }
 
-    // 9. A key within max_document_key_length but too long for the composite
-    //    LSM key is skipped (failed+errors), the import continues.
+    // 9. A key longer than json.lsm.max_key_length minus the internal prefix
+    //    is skipped (failed+errors), the import continues.
     #[test]
     fn test_bulk_load_skips_overlong_key() {
         crate::core::engine_runtime::block_on(async {
             let (json, _dir) = make_engine().await;
-            let long_key = "k".repeat(250); // 250 + 21 bytes overhead > LSM limit 256
+            let long_key = "k".repeat(250); // > json.lsm.max_key_length (256) - 21 prefix bytes
             let docs = vec![
                 (Some("ok-1".to_string()), json!({"n": 1})),
                 (Some(long_key.clone()), json!({"n": 2})),

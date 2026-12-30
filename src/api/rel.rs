@@ -73,6 +73,7 @@ impl From<RelStoreError> for ApiError {
             | RelStoreError::SequenceExhausted { .. }
             | RelStoreError::ObjectAlreadyExists { .. }
             | RelStoreError::ViewDependencyConflict { .. }
+            | RelStoreError::TableReferenced { .. }
             | RelStoreError::CrossEngineTargetUnavailable { .. }
             | RelStoreError::CrossEngineLinkMissing { .. } => StatusCode::CONFLICT,
             // 403 — missing read access to a cross-engine link's target domain,
@@ -226,7 +227,7 @@ pub(super) fn dml_result_json(r: &DmlResult) -> Value {
         (status = 400, description = "Syntax, type, parameter-count, or expand error", body = String, content_type = "text/plain"),
         (status = 403, description = "Access level too low for this statement", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain, table, column, or index not found", body = String, content_type = "text/plain"),
-        (status = 409, description = "Conflict — duplicate key, unique violation, name collision, …", body = String, content_type = "text/plain"),
+        (status = 409, description = "Conflict — duplicate key, unique violation, name collision, DROP TABLE of a table that another table references, …", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 413, description = "Response exceeds max_response_bytes, or the request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 429, description = "Per-domain request budget exceeded", body = String, content_type = "text/plain"),
@@ -1628,6 +1629,52 @@ mod tests {
 
             drop(pooled);
             engine.join().unwrap();
+        })
+    }
+
+    #[test]
+    fn ddl_refs_rest_statuses_and_texts() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_default_app().await;
+            assert_all_ok(
+                &app,
+                &[
+                    "CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE)",
+                    "CREATE TABLE child (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES parent)",
+                    "INSERT INTO parent VALUES (1, 'a')",
+                ],
+            )
+            .await;
+            let (status, text) = run_sql(&app, "DROP TABLE parent").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            assert_eq!(
+                text,
+                "table 'parent' is referenced by child.p_id (drop the column); remove these references first"
+            );
+
+            assert_all_ok(&app, &["ALTER TABLE parent RENAME TO p2"]).await;
+            let (status, text) = request(&app, Method::GET, "/store-api/rel/default/tables/child", None).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert!(text.contains(r#""references":"p2""#), "{text}");
+
+            assert_all_ok(&app, &["INSERT INTO child VALUES (1, 1)"]).await;
+            for (stmt, expected, body) in [
+                (
+                    "INSERT INTO child VALUES (2, 9)",
+                    StatusCode::CONFLICT,
+                    "REFERENCES target of column 'p_id' is missing in table 'p2'",
+                ),
+                (
+                    "DROP INDEX parent_code_key",
+                    StatusCode::BAD_REQUEST,
+                    "invalid schema: index 'parent_code_key' backs the UNIQUE constraint on column 'code' \
+                     and cannot be dropped (v1)",
+                ),
+            ] {
+                let (status, text) = run_sql(&app, stmt).await;
+                assert_eq!((status, text.as_str()), (expected, body), "{stmt}");
+            }
+            assert_all_ok(&app, &["ALTER TABLE child DROP COLUMN p_id", "DROP TABLE p2"]).await;
         })
     }
 }

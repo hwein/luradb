@@ -149,6 +149,60 @@ impl TableSchema {
     pub fn primary_key_type(&self) -> Option<ColumnType> {
         self.columns.iter().find(|c| c.primary_key).map(|c| c.col_type)
     }
+
+    /// The index a `UNIQUE` column constraint rests on: the column's first
+    /// unique index, whatever its name.
+    fn constraint_index(&self, column: &str) -> Option<&IndexMeta> {
+        if !self.columns.iter().any(|c| c.name == column && c.unique) {
+            return None;
+        }
+        self.indexes.iter().find(|ix| ix.unique && ix.column == column)
+    }
+
+    /// Points the link columns on `from` to `to`; `true` if there was one.
+    fn relink(&mut self, from: &str, to: &str) -> bool {
+        let mut changed = false;
+        for column in self.columns.iter_mut().filter(|c| c.links_to(from)) {
+            column.references = Some(to.to_string());
+            changed = true;
+        }
+        changed
+    }
+}
+
+impl ColumnDef {
+    /// Whether rows of this column are checked against table `target`: the
+    /// clause of a `KVREF`/`JSONREF` column never is.
+    fn links_to(&self, target: &str) -> bool {
+        self.references.as_deref() == Some(target)
+            && !matches!(self.col_type, ColumnType::KvRef | ColumnType::JsonRef)
+    }
+}
+
+/// The link columns on table `target` among `objects`, sorted, each with the
+/// way to remove it.
+fn references_to(objects: &HashMap<String, CatalogEntry>, target: &str) -> Vec<String> {
+    let tables = objects.values().filter_map(|e| match e {
+        CatalogEntry::Table(t) => Some(t),
+        CatalogEntry::View(_) => None,
+    });
+    let mut places: Vec<String> = tables
+        .flat_map(|table| {
+            table.columns.iter().filter(|c| c.links_to(target)).map(|column| {
+                let name = &table.name;
+                let remedy = if column.primary_key || table.constraint_index(&column.name).is_some() {
+                    format!("drop table {name}")
+                } else if table.indexes.iter().any(|ix| ix.column == column.name) {
+                    "drop its indexes, then the column".to_string()
+                } else {
+                    "drop the column".to_string()
+                };
+                format!("{name}.{} ({remedy})", column.name)
+            })
+        })
+        .collect();
+    places.sort();
+    places
 }
 
 /// A view: only the raw SELECT text is stored here. Binding/validation/inlining
@@ -715,7 +769,8 @@ impl RelCatalog {
     /// object's *kind* atomically with the delete, closing the check-then-lock
     /// TOCTOU where a concurrent re-`CREATE` of the same name as a different
     /// kind could otherwise be dropped by mistake; the map lets a
-    /// view depending on `name` be caught atomically too.
+    /// view depending on `name` be caught atomically too. After `check`, a
+    /// table that a `REFERENCES` column of another table points to is refused.
     pub async fn drop_object_checked(
         &self,
         domains: &RelDomainRegistry,
@@ -739,6 +794,12 @@ impl RelCatalog {
             }
         };
         check(&removed, &prospective)?;
+        if let CatalogEntry::Table(table) = &removed {
+            let references = references_to(&prospective, &table.name);
+            if !references.is_empty() {
+                return Err(RelStoreError::TableReferenced { table: key, references });
+            }
+        }
 
         self.engine.delete(&cat_key(&prefix, &key)).await?;
         let count = {
@@ -1294,8 +1355,9 @@ impl RelCatalog {
         Ok(schema)
     }
 
-    /// `ALTER TABLE ... RENAME TO` — `table_id` is stable, only the name
-    /// (and its `CAT:` key) changes.
+    /// `ALTER TABLE ... RENAME TO` — `table_id` is stable; the name (and its
+    /// `CAT:` key) changes, and the `REFERENCES` columns of the domain that
+    /// point to the table follow it.
     pub async fn rename_table(
         &self,
         domains: &RelDomainRegistry,
@@ -1307,8 +1369,8 @@ impl RelCatalog {
     }
 
     /// Like [`rename_table`], but runs `check` against the prospective
-    /// per-domain map (the table already renamed) under the same `ddl_lock`
-    /// acquisition as the mutation.
+    /// per-domain map (the table already renamed, references included) under
+    /// the same `ddl_lock` acquisition as the mutation.
     pub async fn rename_table_checked(
         &self,
         domains: &RelDomainRegistry,
@@ -1337,29 +1399,40 @@ impl RelCatalog {
             });
         }
 
-        schema.name = to_name.clone();
         let mut prospective = self.entries.read().get(&prefix).cloned().unwrap_or_default();
         prospective.remove(&table_name);
-        prospective.insert(to_name.clone(), CatalogEntry::Table(schema.clone()));
+        // The objects to store: the renamed table and every other one whose
+        // references moved.
+        let mut changed = vec![to_name.clone()];
+        if to_name != table_name {
+            schema.relink(&table_name, &to_name);
+            for (name, entry) in prospective.iter_mut() {
+                if let CatalogEntry::Table(other) = entry {
+                    if other.relink(&table_name, &to_name) {
+                        changed.push(name.clone());
+                    }
+                }
+            }
+        }
+        schema.name = to_name.clone();
+        prospective.insert(to_name, CatalogEntry::Table(schema.clone()));
         check(&prospective)?;
 
-        let entry = CatalogEntry::Table(schema.clone());
-        self.engine
-            .write_batch(vec![
-                BatchOp::Delete {
-                    key: cat_key(&prefix, &table_name),
-                },
-                BatchOp::Put {
-                    key: cat_key(&prefix, &to_name),
-                    value: serde_json::to_vec(&entry)?,
-                },
-            ])
-            .await?;
+        let mut ops = vec![BatchOp::Delete {
+            key: cat_key(&prefix, &table_name),
+        }];
+        for name in &changed {
+            ops.push(BatchOp::Put {
+                key: cat_key(&prefix, name),
+                value: serde_json::to_vec(&prospective[name])?,
+            });
+        }
+        self.engine.write_batch(ops).await?;
         {
             let mut cache = self.entries.write();
             let m = cache.entry(prefix).or_default();
             m.remove(&table_name);
-            m.insert(to_name, entry);
+            m.extend(changed.into_iter().filter_map(|name| prospective.remove_entry(&name)));
         }
         Ok(schema)
     }
@@ -1467,8 +1540,9 @@ impl RelCatalog {
     }
 
     /// `DROP INDEX` — addressed by name alone (domain-wide namespace).
-    /// The implicit index backing a `UNIQUE` column constraint cannot be
-    /// dropped (v1): it is tied to the constraint, not freestanding.
+    /// The index backing a `UNIQUE` column constraint (the column's first
+    /// unique index) cannot be dropped (v1): it is tied to the constraint,
+    /// not freestanding.
     pub async fn drop_index(
         &self,
         domains: &RelDomainRegistry,
@@ -1491,12 +1565,9 @@ impl RelCatalog {
             .iter()
             .find(|ix| ix.name == index_name)
             .expect("find_index_owner guarantees the index exists");
-        // Only the *implicit* constraint index — the one create_table auto-named
-        // `{table}_{column}_key` — is tied to a UNIQUE column and undroppable; a
-        // separately named explicit UNIQUE index on the same column is droppable
-        // (identify it by that name, not by `unique` alone).
-        let implicit_name = format!("{}_{}_key", schema.name, ix.column);
-        if ix.name == implicit_name && schema.columns.iter().any(|c| c.name == ix.column && c.unique) {
+        // Only the column's first unique index carries the constraint, under any
+        // name; a later UNIQUE index on the same column is droppable.
+        if schema.constraint_index(&ix.column).is_some_and(|c| c.index_id == ix.index_id) {
             return Err(RelStoreError::InvalidSchema(format!(
                 "index '{index_name}' backs the UNIQUE constraint on column '{}' and cannot be dropped (v1)",
                 ix.column
@@ -2704,6 +2775,256 @@ mod tests {
             let counting = table("counting", vec![autoincrement(pk_int("id"))]);
             let schema = c.restore_table(&d, "default", counting, vec![]).await.unwrap();
             assert!(schema.columns[0].autoincrement);
+        })
+    }
+
+    /// An Integer column with a `REFERENCES` clause on `target`.
+    fn link(name: &str, target: &str) -> ColumnInput {
+        let mut c = col(name);
+        c.references = Some(target.to_string());
+        c
+    }
+
+    fn typed_link(name: &str, col_type: ColumnType, target: &str) -> ColumnInput {
+        let mut c = ColumnInput::new(name, col_type);
+        c.references = Some(target.to_string());
+        c
+    }
+
+    fn schema_of(c: &RelCatalog, d: &RelDomainRegistry, domain: &str, name: &str) -> TableSchema {
+        match c.get(d, domain, name).unwrap() {
+            CatalogEntry::Table(t) => t,
+            CatalogEntry::View(v) => panic!("'{}' is a view", v.name),
+        }
+    }
+
+    fn target_of(c: &RelCatalog, d: &RelDomainRegistry, domain: &str, table: &str, column: &str) -> Option<String> {
+        let schema = schema_of(c, d, domain, table);
+        schema.columns.iter().find(|col| col.name == column).unwrap().references.clone()
+    }
+
+    async fn recovered(engine: &Arc<LsmStorageEngine>) -> RelCatalog {
+        let metrics = MetricsStore::new(MetricsConfig::default());
+        RelCatalog::recover(Arc::clone(engine), default_limits(), metrics).await.unwrap()
+    }
+
+    async fn add_index(c: &RelCatalog, d: &RelDomainRegistry, table: &str, name: &str, column: &str, unique: bool) {
+        let (_dom, _schema, meta) = c.create_index_reserve(d, "default", table, name, column, unique).await.unwrap();
+        c.create_index_commit(d, "default", table, meta).await.unwrap();
+    }
+
+    fn view_conflict() -> RelStoreError {
+        RelStoreError::ViewDependencyConflict { object: "parent".to_string(), views: vec!["v".to_string()] }
+    }
+
+    #[test]
+    fn ddl_refs_rename_table_rewrites_every_reference_in_one_batch() {
+        crate::core::engine_runtime::block_on(async {
+            let (e, d, c, _dir) = make_catalog().await;
+            d.create_domain("two").await.unwrap();
+            let loner = vec![
+                pk_int("id"),
+                typed_link("k", ColumnType::KvRef, "parent"),
+                typed_link("j", ColumnType::JsonRef, "parent"),
+            ];
+            let tables = [
+                ("default", table("parent", vec![pk_int("id")])),
+                ("default", table("other", vec![pk_int("id")])),
+                ("default", table("child_a", vec![pk_int("id"), link("p", "parent"), link("o", "other")])),
+                ("default", table("child_b", vec![pk_int("id"), link("x", "parent"), link("y", "parent")])),
+                ("default", table("loner", loner)),
+                ("two", table("parent", vec![pk_int("id")])),
+                ("two", table("child_a", vec![pk_int("id"), link("p", "parent")])),
+            ];
+            for (domain, input) in tables {
+                c.create_table(&d, domain, input).await.unwrap();
+            }
+            c.add_column(&d, "default", "parent", link("up", "parent")).await.unwrap();
+            let version = |name: &str| schema_of(&c, &d, "default", name).schema_version;
+            let before = [version("parent"), version("child_a"), version("child_b")];
+            let lsn = e.wal_head_lsn().await.unwrap();
+
+            c.rename_table(&d, "default", "parent", "p2").await.unwrap();
+
+            assert_eq!(e.wal_head_lsn().await.unwrap(), lsn + 1, "one record for all entries");
+            assert_eq!([version("p2"), version("child_a"), version("child_b")], before);
+            for catalog in [&*c, &recovered(&e).await] {
+                for (table, column, target) in [
+                    ("child_a", "p", "p2"),
+                    ("child_b", "x", "p2"),
+                    ("child_b", "y", "p2"),
+                    ("p2", "up", "p2"),
+                    ("child_a", "o", "other"),
+                    ("loner", "k", "parent"),
+                    ("loner", "j", "parent"),
+                ] {
+                    let got = target_of(catalog, &d, "default", table, column);
+                    assert_eq!(got.as_deref(), Some(target), "{table}.{column}");
+                }
+                let err = catalog.get(&d, "default", "parent").unwrap_err();
+                assert!(matches!(err, RelStoreError::ObjectNotFound { .. }), "{err}");
+                catalog.get(&d, "two", "parent").unwrap();
+                assert_eq!(target_of(catalog, &d, "two", "child_a", "p").as_deref(), Some("parent"));
+            }
+
+            c.rename_table(&d, "default", "p2", "P2").await.unwrap();
+            c.get(&d, "default", "p2").unwrap();
+            assert_eq!(target_of(&c, &d, "default", "child_a", "p").as_deref(), Some("p2"));
+            assert_eq!(target_of(&c, &d, "default", "p2", "up").as_deref(), Some("p2"));
+        })
+    }
+
+    #[test]
+    fn ddl_refs_rename_table_refused_by_the_check_writes_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (e, d, c, _dir) = make_catalog().await;
+            c.create_table(&d, "default", table("parent", vec![pk_int("id")])).await.unwrap();
+            c.create_table(&d, "default", table("child", vec![pk_int("id"), link("p", "parent")])).await.unwrap();
+            let lsn = e.wal_head_lsn().await.unwrap();
+
+            let err = c
+                .rename_table_checked(&d, "default", "parent", "p2", |m| {
+                    assert!(!m.contains_key("parent"));
+                    let CatalogEntry::Table(child) = &m["child"] else { panic!("expected a table") };
+                    assert_eq!(child.columns[1].references.as_deref(), Some("p2"));
+                    Err(view_conflict())
+                })
+                .await
+                .unwrap_err();
+
+            assert!(matches!(err, RelStoreError::ViewDependencyConflict { .. }), "{err}");
+            assert_eq!(e.wal_head_lsn().await.unwrap(), lsn);
+            c.get(&d, "default", "parent").unwrap();
+            assert_eq!(target_of(&c, &d, "default", "child", "p").as_deref(), Some("parent"));
+        })
+    }
+
+    #[test]
+    fn ddl_refs_drop_table_refused_with_the_remedy_for_each_reference() {
+        crate::core::engine_runtime::block_on(async {
+            let (e, d, c, _dir) = make_catalog().await;
+            let mut unique = link("p", "parent");
+            unique.unique = true;
+            let mut own = pk_int("id");
+            own.references = Some("parent".to_string());
+            let loner = vec![
+                pk_int("id"),
+                typed_link("k", ColumnType::KvRef, "parent"),
+                typed_link("j", ColumnType::JsonRef, "parent"),
+            ];
+            for input in [
+                table("parent", vec![pk_int("id")]),
+                table("plain", vec![pk_int("id"), link("p", "parent")]),
+                table("idx", vec![pk_int("id"), link("p", "parent")]),
+                table("uq", vec![pk_int("id"), unique]),
+                table("own", vec![own]),
+                table("loner", loner),
+            ] {
+                c.create_table(&d, "default", input).await.unwrap();
+            }
+            add_index(&c, &d, "idx", "idx_p_a", "p", false).await;
+            add_index(&c, &d, "idx", "idx_p_b", "p", true).await;
+            let lsn = e.wal_head_lsn().await.unwrap();
+
+            let err = c.drop_object(&d, "default", "parent").await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "table 'parent' is referenced by idx.p (drop its indexes, then the column), own.id (drop table own), \
+                 plain.p (drop the column), uq.p (drop table uq); remove these references first"
+            );
+            assert_eq!(e.wal_head_lsn().await.unwrap(), lsn);
+            c.get(&d, "default", "parent").unwrap();
+            recovered(&e).await.get(&d, "default", "parent").unwrap();
+
+            c.drop_column(&d, "default", "plain", "p").await.unwrap();
+            let err = c.drop_column(&d, "default", "idx", "p").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::ColumnIndexedOrPrimaryKey { .. }), "{err}");
+            c.drop_index(&d, "default", "idx_p_a").await.unwrap();
+            c.drop_index(&d, "default", "idx_p_b").await.unwrap();
+            c.drop_column(&d, "default", "idx", "p").await.unwrap();
+            let err = c.drop_column(&d, "default", "uq", "p").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::ColumnIndexedOrPrimaryKey { .. }), "{err}");
+            let err = c.drop_index(&d, "default", "uq_p_key").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::InvalidSchema(_)), "{err}");
+
+            let err = c.drop_object(&d, "default", "parent").await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "table 'parent' is referenced by own.id (drop table own), uq.p (drop table uq); \
+                 remove these references first"
+            );
+            c.drop_object(&d, "default", "uq").await.unwrap();
+            c.drop_object(&d, "default", "own").await.unwrap();
+            c.drop_object(&d, "default", "parent").await.unwrap();
+        })
+    }
+
+    #[test]
+    fn ddl_refs_drop_table_is_scoped_to_its_domain_and_checks_views_first() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            d.create_domain("two").await.unwrap();
+            c.create_table(&d, "default", table("t", vec![pk_int("id")])).await.unwrap();
+            c.add_column(&d, "default", "t", link("up", "t")).await.unwrap();
+            c.drop_object(&d, "default", "t").await.unwrap();
+
+            c.create_table(&d, "default", table("parent", vec![pk_int("id")])).await.unwrap();
+            c.create_table(&d, "two", table("parent", vec![pk_int("id")])).await.unwrap();
+            c.create_table(&d, "two", table("child", vec![pk_int("id"), link("p", "parent")])).await.unwrap();
+            c.drop_object(&d, "default", "parent").await.unwrap();
+            let err = c.drop_object(&d, "two", "parent").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::TableReferenced { .. }), "{err}");
+            assert!(err.to_string().contains("child.p (drop the column)"), "{err}");
+
+            let err = c.drop_object_checked(&d, "two", "parent", |_, _| Err(view_conflict())).await.unwrap_err();
+            assert!(matches!(err, RelStoreError::ViewDependencyConflict { .. }), "{err}");
+
+            let orphan = table("orphan", vec![pk_int("id"), link("v_id", "v")]);
+            c.restore_table(&d, "default", orphan, vec![]).await.unwrap();
+            c.create_view(&d, "default", "v", "SELECT 1").await.unwrap();
+            c.drop_object(&d, "default", "v").await.unwrap();
+        })
+    }
+
+    #[test]
+    fn ddl_refs_index_of_a_unique_column_stays_after_renames() {
+        crate::core::engine_runtime::block_on(async {
+            let (e, d, c, _dir) = make_catalog().await;
+            c.create_table(&d, "default", table("t", vec![pk_int("id"), uniq("a"), uniq("b")])).await.unwrap();
+            c.rename_column(&d, "default", "t", "a", "x").await.unwrap();
+            c.rename_table(&d, "default", "t", "u").await.unwrap();
+
+            for (index, column) in [("t_a_key", "column 'x'"), ("t_b_key", "column 'b'")] {
+                let err = c.drop_index(&d, "default", index).await.unwrap_err();
+                assert!(matches!(err, RelStoreError::InvalidSchema(_)), "{err}");
+                assert!(err.to_string().contains(column), "{err}");
+            }
+            for catalog in [&*c, &recovered(&e).await] {
+                let schema = schema_of(catalog, &d, "default", "u");
+                let names: Vec<&str> = schema.indexes.iter().map(|ix| ix.name.as_str()).collect();
+                assert_eq!(names, ["t_a_key", "t_b_key"]);
+            }
+        })
+    }
+
+    #[test]
+    fn ddl_refs_index_other_indexes_stay_droppable() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            c.create_table(&d, "default", table("t", vec![pk_int("id"), uniq("e"), col("c")])).await.unwrap();
+            c.rename_table(&d, "default", "t", "u").await.unwrap();
+            for (name, column, unique) in [("u_e_key", "e", false), ("extra", "e", true), ("c_uq", "c", true)] {
+                add_index(&c, &d, "u", name, column, unique).await;
+                c.drop_index(&d, "default", name).await.unwrap();
+            }
+            let err = c.drop_index(&d, "default", "t_e_key").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::InvalidSchema(_)), "{err}");
+
+            let indexes = vec![index("nx", "e"), IndexInput { unique: true, ..index("ux", "e") }];
+            c.restore_table(&d, "default", table("r", vec![pk_int("id"), uniq("e")]), indexes).await.unwrap();
+            c.drop_index(&d, "default", "nx").await.unwrap();
+            let err = c.drop_index(&d, "default", "ux").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::InvalidSchema(_)), "{err}");
         })
     }
 }

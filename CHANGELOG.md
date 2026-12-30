@@ -38,6 +38,9 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `DELETE /store-api/auth/users/{name}/permissions/{domain}` answers 400 to a domain name with characters outside [a-zA-Z0-9_-]; before, it answered 404 or revoked a different permission.
 - **BREAKING** API: `POST /store-api/domains` answers 409 to a name that maps to the internal domain prefix of another domain or of domains.default_domain.
 - **BREAKING** Startup rejects a domains.default_domain that maps to the internal domain prefix of an existing domain.
+- **BREAKING** API: `DROP TABLE` answers 409 while a REFERENCES column of another table points to the table.
+- **BREAKING** API: `ALTER TABLE ... RENAME TO` carries the REFERENCES columns that point to the table over to the new name.
+- **BREAKING** API: `DROP INDEX` answers 400 for the index behind a UNIQUE column also after the table or the column was renamed, and no longer refuses another index for its name.
 - **BREAKING** API: JSON writes store every index entry of a document, whatever the length of value, field name and key; re-index each JSON domain with indexes once after the update.
 - **BREAKING** API: a completed JSON re-index reports `skipped`, the number of documents it could not read or index, and removes index entries that match no document.
 - **BREAKING** API: `POST /store-api/json/{domain}/indexes` no longer answers 500 for a valid field when `json.lsm.max_key_length` is small.

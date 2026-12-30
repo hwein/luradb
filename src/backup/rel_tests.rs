@@ -343,13 +343,11 @@ fn a_relational_domain_round_trips_with_schema_and_rows() {
         }
         assert_eq!(dst.catalog("shop"), src.catalog("shop"));
 
-        // The implicit index of a renamed table no longer counts as implicit,
-        // the one of an unrenamed table still does.
+        // The index behind a UNIQUE column stays undroppable, renamed table or not.
         for sql in ["DROP INDEX parent_code_key", "DROP INDEX old_name_email_key"] {
             let (in_src, in_dst) = (src.rel("shop").execute("shop", sql, &[]).await, dst.rel("shop").execute("shop", sql, &[]).await);
-            assert_eq!(in_dst.is_ok(), in_src.is_ok(), "{sql}");
+            assert!(in_src.is_err() && in_dst.is_err(), "{sql}");
         }
-        assert!(dst.rel("shop").execute("shop", "DROP INDEX parent_code_key", &[]).await.is_err());
 
         let insert = "INSERT INTO parent (code, flag) VALUES ('next', true)";
         assert_eq!(last_pk(src.sql("shop", insert, &[]).await), Some(ScalarValue::Integer(26)));
@@ -396,8 +394,8 @@ fn the_archive_holds_tables_rows_and_high_water_marks_in_their_own_form() {
 }
 
 // Catalog states that DDL never builds in one go restore as they were: a
-// REFERENCES cycle, a REFERENCES to a dropped table, a view over a join
-// whose index was dropped since.
+// REFERENCES cycle, a view over a join whose index was dropped since, and
+// a REFERENCES to a table the archive does not hold.
 #[test]
 fn cycles_dangling_references_and_unbindable_views_restore() {
     crate::core::engine_runtime::block_on(async {
@@ -411,7 +409,6 @@ fn cycles_dangling_references_and_unbindable_views_restore() {
             "CREATE TABLE dangling (id INTEGER PRIMARY KEY, gone_id INTEGER REFERENCES gone)",
             "INSERT INTO gone VALUES (1)",
             "INSERT INTO dangling VALUES (1, 1)",
-            "DROP TABLE gone",
             "CREATE INDEX b_code_idx ON b (code)",
             "CREATE VIEW joined AS SELECT a.id, b.code FROM a LEFT JOIN b ON a.code = b.code",
             "DROP INDEX b_code_idx",
@@ -423,14 +420,31 @@ fn cycles_dangling_references_and_unbindable_views_restore() {
         }
 
         let out = tempfile::TempDir::new().unwrap();
-        src.backup(out.path(), "bk_edge", BackupScope::RelDomain("edge".to_string())).await;
+        let path = src.backup(out.path(), "bk_edge", BackupScope::RelDomain("edge".to_string())).await;
+        let body: Vec<String> = archive_lines(&path)
+            .into_iter()
+            .filter(|line| line["t"] != "checksum")
+            .filter(|line| !(line["t"] == "rel-table" && line["name"] == "gone") && line["table"] != "gone")
+            .map(|line| line.to_string())
+            .collect();
+        reseal(&path, &body);
         let dst = server(1, false, true).await;
         dst.restore(out.path(), "bk_edge", RestoreMode::FailIfExists, None).await.unwrap();
 
-        assert_eq!(dst.catalog("edge"), src.catalog("edge"));
+        let mut expected = src.catalog("edge");
+        expected.retain(|entry| entry["name"] != "gone");
+        assert_eq!(dst.catalog("edge"), expected);
+        assert!(dst.rel("edge").get_object("edge", "gone").is_err());
         for query in ["SELECT * FROM a ORDER BY id", "SELECT * FROM b ORDER BY id", "SELECT * FROM dangling ORDER BY id"] {
             assert_eq!(dst.rows("edge", query).await, src.rows("edge", query).await, "{query}");
         }
+
+        dst.sql("edge", "CREATE TABLE gone (id INTEGER PRIMARY KEY)", &[]).await;
+        let err = dst.rel("edge").execute("edge", "DROP TABLE gone", &[]).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "table 'gone' is referenced by dangling.gone_id (drop the column); remove these references first"
+        );
     })
 }
 

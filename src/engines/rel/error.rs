@@ -140,6 +140,11 @@ pub enum RelStoreError {
     #[error("'{object}' is referenced by view(s) {views:?} and cannot be changed")]
     ViewDependencyConflict { object: String, views: Vec<String> },
 
+    /// `DROP TABLE` of a table that a `REFERENCES` column of another table
+    /// points to (→ 409).
+    #[error("table '{table}' is referenced by {}; remove these references first", references.join(", "))]
+    TableReferenced { table: String, references: Vec<String> },
+
     /// Per-domain request budget exhausted — checked before any
     /// execution I/O (→ 429, `Retry-After` set by `ApiError`).
     #[error("rate limit exceeded for domain '{domain}'")]

@@ -1819,6 +1819,33 @@ mod tests {
         })
     }
 
+    #[test]
+    fn ddl_refs_dml_child_rows_validate_against_the_renamed_table() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE parent (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "CREATE TABLE child (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES parent)").await;
+            ok(&rel, "INSERT INTO parent VALUES (1)").await;
+            ok(&rel, "ALTER TABLE parent RENAME TO p2").await;
+
+            dml(&rel, "INSERT INTO child VALUES (1, 1)", &[]).await;
+            let missing = |e: RelStoreError| match e {
+                RelStoreError::LinkTargetMissing { column, target } => (column, target),
+                other => panic!("expected LinkTargetMissing, got {other}"),
+            };
+            let expected = ("p_id".to_string(), "p2".to_string());
+            assert_eq!(missing(err(&rel, "INSERT INTO child VALUES (2, 9)", &[]).await), expected);
+            ok(&rel, "CREATE TABLE parent (id INTEGER PRIMARY KEY)").await;
+            dml(&rel, "INSERT INTO child VALUES (3, 1)", &[]).await;
+            assert_eq!(missing(err(&rel, "UPDATE child SET p_id = 9 WHERE id = 1", &[]).await), expected);
+
+            let e = err(&rel, "DROP TABLE p2", &[]).await;
+            assert!(matches!(e, RelStoreError::TableReferenced { .. }), "got: {e}");
+            assert!(e.to_string().contains("child.p_id (drop the column)"), "got: {e}");
+            ok(&rel, "DROP TABLE parent").await;
+        })
+    }
+
     // UPDATE -> TextTooLong / RowTooLarge: the same size guards as INSERT
     // apply on the UPDATE path.
     #[test]

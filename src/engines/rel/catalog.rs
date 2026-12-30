@@ -151,9 +151,10 @@ impl TableSchema {
     }
 
     /// The index a `UNIQUE` column constraint rests on: the column's first
-    /// unique index, whatever its name.
+    /// unique index, whatever its name. A primary key has none, the row key
+    /// enforces it.
     fn constraint_index(&self, column: &str) -> Option<&IndexMeta> {
-        if !self.columns.iter().any(|c| c.name == column && c.unique) {
+        if !self.columns.iter().any(|c| c.name == column && c.unique && !c.primary_key) {
             return None;
         }
         self.indexes.iter().find(|ix| ix.unique && ix.column == column)
@@ -174,7 +175,8 @@ impl ColumnDef {
     /// Whether rows of this column are checked against table `target`: the
     /// clause of a `KVREF`/`JSONREF` column never is.
     fn links_to(&self, target: &str) -> bool {
-        self.references.as_deref() == Some(target)
+        // Row checks look the stored name up case-insensitively.
+        self.references.as_ref().is_some_and(|r| r.to_ascii_lowercase() == target)
             && !matches!(self.col_type, ColumnType::KvRef | ColumnType::JsonRef)
     }
 }
@@ -1541,8 +1543,8 @@ impl RelCatalog {
 
     /// `DROP INDEX` — addressed by name alone (domain-wide namespace).
     /// The index backing a `UNIQUE` column constraint (the column's first
-    /// unique index) cannot be dropped (v1): it is tied to the constraint,
-    /// not freestanding.
+    /// unique index, none on a primary key) cannot be dropped (v1): it is tied
+    /// to the constraint, not freestanding.
     pub async fn drop_index(
         &self,
         domains: &RelDomainRegistry,
@@ -3025,6 +3027,38 @@ mod tests {
             c.drop_index(&d, "default", "nx").await.unwrap();
             let err = c.drop_index(&d, "default", "ux").await.unwrap_err();
             assert!(matches!(err, RelStoreError::InvalidSchema(_)), "{err}");
+        })
+    }
+
+    #[test]
+    fn ddl_refs_index_on_a_unique_primary_key_stays_droppable() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            let mut id = pk_int("id");
+            id.unique = true;
+            c.create_table(&d, "default", table("t", vec![id])).await.unwrap();
+            assert!(schema_of(&c, &d, "default", "t").indexes.is_empty());
+
+            add_index(&c, &d, "t", "ux", "id", true).await;
+            c.drop_index(&d, "default", "ux").await.unwrap();
+            assert!(schema_of(&c, &d, "default", "t").indexes.is_empty());
+        })
+    }
+
+    #[test]
+    fn ddl_refs_reference_in_another_spelling_is_renamed_and_blocks_the_drop() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            c.create_table(&d, "default", table("parent", vec![pk_int("id")])).await.unwrap();
+            let child = table("child", vec![pk_int("id"), link("p", "Parent")]);
+            c.restore_table(&d, "default", child, vec![]).await.unwrap();
+
+            let err = c.drop_object(&d, "default", "parent").await.unwrap_err();
+            assert!(matches!(err, RelStoreError::TableReferenced { .. }), "{err}");
+            assert!(err.to_string().contains("child.p (drop the column)"), "{err}");
+
+            c.rename_table(&d, "default", "parent", "p2").await.unwrap();
+            assert_eq!(target_of(&c, &d, "default", "child", "p").as_deref(), Some("p2"));
         })
     }
 }

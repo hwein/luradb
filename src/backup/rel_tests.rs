@@ -10,7 +10,7 @@ use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwner
 use crate::core::wal::WriteAheadLog;
 use crate::engines::json::{JsonDomainPurger, JsonEngine};
 use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
-use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine};
+use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine, TestHook};
 use crate::engines::lsm::rate_limiter::DomainQuota;
 use crate::engines::lsm::reader::GetResult;
 use crate::engines::rel::{
@@ -22,9 +22,12 @@ use crate::metrics::{MetricsConfig, MetricsStore};
 use crate::storage::file_manager::FileManager;
 use crate::storage::manifest::ManifestManager;
 use crate::storage::vlog::VLog;
+use futures::future::{select, Either};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -165,18 +168,22 @@ impl Server {
         mode: RestoreMode,
         into_domain: Option<&str>,
     ) -> anyhow::Result<RestoreOutcome> {
-        let restore = run_restore(RestoreParams {
+        run_bounded(RestoreParams { into_domain, ..self.params(out, id, mode) }).await
+    }
+
+    fn params<'a>(&'a self, out: &'a Path, id: &'a str, mode: RestoreMode) -> RestoreParams<'a> {
+        RestoreParams {
             dir: out,
             backup_id: id,
             mode,
-            into_domain,
+            into_domain: None,
             include_auth: false,
             control: &self.control,
             scan_batch_size: 7,
             scan_pause_ms: 0,
-        });
-        // Upper bound against hanging only: a stalled purge holds a restore for minutes.
-        compio::time::timeout(Duration::from_secs(10), restore).await.expect("the restore never ends")
+            apply_parked: None,
+            refill_parked: None,
+        }
     }
 
     /// Runs the purgers of every engine of every shard until the handle drops.
@@ -200,6 +207,48 @@ impl Server {
             }
         })
     }
+}
+
+/// The error of a restore that read something else than it verified.
+pub(super) const ARCHIVE_CHANGED: &str = "invalid_backup_file: the archive file changed during the restore; put back an \
+                                          unchanged copy of the backup and restore again";
+
+/// Runs a restore, bounded against hanging only: a stalled purge holds one for minutes.
+pub(super) async fn run_bounded(params: RestoreParams<'_>) -> anyhow::Result<RestoreOutcome> {
+    compio::time::timeout(Duration::from_secs(10), run_restore(params)).await.expect("the restore never ends")
+}
+
+/// [`run_bounded`] with `change` running between the two passes over the archive.
+pub(super) async fn restore_during(
+    mut params: RestoreParams<'_>,
+    change: impl FnOnce(),
+) -> anyhow::Result<RestoreOutcome> {
+    let hook = Arc::new(TestHook::default());
+    params.apply_parked = Some(Arc::clone(&hook));
+    while_parked(run_bounded(params), &hook, change).await
+}
+
+/// Runs `restore` to its end, `change` when it first parks at `hook`; every
+/// park is released. Panics if it never parks.
+pub(super) async fn while_parked<T>(restore: impl Future<Output = T>, hook: &TestHook, change: impl FnOnce()) -> T {
+    let mut change = Some(change);
+    let ended = {
+        let releasing = async {
+            loop {
+                hook.reached.notified().await;
+                if let Some(change) = change.take() {
+                    change();
+                }
+                hook.release.notify_one();
+            }
+        };
+        match select(pin!(restore), pin!(releasing)).await {
+            Either::Left((ended, _)) => ended,
+            Either::Right(((), _)) => unreachable!("releasing never ends"),
+        }
+    };
+    assert!(change.is_none(), "the restore ended before it parked");
+    ended
 }
 
 /// The parsed lines of an archive.
@@ -924,6 +973,96 @@ fn restore_checks_seq_out_of_range_or_without_autoincrement_fails_the_restore_an
         let cut = dst.control.consistent_cut(Engine::Rel).await.unwrap();
         let snapshot = cut.read_of(dst.control.shard_of("f"));
         assert_eq!(dst.rel("f").autoincrement_hw_at("f", u.table_id, snapshot).await.unwrap(), 0);
+    })
+}
+
+#[test]
+fn restore_changed_archive_reports_the_change_instead_of_a_table_error() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        for table in ["t", "u"] {
+            src.sql("f", &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n TEXT)"), &[]).await;
+            src.sql("f", &format!("INSERT INTO {table} VALUES (1, 'x')"), &[]).await;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = src.backup(dir.path(), "bk_src", BackupScope::RelDomain("f".to_string())).await;
+        let changed = edited_body(&path, |line| {
+            if line["t"] == "rel-table" && line["name"] == "t" {
+                assert_eq!(line["columns"][1]["type"], "TEXT");
+                line["columns"][1]["type"] = json!("TEXX");
+            }
+        });
+        let size = std::fs::metadata(&path).unwrap().len();
+
+        let dst = server(1, false, true).await;
+        let params = dst.params(dir.path(), "bk_src", RestoreMode::FailIfExists);
+        let err = restore_during(params, || reseal(&path, &changed)).await.unwrap_err();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        assert_eq!(err.to_string(), ARCHIVE_CHANGED);
+        assert!(dst.catalog("f").is_empty());
+    })
+}
+
+// Each kind of data line for an engine the archive has no domain line of
+// ends the restore on the spot, although the engine would take the line.
+#[test]
+fn restore_changed_archive_stops_at_every_kind_of_line_for_an_engine_it_lacks() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        src.create("d").await;
+        src.create("docs").await;
+        let store = src.owners_kv("d").store("d").await.unwrap();
+        store.put(b"a", b"1").await.unwrap();
+        store.put(b"b", b"2").await.unwrap();
+        // Long, so that the added line and `b` stay within the verified length.
+        store.put(b"c", &[b'3'; 500]).await.unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let kv_only = src.backup(dir.path(), "bk_kv", BackupScope::KvDomain("d".to_string())).await;
+        let rel_only = src.backup(dir.path(), "bk_rel", BackupScope::RelDomain("docs".to_string())).await;
+
+        let dst = server(1, true, true).await;
+        dst.create("d").await;
+        dst.sql("d", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER)", &[]).await;
+        let _purging = dst.purging();
+        let column = json!({"name": "id", "type": "INTEGER", "nullable": false, "primary_key": true,
+            "autoincrement": false, "unique": false});
+        let lines = [
+            json!({"t": "json-index", "domain": "d", "field": "x", "field_type": "string"}),
+            json!({"t": "doc", "domain": "d", "key": "j", "version": 1, "content": {"x": 1}}),
+            json!({"t": "rel-table", "domain": "d", "name": "u", "columns": [column], "indexes": []}),
+            json!({"t": "rel-view", "domain": "d", "name": "v", "sql": "SELECT id FROM t"}),
+            json!({"t": "rel-row", "domain": "d", "table": "t", "row": {"id": 9, "n": 1}}),
+            json!({"t": "rel-seq", "domain": "d", "table": "t", "hw": 9}),
+        ];
+        let original = std::fs::read(&kv_only).unwrap();
+        for line in lines {
+            std::fs::write(&kv_only, &original).unwrap();
+            let mut body = edited_body(&kv_only, |_| {});
+            let b = body.len() - 2;
+            body.insert(b, line.to_string());
+            let mut params = dst.params(dir.path(), "bk_kv", RestoreMode::Replace);
+            params.scan_batch_size = 1;
+            let err = restore_during(params, || reseal(&kv_only, &body)).await.unwrap_err();
+            assert_eq!(err.to_string(), ARCHIVE_CHANGED, "{line}");
+            let store = dst.owners_kv("d").store("d").await.unwrap();
+            assert_eq!(store.get(b"a").await.unwrap(), GetResult::Present(b"1".to_vec()), "{line}");
+            assert_eq!(store.get(b"b").await.unwrap(), GetResult::Absent, "{line}");
+        }
+        assert!(dst.json("d").get_indexes("d").unwrap().is_empty());
+        assert!(dst.json("d").get_document("d", "j").await.unwrap().is_none());
+        assert_eq!(dst.catalog("d").len(), 1);
+        let insert = dst.sql("d", "INSERT INTO t (n) VALUES (1)", &[]).await;
+        assert_eq!(last_pk(insert), Some(ScalarValue::Integer(1)));
+
+        // The same for a key of a domain the archive has only relational data of.
+        let mut body = edited_body(&rel_only, |_| {});
+        body.push(json!({"t": "kv", "domain": "docs", "k": "6b", "v": "76", "expires_at": 0}).to_string());
+        let params = dst.params(dir.path(), "bk_rel", RestoreMode::FailIfExists);
+        let err = restore_during(params, || reseal(&rel_only, &body)).await.unwrap_err();
+        assert_eq!(err.to_string(), ARCHIVE_CHANGED);
+        let store = dst.owners_kv("docs").store("docs").await.unwrap();
+        assert_eq!(store.get(b"k").await.unwrap(), GetResult::Absent);
     })
 }
 

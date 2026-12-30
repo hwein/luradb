@@ -33,6 +33,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: a restore counts a key-value value larger than lsm.max_value_size as failed and does not store it.
 - **BREAKING** API: the error of a key-value entry that a restore refuses names the domain.
 - **BREAKING** API: a restore counts a user with an invalid name, a permission of an unknown user and a permission on an invalid domain name as failed and does not store them.
+- **BREAKING** API: a restore no longer reopens the archive after verifying it, so replacing or deleting the file after the job opened it has no effect and reading content that differs from the verified archive fails the job.
 - **BREAKING** API: `POST /store-api/auth/users` answers 400 to a name with leading or trailing whitespace instead of creating the user under the trimmed name.
 - **BREAKING** API: `POST /store-api/auth/users/{name}/permissions` accepts `access` in lowercase only; another spelling such as `READ` is refused.
 - **BREAKING** API: `DELETE /store-api/auth/users/{name}/permissions/{domain}` answers 400 to a domain name with characters outside [a-zA-Z0-9_-]; before, it answered 404 or revoked a different permission.

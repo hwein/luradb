@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.24.0",
+    "version": "0.25.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -780,7 +780,7 @@
         "tags": [
           "Backup"
         ],
-        "summary": "Starts a restore job from an existing backup archive. The single-domain\nremap and format-version checks happen synchronously here; a domain\nalready existing (`fail_if_exists`) only surfaces asynchronously via\n`GET /restores/{id}`.\nA restore applies checks of a direct write to the archive. A table beyond\nthe column, index or table limits or with a primary key or AUTOINCREMENT\ncolumn that CREATE TABLE rejects, or an AUTOINCREMENT state out of range,\nfails the job. A value over lsm.max_value_size, a user with an invalid\nname, a permission of an unknown user and a permission on an invalid\ndomain name are counted in failed and listed in errors.",
+        "summary": "Starts a restore job from an existing backup archive. The single-domain\nremap and format-version checks happen synchronously here; a domain\nalready existing (`fail_if_exists`) only surfaces asynchronously via\n`GET /restores/{id}`.\nA restore applies checks of a direct write to the archive. A table beyond\nthe column, index or table limits or with a primary key or AUTOINCREMENT\ncolumn that CREATE TABLE rejects, or an AUTOINCREMENT state out of range,\nfails the job. A value over lsm.max_value_size, a user with an invalid\nname, a permission of an unknown user and a permission on an invalid\ndomain name are counted in failed and listed in errors.\nA restore reads the archive through the file it verified: once the job\nhas opened it, replacing or deleting the file has no effect, and reading\ncontent that differs from the verified archive fails the job.",
         "operationId": "restore_backup",
         "parameters": [
           {

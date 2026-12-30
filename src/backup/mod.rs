@@ -293,6 +293,9 @@ pub struct BackupManager {
     /// preventing two concurrent uploads from racing onto the same id.
     upload_lock: parking_lot::Mutex<()>,
     metrics: BackupMetrics,
+    /// [`restore::RestoreParams::apply_parked`] of the restores started here.
+    #[cfg(test)]
+    apply_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
 }
 
 impl BackupManager {
@@ -311,7 +314,14 @@ impl BackupManager {
             restores: parking_lot::RwLock::new(HashMap::new()),
             upload_lock: parking_lot::Mutex::new(()),
             metrics: BackupMetrics::default(),
+            #[cfg(test)]
+            apply_parked: None,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_apply_parked(&mut self, hook: Arc<crate::engines::lsm::engine::TestHook>) {
+        self.apply_parked = Some(hook);
     }
 
     /// Overrides the fixed scan throttle, e.g. for a job that keeps the slot busy.
@@ -490,6 +500,10 @@ impl BackupManager {
                 control: &manager.control,
                 scan_batch_size: manager.scan_batch_size,
                 scan_pause_ms: manager.scan_pause_ms,
+                #[cfg(test)]
+                apply_parked: manager.apply_parked.clone(),
+                #[cfg(test)]
+                refill_parked: None,
             };
             let result = restore::run_restore(params).await;
             let mut restores = manager.restores.write();

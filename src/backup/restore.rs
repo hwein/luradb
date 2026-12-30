@@ -13,6 +13,8 @@ use crate::auth::{DomainPermission, UserRecord};
 use crate::control::{AuthChange, ConditionalWrites, ControlPlane, Engine, Lifecycle};
 use crate::engines::json::JsonEngine;
 use crate::engines::lsm::domain::{now_secs, DomainStore};
+#[cfg(test)]
+use crate::engines::lsm::engine::TestHook;
 use crate::engines::rel::dml::coerce_json;
 use crate::engines::rel::{ColumnInput, ColumnType, DefaultValue, IndexInput, RelEngine, TableInput};
 use serde_json::{Map, Value};
@@ -58,6 +60,12 @@ pub(crate) struct RestoreParams<'a> {
     pub control: &'a ControlPlane,
     pub scan_batch_size: usize,
     pub scan_pause_ms: u64,
+    /// Parks the apply pass before its first read of the archive.
+    #[cfg(test)]
+    pub apply_parked: Option<Arc<TestHook>>,
+    /// Parks the apply pass before every later read of the archive.
+    #[cfg(test)]
+    pub refill_parked: Option<Arc<TestHook>>,
 }
 
 #[derive(Debug, Default)]
@@ -94,12 +102,13 @@ fn short_label(mut key: String) -> String {
 /// goes to the data shard that owns it on this server, whatever shard count
 /// wrote the archive. Per-entry KV, JSON and auth failures are counted in the
 /// returned [`RestoreOutcome`] and the job keeps going; an `Err` here means
-/// an engine-level failure or a failed relational line aborted the whole
-/// job.
+/// an engine-level failure, a failed relational line or a file that changed
+/// after its verification aborted the whole job. Both passes read the one
+/// file opened here, whatever happens to its name meanwhile.
 pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<RestoreOutcome> {
-    let path = params.dir.join(format!("{}.ndjson", params.backup_id));
+    let archive = Archive::open(&params.dir.join(format!("{}.ndjson", params.backup_id))).await?;
 
-    let scan = verify_and_scan(&path).await?;
+    let scan = verify_and_scan(&archive).await?;
     // An archive with JSON or relational data cannot be applied without that
     // engine — silently dropping it would be data loss. Its domain lines
     // alone need no engine.
@@ -113,7 +122,7 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
 
     prepare_domains(&scan, params.mode, &remap, params.control).await?;
 
-    apply_pass(&path, &remap, &params).await
+    apply_pass(&archive, &scan, &remap, &params).await
 }
 
 fn json_enabled(control: &ControlPlane) -> bool {
@@ -138,8 +147,12 @@ pub(crate) struct ArchiveScan {
     /// Whether the archive holds JSON or relational data lines.
     json_data: bool,
     rel_data: bool,
+    /// The verified checksum, in hex.
+    sha256: String,
+    /// Length of the archive up to and including the checksum line.
+    bytes: u64,
     /// Exposed for the "manifest fields" response of POST
-    /// /backups/upload — restore itself only needs the domains above.
+    /// /backups/upload — restore itself only needs the fields above.
     pub(crate) manifest: ManifestLine,
 }
 
@@ -151,11 +164,12 @@ pub(crate) struct ArchiveScan {
 /// the data line, so an archive could otherwise write past those checks into
 /// a live domain. Also reused as-is by the upload endpoint's validation pass
 /// (`crate::api::backup`), which only needs the checksum/manifest check.
-pub(crate) async fn verify_and_scan(path: &Path) -> anyhow::Result<ArchiveScan> {
-    let mut reader = ArchiveReader::open(path).await?;
+pub(crate) async fn verify_and_scan(archive: &Archive) -> anyhow::Result<ArchiveScan> {
+    let mut reader = ArchiveReader::new(archive);
 
     let mut hasher = Sha256::new();
     let mut line_count: u64 = 0;
+    let mut bytes: u64 = 0;
     let mut domains: BTreeMap<String, Vec<(Engine, Option<bool>)>> = BTreeMap::new();
     let mut kv_domains: Vec<String> = Vec::new();
     let mut json_domains: Vec<String> = Vec::new();
@@ -163,11 +177,12 @@ pub(crate) async fn verify_and_scan(path: &Path) -> anyhow::Result<ArchiveScan> 
     let mut kv_refs: HashSet<String> = HashSet::new();
     let mut json_refs: HashSet<String> = HashSet::new();
     let mut rel_refs: HashSet<String> = HashSet::new();
-    let mut saw_checksum = false;
+    let mut sha256: Option<String> = None;
     let mut manifest_line: Option<ManifestLine> = None;
     let mut raw: Vec<u8> = Vec::new();
 
-    while read_line_capped(&mut reader, &mut raw).await? > 0 {
+    while read_line_capped(&mut reader, &mut raw, MAX_LINE_BYTES, line_too_long).await? > 0 {
+        bytes += raw.len() as u64;
         // The writer never emits blank lines; rejecting them keeps the
         // guarantee exact that every file byte before the checksum line went
         // into the hash.
@@ -208,13 +223,13 @@ pub(crate) async fn verify_and_scan(path: &Path) -> anyhow::Result<ArchiveScan> 
             }
             // Anything after the checksum line is outside the verified
             // range and would otherwise reach the apply pass unchecked.
-            if read_line_capped(&mut reader, &mut raw).await? > 0 {
+            if read_line_capped(&mut reader, &mut raw, MAX_LINE_BYTES, line_too_long).await? > 0 {
                 return Err(BackupError::InvalidBackupFile(
                     "data after the checksum line".to_string(),
                 )
                 .into());
             }
-            saw_checksum = true;
+            sha256 = Some(computed);
             break;
         }
 
@@ -244,12 +259,12 @@ pub(crate) async fn verify_and_scan(path: &Path) -> anyhow::Result<ArchiveScan> 
         line_count += 1;
     }
 
-    if !saw_checksum {
+    let Some(sha256) = sha256 else {
         return Err(
             BackupError::InvalidBackupFile("backup archive is incomplete (missing checksum line)".to_string())
                 .into(),
         );
-    }
+    };
 
     for name in &kv_refs {
         if !kv_domains.contains(name) {
@@ -275,8 +290,27 @@ pub(crate) async fn verify_and_scan(path: &Path) -> anyhow::Result<ArchiveScan> 
         domains,
         json_data: !json_refs.is_empty(),
         rel_data: !rel_refs.is_empty(),
-        manifest: manifest_line.expect("checked above: the first line is always a manifest when saw_checksum is true"),
+        sha256,
+        bytes,
+        manifest: manifest_line.expect("checked above: the first line is always a manifest when the checksum matched"),
     })
+}
+
+impl ArchiveScan {
+    /// Whether the archive has a domain line of `domain` in `engine`.
+    fn declares(&self, engine: Engine, domain: &str) -> bool {
+        self.domains.get(domain).is_some_and(|engines| engines.iter().any(|(declared, _)| *declared == engine))
+    }
+}
+
+/// The engine a data line writes to; `None` for every other line.
+fn engine_of(t: &str) -> Option<Engine> {
+    match t {
+        "kv" => Some(Engine::Kv),
+        "doc" | "json-index" => Some(Engine::Json),
+        "rel-table" | "rel-view" | "rel-row" | "rel-seq" => Some(Engine::Rel),
+        _ => None,
+    }
 }
 
 fn parse_line<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, BackupError> {
@@ -294,23 +328,53 @@ fn collect_ref(value: &Value, refs: &mut HashSet<String>) {
     }
 }
 
-/// The archive, read in chunks on the engine ring.
+/// An archive file, opened once for every pass over it.
+pub(crate) struct Archive {
+    file: Arc<std::fs::File>,
+}
+
+impl Archive {
+    pub(crate) async fn open(path: &Path) -> std::io::Result<Self> {
+        let mut options = compio::fs::OpenOptions::new();
+        options.read(true);
+        let file = engine_runtime::open(path.to_path_buf(), options).await?;
+        Ok(Self { file: Arc::new(file) })
+    }
+}
+
+/// One pass over an [`Archive`] from its start, read in chunks on the engine
+/// ring.
 struct ArchiveReader {
     file: Arc<std::fs::File>,
     pos: u64,
     buf: Vec<u8>,
     start: usize,
+    #[cfg(test)]
+    refill_parked: Option<Arc<TestHook>>,
 }
 
 /// Bytes read from the archive at a time.
 const ARCHIVE_CHUNK: usize = 8 * 1024;
 
 impl ArchiveReader {
-    async fn open(path: &Path) -> std::io::Result<Self> {
-        let mut options = compio::fs::OpenOptions::new();
-        options.read(true);
-        let file = engine_runtime::open(path.to_path_buf(), options).await?;
-        Ok(Self { file: Arc::new(file), pos: 0, buf: Vec::new(), start: 0 })
+    fn new(archive: &Archive) -> Self {
+        Self {
+            file: Arc::clone(&archive.file),
+            pos: 0,
+            buf: Vec::new(),
+            start: 0,
+            #[cfg(test)]
+            refill_parked: None,
+        }
+    }
+
+    /// Parks on `refill_parked` when the next [`Self::fill_buf`] reads the
+    /// file, except for the first read.
+    #[cfg(test)]
+    async fn park_before_refill(&self) {
+        if let (Some(hook), true) = (&self.refill_parked, self.pos > 0 && self.start == self.buf.len()) {
+            hook.pause().await;
+        }
     }
 
     /// The bytes not consumed yet, read on once all are; empty at the end.
@@ -329,11 +393,18 @@ impl ArchiveReader {
 }
 
 /// Reads one `\n`-terminated line (terminator included, absent at EOF) into
-/// `buf` and returns its length; 0 means end of file. Lines longer than
-/// [`MAX_LINE_BYTES`] are rejected instead of being buffered whole.
-async fn read_line_capped(reader: &mut ArchiveReader, buf: &mut Vec<u8>) -> anyhow::Result<usize> {
+/// `buf` and returns its length; 0 means end of file. A line longer than
+/// `cap` is rejected with `too_long` instead of being buffered whole.
+async fn read_line_capped(
+    reader: &mut ArchiveReader,
+    buf: &mut Vec<u8>,
+    cap: usize,
+    too_long: fn() -> BackupError,
+) -> anyhow::Result<usize> {
     buf.clear();
     loop {
+        #[cfg(test)]
+        reader.park_before_refill().await;
         let (consumed, done) = {
             let available = reader.fill_buf().await?;
             if available.is_empty() {
@@ -351,17 +422,91 @@ async fn read_line_capped(reader: &mut ArchiveReader, buf: &mut Vec<u8>) -> anyh
             }
         };
         reader.consume(consumed);
-        if buf.len() > MAX_LINE_BYTES {
-            return Err(BackupError::InvalidBackupFile(format!(
-                "line in backup archive exceeds {MAX_LINE_BYTES} bytes"
-            ))
-            .into());
+        if buf.len() > cap {
+            return Err(too_long().into());
         }
         if done {
             break;
         }
     }
     Ok(buf.len())
+}
+
+fn line_too_long() -> BackupError {
+    BackupError::InvalidBackupFile(format!("line in backup archive exceeds {MAX_LINE_BYTES} bytes"))
+}
+
+/// The error of an apply pass that reads something else than was verified.
+fn archive_changed() -> BackupError {
+    BackupError::InvalidBackupFile(
+        "the archive file changed during the restore; put back an unchanged copy of the backup and restore again"
+            .to_string(),
+    )
+}
+
+/// The longest line the apply pass accepts with `rest` bytes of the verified
+/// archive left to read.
+fn second_pass_cap(rest: u64) -> usize {
+    rest.min(MAX_LINE_BYTES as u64) as usize
+}
+
+/// The lines of the apply pass, checked against the verified archive.
+struct VerifiedLines<'a> {
+    reader: ArchiveReader,
+    scan: &'a ArchiveScan,
+    hasher: Sha256,
+    /// Bytes of the verified archive not read yet.
+    rest: u64,
+    raw: Vec<u8>,
+    /// Set once the archive is confirmed or refused.
+    ended: bool,
+}
+
+struct Line {
+    t: String,
+    value: Value,
+}
+
+impl<'a> VerifiedLines<'a> {
+    fn new(archive: &Archive, scan: &'a ArchiveScan) -> Self {
+        let reader = ArchiveReader::new(archive);
+        Self { reader, scan, hasher: Sha256::new(), rest: scan.bytes, raw: Vec::new(), ended: false }
+    }
+
+    /// Reads on to the checksum line, if the pass has not ended yet.
+    async fn read_to_end(&mut self) -> anyhow::Result<()> {
+        while !self.ended {
+            self.next().await?;
+        }
+        Ok(())
+    }
+
+    /// The next line; `None` at the checksum line, once everything before it
+    /// is confirmed as the verified content. Fails with [`archive_changed`]
+    /// at a line the first pass cannot have accepted and at a checksum other
+    /// than the verified one, whatever the checksum line itself says.
+    async fn next(&mut self) -> anyhow::Result<Option<Line>> {
+        self.ended = true;
+        let cap = second_pass_cap(self.rest);
+        self.rest -= read_line_capped(&mut self.reader, &mut self.raw, cap, archive_changed).await? as u64;
+        // Fails for a blank line and at the end of the file, too.
+        let value: Value = serde_json::from_slice(&self.raw).map_err(|_| archive_changed())?;
+        let t = value.get("t").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if t == "checksum" {
+            if hex::encode(self.hasher.finalize_reset()) != self.scan.sha256 {
+                return Err(archive_changed().into());
+            }
+            return Ok(None);
+        }
+        self.hasher.update(&self.raw);
+        if let (Some(engine), Some(domain)) = (engine_of(&t), value.get("domain").and_then(|v| v.as_str())) {
+            if !self.scan.declares(engine, domain) {
+                return Err(archive_changed().into());
+            }
+        }
+        self.ended = false;
+        Ok(Some(Line { t, value }))
+    }
 }
 
 /// Validates `into_domain` (only legal when the archive
@@ -464,23 +609,48 @@ async fn wait_for_purge(name: &str, timeout: Duration, is_gone: impl Fn() -> boo
     }
 }
 
-/// Streams the archive top to bottom and applies each line. Domains/indexes
-/// are already prepared, so `kv-domain`/`json-domain`/`manifest`/`checksum`
-/// lines are no-ops here. KV writes are throttled individually (a pause
-/// every `scan_batch_size` entries); JSON documents are grouped into
-/// per-domain batches and imported via [`JsonEngine::bulk_load`], one atomic
-/// write per batch with its index entries, flushed
-/// on a domain change, a full batch, or end of stream. Relational rows are
-/// grouped the same way per table; relational tables, views and
-/// AUTOINCREMENT marks apply one by one.
+/// Reads the archive a second time and applies it, checking that it still is
+/// what `scan` verified. A line that cannot belong to it fails the restore
+/// before it is applied, any other change at the checksum line. An error in
+/// applying a line stands only if the rest of the file, read without
+/// writing, confirms the archive as unchanged.
 async fn apply_pass(
-    path: &Path,
+    archive: &Archive,
+    scan: &ArchiveScan,
+    remap: &Option<(String, String)>,
+    params: &RestoreParams<'_>,
+) -> anyhow::Result<RestoreOutcome> {
+    #[cfg(test)]
+    if let Some(hook) = &params.apply_parked {
+        hook.pause().await;
+    }
+    let mut lines = VerifiedLines::new(archive, scan);
+    #[cfg(test)]
+    {
+        lines.reader.refill_parked = params.refill_parked.clone();
+    }
+    let applied = apply_lines(&mut lines, remap, params).await;
+    if applied.is_err() {
+        lines.read_to_end().await?;
+    }
+    applied
+}
+
+/// Applies each line top to bottom. Domains/indexes are already prepared, so
+/// `kv-domain`/`json-domain`/`manifest` lines are no-ops here. KV writes are
+/// throttled individually (a pause every `scan_batch_size` entries); JSON
+/// documents are grouped into per-domain batches and imported via
+/// [`JsonEngine::bulk_load`], one atomic write per batch with its index
+/// entries, flushed on a domain change, a full batch, or once the checksum is
+/// confirmed. Relational rows are grouped the same way per table; relational
+/// tables, views and AUTOINCREMENT marks apply one by one. Users and
+/// permissions apply last, after the confirmed checksum.
+async fn apply_lines(
+    lines: &mut VerifiedLines<'_>,
     remap: &Option<(String, String)>,
     params: &RestoreParams<'_>,
 ) -> anyhow::Result<RestoreOutcome> {
     let RestoreParams { include_auth, control, scan_batch_size, scan_pause_ms, .. } = *params;
-    let mut reader = ArchiveReader::open(path).await?;
-    let mut line: Vec<u8> = Vec::new();
 
     let mut outcome = RestoreOutcome::default();
     let now = now_secs();
@@ -493,18 +663,9 @@ async fn apply_pass(
 
     let mut rel_rows = RelRowBatch::default();
 
-    while read_line_capped(&mut reader, &mut line).await? > 0 {
-        let raw = std::str::from_utf8(&line)?;
-        if raw.trim().is_empty() {
-            continue;
-        }
-        let value: Value = match serde_json::from_str(raw) {
-            Ok(v) => v,
-            // Structural validity was already confirmed by verify_and_scan.
-            Err(_) => continue,
-        };
-        let t = value.get("t").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let mut auth: Vec<AuthRecord> = Vec::new();
 
+    while let Some(Line { t, value }) = lines.next().await? {
         match t.as_str() {
             "kv" => {
                 let line: KvLine = match serde_json::from_value(value) {
@@ -580,17 +741,16 @@ async fn apply_pass(
                 flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
                 rel_rows.flush(control, &mut outcome).await?;
                 if include_auth {
-                    apply_auth_user(&value, control, &mut outcome).await;
+                    match serde_json::from_value(value) {
+                        Ok(record) => auth.push(AuthRecord::User(record)),
+                        Err(e) => outcome.fail("auth-user", format!("malformed auth-user line: {e}")),
+                    }
                 }
             }
-            "auth-perm" => {
-                if include_auth {
-                    apply_auth_perm(&value, control, &mut outcome).await;
-                }
-            }
-            // The checksum line marks the verified end of the archive
-            // (verify_and_scan guarantees nothing follows it).
-            "checksum" => break,
+            "auth-perm" if include_auth => match serde_json::from_value(value) {
+                Ok(perm) => auth.push(AuthRecord::Permission(perm)),
+                Err(e) => outcome.fail("auth-perm", format!("malformed auth-perm line: {e}")),
+            },
             // manifest / kv-domain / json-domain: handled in preparation.
             _ => {}
         }
@@ -598,7 +758,19 @@ async fn apply_pass(
 
     flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
     rel_rows.flush(control, &mut outcome).await?;
+    for record in auth {
+        match record {
+            AuthRecord::User(record) => apply_auth_user(record, control, &mut outcome).await,
+            AuthRecord::Permission(perm) => apply_auth_perm(perm, control, &mut outcome).await,
+        }
+    }
     Ok(outcome)
+}
+
+/// An auth line, held back in archive order until the checksum is confirmed.
+enum AuthRecord {
+    User(UserRecord),
+    Permission(DomainPermission),
 }
 
 /// Relational rows of one table, buffered to go to the engine as one group.
@@ -769,14 +941,7 @@ async fn flush_doc_batch(
     Ok(())
 }
 
-async fn apply_auth_user(value: &Value, control: &ControlPlane, outcome: &mut RestoreOutcome) {
-    let record: UserRecord = match serde_json::from_value(value.clone()) {
-        Ok(r) => r,
-        Err(e) => {
-            outcome.fail("auth-user", format!("malformed auth-user line: {e}"));
-            return;
-        }
-    };
+async fn apply_auth_user(record: UserRecord, control: &ControlPlane, outcome: &mut RestoreOutcome) {
     let name = record.name.clone();
     if !valid_name(&name) {
         outcome.fail(name, INVALID_USER_NAME);
@@ -788,14 +953,7 @@ async fn apply_auth_user(value: &Value, control: &ControlPlane, outcome: &mut Re
     }
 }
 
-async fn apply_auth_perm(value: &Value, control: &ControlPlane, outcome: &mut RestoreOutcome) {
-    let perm: DomainPermission = match serde_json::from_value(value.clone()) {
-        Ok(p) => p,
-        Err(e) => {
-            outcome.fail("auth-perm", format!("malformed auth-perm line: {e}"));
-            return;
-        }
-    };
+async fn apply_auth_perm(perm: DomainPermission, control: &ControlPlane, outcome: &mut RestoreOutcome) {
     let label = format!("{}:{}", perm.username, perm.domain);
     // The grant as POST …/permissions sets it, with its checks of user and
     // domain name; the domain need not exist. The archive cannot hold a user
@@ -821,9 +979,10 @@ async fn apply_auth_perm(value: &Value, control: &ControlPlane, outcome: &mut Re
 mod tests {
     use super::*;
     use crate::auth::{AuthCache, PREFIX_PERM};
+    use crate::backup::rel_tests::{restore_during, run_bounded, while_parked, ARCHIVE_CHANGED};
     use crate::backup::writer::{resolve_scope, run_backup, BackupParams};
-    use crate::backup::BackupScope;
-    use crate::config::JsonStoreConfig;
+    use crate::backup::{BackupManager, BackupScope, RestoreState};
+    use crate::config::{BackupConfig, JsonStoreConfig};
     use crate::control::testing;
     use crate::engines::json::{IndexFieldType, JsonDomainPurger};
     use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
@@ -832,6 +991,7 @@ mod tests {
     use crate::engines::StorageEngine;
     use crate::metrics::{MetricsConfig, MetricsStore};
     use serde_json::json;
+    use std::os::unix::fs::FileExt;
     use std::path::PathBuf;
 
     /// One server's engines in a temp dir: a key-value engine, a JSON engine
@@ -934,18 +1094,27 @@ mod tests {
             include_auth: bool,
             (scan_batch_size, scan_pause_ms): (usize, u64),
         ) -> anyhow::Result<RestoreOutcome> {
-            let restore = run_restore(RestoreParams {
+            let params = self.params(out, id, mode);
+            run_bounded(RestoreParams { into_domain, include_auth, scan_batch_size, scan_pause_ms, ..params }).await
+        }
+
+        fn params<'a>(&'a self, out: &'a Path, id: &'a str, mode: RestoreMode) -> RestoreParams<'a> {
+            RestoreParams {
                 dir: out,
                 backup_id: id,
                 mode,
-                into_domain,
-                include_auth,
+                into_domain: None,
+                include_auth: false,
                 control: &self.control,
-                scan_batch_size,
-                scan_pause_ms,
-            });
-            // Upper bound against hanging only: a stalled purge holds a restore for minutes.
-            compio::time::timeout(Duration::from_secs(10), restore).await.expect("the restore never ends")
+                scan_batch_size: 500,
+                scan_pause_ms: 0,
+                apply_parked: None,
+                refill_parked: None,
+            }
+        }
+
+        async fn kv(&self, domain: &str, key: &str) -> GetResult {
+            self.store(domain).await.get(key.as_bytes()).await.unwrap()
         }
 
         /// Runs the purgers of this instance until the handle drops, so a
@@ -968,19 +1137,68 @@ mod tests {
     /// Rewrites `path` from `body` plus a matching checksum line, so an
     /// edited archive verifies again (a hand-crafted archive is exactly the
     /// case the scan's own checks have to survive).
-    fn reseal(path: &Path, body: &[String]) {
-        let mut hasher = Sha256::new();
-        for line in body {
-            hasher.update(line.as_bytes());
-            hasher.update(b"\n");
-        }
+    fn reseal(path: &Path, body: &[impl AsRef<[u8]>]) {
+        let mut content = unsealed(body);
         let checksum =
-            json!({"t": "checksum", "sha256": hex::encode(hasher.finalize()), "lines": body.len() as u64});
-        let mut content = body.join("\n");
-        content.push('\n');
-        content.push_str(&checksum.to_string());
-        content.push('\n');
+            json!({"t": "checksum", "sha256": hex::encode(Sha256::digest(&content)), "lines": body.len() as u64});
+        content.extend_from_slice(format!("{checksum}\n").as_bytes());
         std::fs::write(path, content).unwrap();
+    }
+
+    /// The bytes of an archive of `body` without a checksum line.
+    fn unsealed(body: &[impl AsRef<[u8]>]) -> Vec<u8> {
+        body.iter().flat_map(|line| [line.as_ref(), b"\n"].concat()).collect()
+    }
+
+    /// The lines of the archive at `path` before its checksum line.
+    fn body_of(path: &Path) -> Vec<String> {
+        let content = std::fs::read_to_string(path).unwrap();
+        content.lines().take_while(|line| !line.contains("\"t\":\"checksum\"")).map(String::from).collect()
+    }
+
+    fn kv_line(domain: &str, key: &str, value: &str) -> String {
+        json!({"t": "kv", "domain": domain, "k": hex::encode(key), "v": hex::encode(value), "expires_at": 0}).to_string()
+    }
+
+    fn present(value: &str) -> GetResult {
+        GetResult::Present(value.as_bytes().to_vec())
+    }
+
+    /// The archive `bk_src` of domain `d` with the keys `a` = `1` and `b` = `2`.
+    struct Archived {
+        out: tempfile::TempDir,
+        path: PathBuf,
+        /// The lines before the checksum line: manifest, domain, `a`, `b`.
+        body: Vec<String>,
+    }
+
+    async fn archived_d() -> Archived {
+        let src = instance(false).await;
+        src.create("d").await;
+        src.store("d").await.put(b"a", b"1").await.unwrap();
+        src.store("d").await.put(b"b", b"2").await.unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain("d".to_string()), false).await;
+        let body = body_of(&path);
+        assert_eq!(body.len(), 4);
+        Archived { out, path, body }
+    }
+
+    impl Archived {
+        fn params<'a>(&'a self, dst: &'a Instance, mode: RestoreMode) -> RestoreParams<'a> {
+            dst.params(self.out.path(), "bk_src", mode)
+        }
+
+        /// The body with `line` between `a` and `b`.
+        fn with_line_before_b(&self, line: &[u8]) -> Vec<Vec<u8>> {
+            let mut body: Vec<Vec<u8>> = self.body.iter().map(|line| line.clone().into_bytes()).collect();
+            body.insert(3, line.to_vec());
+            body
+        }
+    }
+
+    fn assert_changed(result: anyhow::Result<RestoreOutcome>) {
+        assert_eq!(result.unwrap_err().to_string(), ARCHIVE_CHANGED);
     }
 
     fn is_invalid_file(err: &anyhow::Error) -> bool {
@@ -1238,7 +1456,8 @@ mod tests {
 
             let dst = instance(false).await;
             let err = dst.restore(out_dir.path(), "bk_trunc", RestoreMode::FailIfExists, None, false).await.unwrap_err();
-            assert!(is_invalid_file(&err));
+            let incomplete = "invalid_backup_file: backup archive is incomplete (missing checksum line)";
+            assert_eq!(err.to_string(), incomplete);
         })
     }
 
@@ -2065,6 +2284,323 @@ mod tests {
             dst.restore(out_dir.path(), "bk_v3", RestoreMode::Replace, None, false).await.unwrap();
             assert_eq!(setting_of(&dst, "strict"), ConditionalWrites { kv: false, json: true });
             assert!(!dst.store("strict").await.domain().require_conditional_writes);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_applies_the_verified_file_after_a_rename() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let dst = instance(false).await;
+            let outcome = restore_during(src.params(&dst, RestoreMode::FailIfExists), || {
+                let other = src.out.path().join("other");
+                reseal(&other, &[src.body[0].clone(), src.body[1].clone(), kv_line("d", "z", "9")]);
+                std::fs::rename(&other, &src.path).unwrap();
+            })
+            .await
+            .unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (2, 0));
+            assert_eq!(dst.kv("d", "a").await, present("1"));
+            assert_eq!(dst.kv("d", "b").await, present("2"));
+            assert_eq!(dst.kv("d", "z").await, GetResult::Absent);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_applies_the_verified_file_after_a_delete() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let dst = instance(false).await;
+            dst.create("d").await;
+            dst.store("d").await.put(b"old", b"0").await.unwrap();
+            let _purging = dst.purging();
+            let params = src.params(&dst, RestoreMode::Replace);
+            let outcome = restore_during(params, || std::fs::remove_file(&src.path).unwrap()).await.unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (2, 0));
+            assert_eq!(dst.kv("d", "a").await, present("1"));
+            assert_eq!(dst.kv("d", "b").await, present("2"));
+            assert_eq!(dst.kv("d", "old").await, GetResult::Absent);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_fails_on_a_file_cut_in_place() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let dst = instance(false).await;
+            let params = src.params(&dst, RestoreMode::FailIfExists);
+            assert_changed(restore_during(params, || std::fs::write(&src.path, unsealed(&src.body[..3])).unwrap()).await);
+            assert_eq!(dst.kv("d", "a").await, present("1"));
+            assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_fails_before_writing_to_an_undeclared_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let dst = instance(false).await;
+            dst.create("live").await;
+            dst.store("live").await.put(b"k", b"keep").await.unwrap();
+            let mut body = src.body.clone();
+            body.push(kv_line("live", "k", "evil"));
+            let params = src.params(&dst, RestoreMode::FailIfExists);
+            assert_changed(restore_during(params, || reseal(&src.path, &body)).await);
+            assert_eq!(dst.kv("live", "k").await, present("keep"));
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_fails_on_a_value_changed_in_place() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let dst = instance(false).await;
+            dst.create("d").await;
+            dst.store("d").await.put(b"old", b"0").await.unwrap();
+            let _purging = dst.purging();
+            let mut body = src.body.clone();
+            body[3] = kv_line("d", "b", "3");
+            let params = src.params(&dst, RestoreMode::Replace);
+            assert_changed(restore_during(params, || reseal(&src.path, &body)).await);
+            assert_eq!(dst.kv("d", "old").await, GetResult::Absent);
+            assert_eq!(dst.kv("d", "a").await, present("1"));
+            assert_eq!(dst.kv("d", "b").await, present("3"));
+        })
+    }
+
+    /// Puts `line` between `a` and `b` in place: the restore must stop there.
+    async fn stops_at(line: &[u8]) {
+        let src = archived_d().await;
+        let dst = instance(false).await;
+        let body = src.with_line_before_b(line);
+        let params = src.params(&dst, RestoreMode::FailIfExists);
+        assert_changed(restore_during(params, || reseal(&src.path, &body)).await);
+        assert_eq!(dst.kv("d", "a").await, present("1"));
+        assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
+    }
+
+    #[test]
+    fn restore_same_archive_stops_at_a_line_that_is_no_json() {
+        crate::core::engine_runtime::block_on(stops_at(b"not json"))
+    }
+
+    #[test]
+    fn restore_same_archive_stops_at_a_blank_line() {
+        crate::core::engine_runtime::block_on(stops_at(b""))
+    }
+
+    #[test]
+    fn restore_same_archive_stops_at_a_line_that_is_no_utf8() {
+        crate::core::engine_runtime::block_on(stops_at(&[0xFF, 0xFE]))
+    }
+
+    #[test]
+    fn restore_same_archive_fails_before_writing_to_an_engine_the_archive_lacks() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(true).await;
+            src.create("d").await;
+            src.store("d").await.put(b"a", b"1").await.unwrap();
+            src.store("d").await.put(b"b", b"2").await.unwrap();
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain("d".to_string()), false).await;
+
+            let dst = instance(true).await;
+            dst.create("d").await;
+            dst.store("d").await.put(b"old", b"0").await.unwrap();
+            dst.json().put_document("d", "j", json!({"x": 1})).await.unwrap();
+            let version = dst.json().get_document("d", "j").await.unwrap().unwrap().version;
+            let _purging = dst.purging();
+            let mut body = body_of(&path);
+            body.push(json!({"t": "doc", "domain": "d", "key": "j2", "version": 1, "content": {"x": 2}}).to_string());
+            let params = RestoreParams { scan_batch_size: 1, ..dst.params(out.path(), "bk_src", RestoreMode::Replace) };
+            assert_changed(restore_during(params, || reseal(&path, &body)).await);
+            let j = dst.json().get_document("d", "j").await.unwrap().unwrap();
+            assert_eq!((j.content, j.version), (json!({"x": 1}), version));
+            assert!(dst.json().get_document("d", "j2").await.unwrap().is_none());
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_takes_no_users_after_a_change() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(false).await;
+            let alice = json!({"name": "alice", "api_key_hash": "deadbeef", "role": "User", "created_at": 1});
+            src.control.system_store().put(b"__sys:auth:user:alice", alice.to_string().as_bytes()).await.unwrap();
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_src", BackupScope::Kv, true).await;
+            let mut body = body_of(&path);
+            let line = body.last().unwrap();
+            assert!(line.contains("auth-user") && line.contains("alice"), "{line}");
+            body.push(line.replace("alice", "eve"));
+
+            let dst = instance(false).await;
+            let _purging = dst.purging();
+            let params = RestoreParams { include_auth: true, ..dst.params(out.path(), "bk_src", RestoreMode::Replace) };
+            assert_changed(restore_during(params, || reseal(&path, &body)).await);
+            for key in ["__sys:auth:user:alice", "__sys:auth:user:eve"] {
+                assert!(dst.control.system_store().get(key.as_bytes()).await.unwrap().is_none(), "{key}");
+            }
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_fails_on_a_change_during_the_second_pass() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(false).await;
+            src.create("d").await;
+            let store = src.store("d").await;
+            for i in 0..100 {
+                store.put(format!("k{i:03}").as_bytes(), &[b'v'; 100]).await.unwrap();
+            }
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain("d".to_string()), false).await;
+            let content = std::fs::read_to_string(&path).unwrap();
+            let line = content.find(&hex::encode("k099")).unwrap();
+            let value = line + content[line..].find(&hex::encode([b'v'; 100])).unwrap();
+            assert!(line > 2 * ARCHIVE_CHUNK);
+
+            let dst = instance(false).await;
+            let hook = Arc::new(TestHook::default());
+            let params = RestoreParams {
+                refill_parked: Some(Arc::clone(&hook)),
+                ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+            };
+            let change = || {
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.write_all_at(hex::encode([b'w'; 100]).as_bytes(), value as u64).unwrap();
+            };
+            assert_changed(while_parked(run_bounded(params), &hook, change).await);
+            assert_eq!(dst.kv("d", "k000").await, GetResult::Present(vec![b'v'; 100]));
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_counts_a_kv_line_without_domain_as_before() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let mut body = src.body.clone();
+            body.push(json!({"t": "kv", "k": "7a", "v": "39", "expires_at": 0}).to_string());
+            reseal(&src.path, &body);
+            let dst = instance(false).await;
+            let outcome = run_bounded(src.params(&dst, RestoreMode::FailIfExists)).await.unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (2, 1));
+            assert_eq!(outcome.errors.len(), 1);
+            assert!(outcome.errors[0].1.starts_with("malformed kv line: missing field"), "{:?}", outcome.errors);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_counts_malformed_auth_lines_as_before() {
+        crate::core::engine_runtime::block_on(async {
+            let out = tempfile::TempDir::new().unwrap();
+            let lines = [json!({"t": "auth-user"}), json!({"t": "auth-perm"}), mia_line()];
+            v2_archive(&out.path().join("bk_v2.ndjson"), "kv", &lines);
+            for (include_auth, expected) in [(true, (1, 2)), (false, (0, 0))] {
+                let dst = instance(false).await;
+                let params = dst.params(out.path(), "bk_v2", RestoreMode::FailIfExists);
+                let outcome = run_bounded(RestoreParams { include_auth, ..params }).await.unwrap();
+                assert_eq!((outcome.imported, outcome.failed), expected);
+                for ((key, error), kind) in outcome.errors.iter().zip(["auth-user", "auth-perm"]) {
+                    assert_eq!(key, kind);
+                    assert!(error.starts_with(&format!("malformed {kind} line: missing field")), "{error}");
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_job_reports_the_change_without_counts() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let dst = instance(false).await;
+            let config = BackupConfig {
+                enabled: true,
+                dir: src.out.path().to_string_lossy().into_owned(),
+                schedule: Vec::new(),
+            };
+            let mut manager = BackupManager::new(&config, Arc::clone(&dst.control)).unwrap();
+            let hook = Arc::new(TestHook::default());
+            Arc::get_mut(&mut manager).unwrap().set_apply_parked(Arc::clone(&hook));
+            let (id, job) = manager.start_restore("bk_src", RestoreMode::FailIfExists, None, false).await.unwrap();
+            let job = compio::time::timeout(Duration::from_secs(10), job);
+            let cut = || std::fs::write(&src.path, unsealed(&src.body[..3])).unwrap();
+            while_parked(job, &hook, cut).await.expect("the job never ends").unwrap();
+
+            let status = manager.get_restore_status(&id).unwrap();
+            assert_eq!(status.state, RestoreState::Failed);
+            assert_eq!((status.imported, status.skipped, status.failed), (0, 0, 0));
+            assert_eq!(status.errors, [("_restore_".to_string(), ARCHIVE_CHANGED.to_string())]);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_keeps_the_open_batch_on_a_change() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(true).await;
+            src.create("d").await;
+            for key in ["j1", "j2", "j3"] {
+                src.json().put_document("d", key, json!({"x": 1})).await.unwrap();
+            }
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_src", BackupScope::JsonDomain("d".to_string()), false).await;
+            let mut body = body_of(&path);
+            let j3 = body.last_mut().unwrap();
+            assert!(j3.contains("\"j3\""), "{j3}");
+            *j3 = j3.replace("{\"x\":1}", "{\"x\":2}");
+
+            let dst = instance(true).await;
+            let params = dst.params(out.path(), "bk_src", RestoreMode::FailIfExists);
+            assert_changed(restore_during(params, || reseal(&path, &body)).await);
+            for key in ["j1", "j2", "j3"] {
+                assert!(dst.json().get_document("d", key).await.unwrap().is_none(), "{key}");
+            }
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_fails_on_a_line_beyond_the_verified_length() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let verified = std::fs::metadata(&src.path).unwrap().len() as usize;
+            let big = kv_line("d", "big", &"x".repeat(verified));
+            let changed = unsealed(&src.with_line_before_b(big.as_bytes()));
+            let dst = instance(false).await;
+            let params = src.params(&dst, RestoreMode::FailIfExists);
+            assert_changed(restore_during(params, || std::fs::write(&src.path, changed).unwrap()).await);
+            assert_eq!(dst.kv("d", "a").await, present("1"));
+            assert_eq!(dst.kv("d", "big").await, GetResult::Absent);
+            assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
+        })
+    }
+
+    #[test]
+    fn restore_same_archive_caps_lines_of_the_second_pass() {
+        let max = MAX_LINE_BYTES as u64;
+        assert_eq!(second_pass_cap(10), 10);
+        assert_eq!(second_pass_cap(max + 1), MAX_LINE_BYTES);
+        assert_eq!(second_pass_cap(max), MAX_LINE_BYTES);
+        assert_eq!(second_pass_cap(u64::MAX), MAX_LINE_BYTES);
+        assert_eq!(second_pass_cap(0), 0);
+    }
+
+    // The lines read so far count: a line one byte longer than what is left of
+    // the verified archive is refused, one that fills it is not.
+    #[test]
+    fn restore_same_archive_bounds_a_line_by_what_is_left_of_the_verified_length() {
+        crate::core::engine_runtime::block_on(async {
+            for (over, stored) in [(0, present("9")), (1, GetResult::Absent)] {
+                let src = archived_d().await;
+                let verified = std::fs::metadata(&src.path).unwrap().len() as usize;
+                let left = verified - unsealed(&src.body[..3]).len();
+                // The line and its `\n`, padded with blanks behind the object.
+                let line = format!("{:<width$}", kv_line("d", "z", "9"), width = left + over - 1);
+                let changed = unsealed(&src.with_line_before_b(line.as_bytes()));
+                let dst = instance(false).await;
+                let params = src.params(&dst, RestoreMode::FailIfExists);
+                assert_changed(restore_during(params, || std::fs::write(&src.path, changed).unwrap()).await);
+                assert_eq!(dst.kv("d", "z").await, stored, "{over} bytes over");
+                assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
+            }
         })
     }
 }

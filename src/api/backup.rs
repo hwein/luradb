@@ -564,7 +564,11 @@ pub async fn upload_backup(
 
     stream_body_to_file(&scratch.path, body).await?;
 
-    let manifest = match restore::verify_and_scan(&scratch.path).await {
+    let verified = async {
+        let archive = restore::Archive::open(&scratch.path).await?;
+        restore::verify_and_scan(&archive).await
+    };
+    let manifest = match verified.await {
         Ok(scan) => scan.manifest,
         // Typed failures (unsupported version, malformed line, checksum
         // mismatch) keep their own status and message; anything untyped is
@@ -650,6 +654,9 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<(), A
 /// fails the job. A value over lsm.max_value_size, a user with an invalid
 /// name, a permission of an unknown user and a permission on an invalid
 /// domain name are counted in failed and listed in errors.
+/// A restore reads the archive through the file it verified: once the job
+/// has opened it, replacing or deleting the file has no effect, and reading
+/// content that differs from the verified archive fails the job.
 pub async fn restore_backup(
     State(state): State<AppState>,
     Path(id): Path<String>,

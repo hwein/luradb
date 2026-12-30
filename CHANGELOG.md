@@ -49,6 +49,8 @@ All notable changes to LuraDB are documented in this file.
 - Memory use of the block cache no longer grows without limit with reads and compactions.
 - **BREAKING** API: `PUT /store-api/kv/{domain}/keys/{key}` answers 400 to a `ttl` of 0 or above 3153600000 seconds.
 - **BREAKING** A put over the shared-memory interface with a TTL above 3153600000 seconds is refused with code 400.
+- A deleted user leaves no permissions behind, also when the server fails or stops during the deletion.
+- On the MCP listener, an OAuth authorization code or refresh token stays usable after a server error while redeeming it, and a revoked grant leaves no valid token behind.
 
 ### Security
 

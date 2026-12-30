@@ -1638,27 +1638,33 @@ impl LsmStorageEngine {
                     validate_key(key, self.engine_config.max_key_length)?;
                     validate_value(value, self.engine_config.max_value_size)?;
                 }
+                BatchOp::PutWithTtl { key, value, ttl_secs } => {
+                    validate_key(key, self.engine_config.max_key_length)?;
+                    validate_value(value, self.engine_config.max_value_size)?;
+                    super::domain::check_ttl(*ttl_secs)?;
+                }
                 BatchOp::Delete { key } => validate_key(key, self.engine_config.max_key_length)?,
             }
         }
         Ok(())
     }
 
-    /// Serialises `ops` into one type-3 WAL record sharing `timestamp`.
-    fn encode_batch_wal_record(timestamp: Timestamp, ops: &[BatchOp]) -> Vec<u8> {
+    /// Serialises `ops`, each with its `expire_at` in `expiries`, into one
+    /// type-3 WAL record sharing `timestamp`.
+    fn encode_batch_wal_record(timestamp: Timestamp, ops: &[BatchOp], expiries: &[Option<u64>]) -> Vec<u8> {
         let mut log_entry = Vec::new();
         log_entry.push(3u8);
         log_entry.extend_from_slice(&timestamp.as_u64().to_be_bytes());
         log_entry.extend_from_slice(&(ops.len() as u32).to_be_bytes());
-        for op in ops {
+        for (op, expire_at) in ops.iter().zip(expiries) {
             match op {
-                BatchOp::Put { key, value } => {
+                BatchOp::Put { key, value } | BatchOp::PutWithTtl { key, value, .. } => {
                     log_entry.push(1u8);
                     log_entry.extend_from_slice(&(key.len() as u32).to_be_bytes());
                     log_entry.extend_from_slice(key);
                     log_entry.extend_from_slice(&(value.len() as u32).to_be_bytes());
                     log_entry.extend_from_slice(value);
-                    log_entry.extend_from_slice(&0u64.to_be_bytes());
+                    log_entry.extend_from_slice(&expire_at.unwrap_or(0).to_be_bytes());
                 }
                 BatchOp::Delete { key } => {
                     log_entry.push(2u8);
@@ -1684,18 +1690,23 @@ impl LsmStorageEngine {
     }
 
     /// Phase 1 of [`Self::write_batch`]: offloads large values to the vLog,
-    /// yielding the MemTable-ready `(key, value)` pairs. Re-reads the vLog per
-    /// op so a concurrent Janitor swap is observed.
-    async fn resolve_batch_values(&self, ops: Vec<BatchOp>) -> Result<Vec<(Vec<u8>, Value)>> {
+    /// yielding the MemTable-ready `(key, value)` pairs with the `expire_at`
+    /// of each op in `expiries`. Re-reads the vLog per op so a concurrent
+    /// Janitor swap is observed.
+    async fn resolve_batch_values(
+        &self,
+        ops: Vec<BatchOp>,
+        expiries: Vec<Option<u64>>,
+    ) -> Result<Vec<(Vec<u8>, Value)>> {
         let mut resolved = Vec::with_capacity(ops.len());
-        for op in ops {
+        for (op, expire_at) in ops.into_iter().zip(expiries) {
             resolved.push(match op {
-                BatchOp::Put { key, value } => {
+                BatchOp::Put { key, value } | BatchOp::PutWithTtl { key, value, .. } => {
                     if value.len() >= self.engine_config.vlog_inline_threshold {
                         let (file_id, offset) = append_to_active(&self.version, &value, &self.vlog_failures).await?;
-                        (key, Value::Pointer { file_id, offset, len: value.len(), expire_at: None })
+                        (key, Value::Pointer { file_id, offset, len: value.len(), expire_at })
                     } else {
-                        (key, Value::Inline(value, None))
+                        (key, Value::Inline(value, expire_at))
                     }
                 }
                 BatchOp::Delete { key } => (key, Value::Tombstone),
@@ -1724,6 +1735,15 @@ impl LsmStorageEngine {
             return Ok(());
         }
         self.validate_batch_ops(&ops)?;
+        // One reading of the clock: equal TTLs in a batch expire together.
+        let now = now_secs();
+        let expiries: Vec<Option<u64>> = ops
+            .iter()
+            .map(|op| match op {
+                BatchOp::PutWithTtl { ttl_secs, .. } => Some(super::domain::expire_at_from(now, *ttl_secs)),
+                BatchOp::Put { .. } | BatchOp::Delete { .. } => None,
+            })
+            .collect();
 
         // Freeze check before the guard — see `write_kv_pair_admitted`.
         self.maybe_freeze_memtable().await?;
@@ -1740,14 +1760,14 @@ impl LsmStorageEngine {
         // Reserve, then stamp, no `.await` up to `send` — see `write_kv_pair_admitted`.
         let permit = self.wal.reserve().await?;
         let timestamp = self.next_timestamp().await;
-        let (_, lsn) = permit.send(Self::encode_batch_wal_record(timestamp, &ops)).await?;
+        let (_, lsn) = permit.send(Self::encode_batch_wal_record(timestamp, &ops, &expiries)).await?;
 
         // Captured before `resolve_batch_values` below consumes `ops` — the
         // broadcast itself waits until after the Phase 2 apply.
         let batch_events: Vec<(Vec<u8>, OpType)> = ops
             .iter()
             .map(|op| match op {
-                BatchOp::Put { key, .. } => (key.clone(), OpType::Set),
+                BatchOp::Put { key, .. } | BatchOp::PutWithTtl { key, .. } => (key.clone(), OpType::Set),
                 BatchOp::Delete { key } => (key.clone(), OpType::Delete),
             })
             .collect();
@@ -1755,7 +1775,7 @@ impl LsmStorageEngine {
         // Phase 1 (fallible): offload large values to the vLog BEFORE any
         // MemTable mutation — a vLog error must not leave the batch
         // half-applied (the WAL replays it fully after restart).
-        let resolved = self.resolve_batch_values(ops).await?;
+        let resolved = self.resolve_batch_values(ops, expiries).await?;
 
         // Phase 2 (infallible): apply the whole batch to the MemTable. The
         // slot is set before the first insert and cleared before the batch
@@ -2564,6 +2584,8 @@ pub struct EngineStats {
 #[derive(Debug, Clone)]
 pub enum BatchOp {
     Put { key: Vec<u8>, value: Vec<u8> },
+    /// Expires like [`LsmStorageEngine::put_with_ttl`].
+    PutWithTtl { key: Vec<u8>, value: Vec<u8>, ttl_secs: u64 },
     Delete { key: Vec<u8> },
 }
 
@@ -2951,6 +2973,96 @@ mod tests {
             assert_eq!(engine2.get(b"batch-a").await.unwrap(), Some(b"1".to_vec()));
             assert_eq!(engine2.get(b"batch-b").await.unwrap(), Some(b"2".to_vec()));
             assert_eq!(engine2.get(b"pre").await.unwrap(), None);
+        })
+    }
+
+    #[test]
+    fn auth_atomic_batch_put_with_ttl_is_one_record_and_keeps_its_expiry_across_a_restart() {
+        async fn expiry(engine: &LsmStorageEngine, key: &[u8]) -> u64 {
+            engine.get_latest_with_expiry(key).await.unwrap().1
+        }
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_on(&dir).await;
+            let big = vec![b'x'; 2000]; // >= vlog_inline_threshold
+            engine.put(b"gone", b"v").await.unwrap();
+            let mut events = engine.watch_subscribe();
+            let vlog_len = || std::fs::metadata(dir.path().join("vlog.log")).unwrap().len();
+            let vlog_before = vlog_len();
+
+            engine.put_with_ttl(b"probe-1", b"v", 3600).await.unwrap();
+            let lsn = engine.last_applied_lsn();
+            engine
+                .write_batch(vec![
+                    BatchOp::PutWithTtl { key: b"small".to_vec(), value: b"v".to_vec(), ttl_secs: 3600 },
+                    BatchOp::PutWithTtl { key: b"large".to_vec(), value: big.clone(), ttl_secs: 3600 },
+                    BatchOp::Put { key: b"plain".to_vec(), value: b"v".to_vec() },
+                    BatchOp::Delete { key: b"gone".to_vec() },
+                ])
+                .await
+                .unwrap();
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            engine.put_with_ttl(b"probe-2", b"v", 3600).await.unwrap();
+
+            let small = expiry(&engine, b"small").await;
+            assert!((expiry(&engine, b"probe-1").await..=expiry(&engine, b"probe-2").await).contains(&small));
+            assert_eq!(expiry(&engine, b"large").await, small);
+            assert_eq!(expiry(&engine, b"plain").await, 0);
+            assert_eq!(engine.get(b"gone").await.unwrap(), None);
+            assert_eq!(engine.get(b"small").await.unwrap(), Some(b"v".to_vec()));
+            assert_eq!(engine.get(b"large").await.unwrap(), Some(big.clone()));
+            assert!(vlog_len() >= vlog_before + 2000);
+
+            let mut seen = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                seen.push((String::from_utf8(event.key).unwrap(), matches!(event.op, OpType::Set)));
+            }
+            let expected =
+                [("probe-1", true), ("small", true), ("large", true), ("plain", true), ("gone", false), ("probe-2", true)];
+            assert_eq!(seen, expected.map(|(key, set)| (key.to_string(), set)));
+            drop(engine); // crash: data only in the WAL
+
+            let engine = engine_on(&dir).await;
+            assert_eq!(engine.get(b"small").await.unwrap(), Some(b"v".to_vec()));
+            assert_eq!(engine.get(b"large").await.unwrap(), Some(big));
+            assert_eq!(engine.get(b"plain").await.unwrap(), Some(b"v".to_vec()));
+            assert_eq!(expiry(&engine, b"small").await, small);
+            assert_eq!(expiry(&engine, b"large").await, small);
+            assert_eq!(expiry(&engine, b"plain").await, 0);
+            assert_eq!(engine.get(b"gone").await.unwrap(), None);
+        })
+    }
+
+    #[test]
+    fn auth_atomic_batch_refuses_an_invalid_put_with_ttl_and_writes_nothing() {
+        use crate::engines::lsm::domain::MAX_TTL_SECS;
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_on(&dir).await;
+            let batch = |key: Vec<u8>, value: Vec<u8>, ttl_secs| {
+                engine.write_batch(vec![
+                    BatchOp::Put { key: b"other".to_vec(), value: b"v".to_vec() },
+                    BatchOp::PutWithTtl { key, value, ttl_secs },
+                ])
+            };
+            let lsn = engine.last_applied_lsn();
+            let long_key = vec![b'k'; engine.engine_config.max_key_length + 1];
+            assert!(batch(long_key, b"v".to_vec(), 60).await.is_err());
+            let large_value = vec![b'v'; engine.engine_config.max_value_size + 1];
+            assert!(batch(b"k".to_vec(), large_value, 60).await.is_err());
+            assert_eq!(
+                batch(b"k".to_vec(), b"v".to_vec(), MAX_TTL_SECS + 1).await.unwrap_err().to_string(),
+                "400 Bad Request: ttl of 3153600001 seconds exceeds the maximum of 3153600000; write the key without expiry to keep it until it is deleted"
+            );
+            assert_eq!(
+                batch(b"k".to_vec(), b"v".to_vec(), 0).await.unwrap_err().to_string(),
+                "400 Bad Request: ttl must be at least 1 second; write the key without a ttl to keep it until it is deleted"
+            );
+            assert_eq!(engine.last_applied_lsn(), lsn);
+            assert_eq!(engine.get(b"other").await.unwrap(), None);
+
+            let edge = BatchOp::PutWithTtl { key: b"edge".to_vec(), value: b"v".to_vec(), ttl_secs: MAX_TTL_SECS };
+            engine.write_batch(vec![edge]).await.unwrap();
         })
     }
 

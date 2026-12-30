@@ -257,27 +257,14 @@ impl AuthCache {
         Ok(())
     }
 
-    /// Removes a user and all their permissions from the engine and cache.
+    /// Removes a user and all their stored permissions in one write; the cache follows the write.
     pub async fn remove_user(&self, name: &str) -> Result<()> {
-        // Remove permissions first
         let perm_prefix = format!("{PREFIX_PERM}{name}:");
-        let perm_keys = self.engine.scan_keys(perm_prefix.as_bytes()).await?;
-        for k in &perm_keys {
-            self.engine.delete(k).await?;
-        }
-        {
-            let mut perms = self.permissions.write().await;
-            perms.retain(|(u, _), _| u != name);
-        }
-
-        // Remove the user record
-        let key = user_key(name);
-        self.engine.delete(&key).await?;
-        {
-            let mut users = self.users.write().await;
-            users.retain(|_, r| r.name != name);
-        }
-
+        let mut keys = self.engine.scan_keys(perm_prefix.as_bytes()).await?;
+        keys.push(user_key(name));
+        self.engine.write_batch(keys.into_iter().map(|key| BatchOp::Delete { key }).collect()).await?;
+        self.permissions.write().await.retain(|(u, _), _| u != name);
+        self.users.write().await.retain(|_, r| r.name != name);
         Ok(())
     }
 
@@ -747,6 +734,54 @@ mod tests {
             }
             assert_eq!(held(&cache, "ben", "keep").await, vec![(Some(Engine::Kv), AccessLevel::Read)]);
             assert!(cache.engine.get(b"__sys:test:marker").await.unwrap().is_some(), "the write it came with");
+        })
+    }
+
+    #[test]
+    fn auth_atomic_user_removal_is_one_write_or_none() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = test_cache().await;
+            for name in ["ana", "ben"] {
+                let record = UserRecord {
+                    name: name.into(),
+                    api_key_hash: hash_api_key(&format!("lura_{name}")),
+                    role: UserRole::User,
+                    created_at: 0,
+                };
+                cache.upsert_user(record).await.unwrap();
+                cache.change_permission(name, "shop", None, Some(AccessLevel::Write)).await.unwrap();
+            }
+            for engine in [Engine::Kv, Engine::Json] {
+                cache.change_permission("ana", "other", Some(engine), Some(AccessLevel::Read)).await.unwrap();
+            }
+            // In the store only: the cache does not know it.
+            let hidden =
+                DomainPermission { username: "ana".into(), domain: "rel:hidden".into(), access: AccessLevel::Read };
+            let value = serde_json::to_vec(&hidden).unwrap();
+            cache.engine.put(&perm_key("ana", "rel:hidden"), &value).await.unwrap();
+
+            cache.engine.resources().block_for_test(false, false);
+            assert!(cache.remove_user("ana").await.is_err());
+            assert!(cache.get_user_by_name("ana").await.is_some());
+            assert_eq!(cache.permissions_for_user("ana").await.len(), 3);
+            let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
+            fresh.load_from_engine().await.unwrap();
+            assert!(fresh.get_user_by_name("ana").await.is_some());
+            assert_eq!(fresh.permissions_for_user("ana").await.len(), 4);
+
+            cache.engine.resources().unblock_for_test();
+            let lsn = cache.engine.last_applied_lsn();
+            cache.remove_user("ana").await.unwrap();
+            assert_eq!(cache.engine.last_applied_lsn(), lsn + 1);
+            assert!(cache.engine.scan_keys(b"__sys:auth:perm:ana:").await.unwrap().is_empty());
+            let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
+            fresh.load_from_engine().await.unwrap();
+            for cache in [&cache, &fresh] {
+                assert!(cache.get_user_by_name("ana").await.is_none());
+                assert!(cache.permissions_for_user("ana").await.is_empty());
+                assert!(cache.get_user_by_name("ben").await.is_some());
+                assert_eq!(held(cache, "ben", "shop").await, vec![(None, AccessLevel::Write)]);
+            }
         })
     }
 

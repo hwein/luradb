@@ -21,7 +21,7 @@ use super::handlers::AuthState;
 use super::middleware::{bearer_token, McpInternal};
 use super::{hash_api_key, now_secs, AuthCache, UserRecord};
 use crate::control::AuthChange;
-use crate::engines::lsm::engine::LsmStorageEngine;
+use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::StorageEngine;
 use axum::extract::{Extension, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -208,6 +208,22 @@ fn token_key(hash: &str) -> Vec<u8> {
     format!("{PREFIX_TOKEN}{hash}").into_bytes()
 }
 
+/// A new access and refresh token of the grant behind `grant`, by hash.
+fn new_pair(grant: &TokenRecord, access_hash: String, refresh_hash: String, now: u64) -> [(String, TokenRecord); 2] {
+    let issued = |kind, ttl| TokenRecord {
+        kind,
+        expires_at: now + ttl,
+        redirect_uri: None,
+        code_challenge: None,
+        rotated: false,
+        ..grant.clone()
+    };
+    [
+        (access_hash, issued(TokenKind::Access, ACCESS_TTL_SECS)),
+        (refresh_hash, issued(TokenKind::Refresh, REFRESH_TTL_SECS)),
+    ]
+}
+
 /// Reads the OAuth state from the system store; expired codes and tokens
 /// are gone there already.
 pub(super) async fn load(engine: &LsmStorageEngine) -> anyhow::Result<OAuthState> {
@@ -280,13 +296,25 @@ impl AuthCache {
         Ok(())
     }
 
-    /// Stores `record` under `hash` until it expires, and drops the
-    /// expired records from the cache.
-    async fn put_token(&self, state: &mut OAuthState, hash: String, record: TokenRecord, now: u64) -> anyhow::Result<()> {
-        let ttl = record.expires_at.saturating_sub(now).max(1);
-        self.engine.put_with_ttl(&token_key(&hash), &serde_json::to_vec(&record)?, ttl).await?;
+    /// Writes `ops` and stores `records` under their hashes until they
+    /// expire, in one write; then drops the expired records from the cache.
+    async fn put_tokens(
+        &self,
+        state: &mut OAuthState,
+        mut ops: Vec<BatchOp>,
+        records: Vec<(String, TokenRecord)>,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        for (hash, record) in &records {
+            ops.push(BatchOp::PutWithTtl {
+                key: token_key(hash),
+                value: serde_json::to_vec(record)?,
+                ttl_secs: record.expires_at.saturating_sub(now).max(1),
+            });
+        }
+        self.engine.write_batch(ops).await?;
         state.tokens.retain(|_, r| r.expires_at > now);
-        state.tokens.insert(hash, record);
+        state.tokens.extend(records);
         Ok(())
     }
 
@@ -296,13 +324,12 @@ impl AuthCache {
         Ok(())
     }
 
-    /// Drops every code and token of `family`.
+    /// Drops every code and token of `family` in one write.
     async fn revoke_family(&self, state: &mut OAuthState, family: &str) -> anyhow::Result<()> {
-        let hashes: Vec<String> =
-            state.tokens.iter().filter(|(_, r)| r.family == family).map(|(hash, _)| hash.clone()).collect();
-        for hash in hashes {
-            self.drop_token(state, &hash).await?;
-        }
+        let of_family = state.tokens.iter().filter(|(_, r)| r.family == family);
+        let ops = of_family.map(|(hash, _)| BatchOp::Delete { key: token_key(hash) }).collect();
+        self.engine.write_batch(ops).await?;
+        state.tokens.retain(|_, r| r.family != family);
         Ok(())
     }
 
@@ -310,33 +337,14 @@ impl AuthCache {
     pub(crate) async fn issue_code(&self, hash: String, record: TokenRecord, now: u64) -> anyhow::Result<()> {
         let mut state = self.oauth.write().await;
         let expiring = state.clients.get(&record.client_id).filter(|c| c.expires_at.is_some()).cloned();
-        if let Some(mut client) = expiring {
-            client.expires_at = None;
-            self.put_client(&client, now).await?;
-            state.clients.insert(client.client_id.clone(), client);
+        let permanent = expiring.map(|client| OAuthClient { expires_at: None, ..client });
+        let mut ops = Vec::new();
+        if let Some(client) = &permanent {
+            ops.push(BatchOp::Put { key: client_key(&client.client_id), value: serde_json::to_vec(client)? });
         }
-        self.put_token(&mut state, hash, record, now).await
-    }
-
-    /// A new access and refresh token of the grant behind `grant`.
-    async fn put_pair(
-        &self,
-        state: &mut OAuthState,
-        grant: &TokenRecord,
-        access_hash: String,
-        refresh_hash: String,
-        now: u64,
-    ) -> anyhow::Result<()> {
-        let issued = |kind, ttl| TokenRecord {
-            kind,
-            expires_at: now + ttl,
-            redirect_uri: None,
-            code_challenge: None,
-            rotated: false,
-            ..grant.clone()
-        };
-        self.put_token(state, access_hash, issued(TokenKind::Access, ACCESS_TTL_SECS), now).await?;
-        self.put_token(state, refresh_hash, issued(TokenKind::Refresh, REFRESH_TTL_SECS), now).await
+        self.put_tokens(&mut state, ops, vec![(hash, record)], now).await?;
+        state.clients.extend(permanent.map(|client| (client.client_id.clone(), client)));
+        Ok(())
     }
 
     pub(crate) async fn redeem_code(&self, redeem: RedeemCode) -> anyhow::Result<()> {
@@ -349,20 +357,31 @@ impl AuthCache {
             self.revoke_family(&mut state, &code.family).await?;
             return Err(OAuthError::InvalidGrant("the authorization code was already used; the grant is revoked").into());
         }
-        // A code is used up by any attempt; it stays, marked, until it
-        // expires, so that using it again revokes the grant.
+        let refused = if code.client_id != redeem.client_id
+            || code.redirect_uri.as_deref() != Some(redeem.redirect_uri.as_str())
+        {
+            Some("the code was issued to another client or redirect URI")
+        } else if code.code_challenge.as_deref() != Some(s256(&redeem.code_verifier).as_str()) {
+            Some("the code verifier does not match the code challenge")
+        } else if self.granted_user(&code).await.is_none() {
+            Some("the user or its API key changed")
+        } else {
+            None
+        };
+        // A stored attempt uses the code up, redeemed or refused: it stays,
+        // marked, until it expires, so that using it again revokes the grant.
+        // A failed write leaves the code unused.
         code.rotated = true;
-        self.put_token(&mut state, redeem.code_hash.clone(), code.clone(), redeem.now).await?;
-        if code.client_id != redeem.client_id || code.redirect_uri.as_deref() != Some(redeem.redirect_uri.as_str()) {
-            return Err(OAuthError::InvalidGrant("the code was issued to another client or redirect URI").into());
+        let mut records = Vec::new();
+        if refused.is_none() {
+            records.extend(new_pair(&code, redeem.access_hash, redeem.refresh_hash, redeem.now));
         }
-        if code.code_challenge.as_deref() != Some(s256(&redeem.code_verifier).as_str()) {
-            return Err(OAuthError::InvalidGrant("the code verifier does not match the code challenge").into());
+        records.push((redeem.code_hash, code));
+        self.put_tokens(&mut state, Vec::new(), records, redeem.now).await?;
+        match refused {
+            Some(reason) => Err(OAuthError::InvalidGrant(reason).into()),
+            None => Ok(()),
         }
-        if self.granted_user(&code).await.is_none() {
-            return Err(OAuthError::InvalidGrant("the user or its API key changed").into());
-        }
-        self.put_pair(&mut state, &code, redeem.access_hash, redeem.refresh_hash, redeem.now).await
     }
 
     pub(crate) async fn refresh(&self, refresh: Refresh) -> anyhow::Result<()> {
@@ -387,8 +406,9 @@ impl AuthCache {
             return Err(OAuthError::InvalidGrant("the user or its API key changed").into());
         }
         current.rotated = true;
-        self.put_token(&mut state, refresh.refresh_hash, current.clone(), refresh.now).await?;
-        self.put_pair(&mut state, &current, refresh.access_hash, refresh.new_refresh_hash, refresh.now).await
+        let mut records = Vec::from(new_pair(&current, refresh.access_hash, refresh.new_refresh_hash, refresh.now));
+        records.push((refresh.refresh_hash, current));
+        self.put_tokens(&mut state, Vec::new(), records, refresh.now).await
     }
 
     /// Revokes a token: an access token alone, a refresh token with its
@@ -888,6 +908,265 @@ mod tests {
             let back = reloaded(&cache, RESOURCE).await;
             assert!(back.resolve_bearer(&bearer("lura_at_1"), true, NOW + 2).await.is_none());
             assert!(back.refresh(refresh("lura_rt_1", "3", NOW + 3)).await.is_err());
+        })
+    }
+
+    /// [`code_at`] of the grant `family`.
+    fn code_for(family: &str, now: u64) -> TokenRecord {
+        TokenRecord { family: family.into(), ..code_at(now) }
+    }
+
+    /// Redeems `code` for the tokens `lura_at_<n>` and `lura_rt_<n>`.
+    fn redeem_as(code: &str, n: &str, now: u64) -> RedeemCode {
+        RedeemCode {
+            code_hash: hash_api_key(code),
+            access_hash: hash_api_key(&format!("lura_at_{n}")),
+            refresh_hash: hash_api_key(&format!("lura_rt_{n}")),
+            ..redeem(now, VERIFIER)
+        }
+    }
+
+    /// Whether `cache` holds `token` as used up; none without a record.
+    async fn rotated(cache: &AuthCache, token: &str) -> Option<bool> {
+        cache.oauth.read().await.tokens.get(&hash_api_key(token)).map(|r| r.rotated)
+    }
+
+    /// The `expire_at` of the stored code or token (0 = no TTL).
+    async fn token_expiry(cache: &AuthCache, token: &str) -> u64 {
+        let (found, expire_at) =
+            cache.engine.get_latest_with_expiry(&token_key(&hash_api_key(token))).await.unwrap();
+        assert!(found.into_option().is_some(), "{token} is not stored");
+        expire_at
+    }
+
+    async fn stored_tokens(cache: &AuthCache) -> usize {
+        cache.engine.scan_keys(PREFIX_TOKEN.as_bytes()).await.unwrap().len()
+    }
+
+    /// Stores `key` for `ttl` seconds and returns its `expire_at`: two of
+    /// them bracket the expiry of what is written in between.
+    async fn probe(cache: &AuthCache, key: &[u8], ttl: u64) -> u64 {
+        cache.engine.put_with_ttl(key, b"v", ttl).await.unwrap();
+        cache.engine.get_latest_with_expiry(key).await.unwrap().1
+    }
+
+    async fn signs_in(cache: &AuthCache, token: &str, now: u64) -> bool {
+        cache.resolve_bearer(&bearer(token), true, now).await.is_some_and(|user| user.name == "zoé")
+    }
+
+    fn assert_refused(result: anyhow::Result<()>, reason: &'static str) {
+        assert_eq!(grant_error(result.unwrap_err()), OAuthError::InvalidGrant(reason));
+    }
+
+    fn assert_store_error(result: anyhow::Result<()>) {
+        let e = result.unwrap_err();
+        assert!(e.downcast_ref::<OAuthError>().is_none(), "{e}");
+    }
+
+    #[test]
+    fn auth_atomic_oauth_issuing_a_code_is_one_write_or_none() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = cache().await;
+            let engine = &cache.engine;
+            cache.register_client(client_at("client", NOW)).await.unwrap();
+            let old = TokenRecord { client_id: "other".into(), ..code_for("fam-old", NOW - 100) };
+            cache.issue_code(hash_api_key("old"), old, NOW - 100).await.unwrap();
+            // Expires in the very second of the next code.
+            let edge = TokenRecord { client_id: "other".into(), ..code_for("fam-edge", NOW + 1 - CODE_TTL_SECS) };
+            cache.issue_code(hash_api_key("edge"), edge, NOW + 1 - CODE_TTL_SECS).await.unwrap();
+            assert_eq!(rotated(&cache, "edge").await, Some(false));
+
+            engine.resources().block_for_test(false, false);
+            let failed = cache.issue_code(hash_api_key("code-a"), code_for("fam-a", NOW + 1), NOW + 1).await;
+            assert_store_error(failed);
+            assert_eq!(cache.oauth_client("client", NOW + CLIENT_TTL_SECS).await, None);
+            assert_ne!(stored_expiry(&cache, "client").await, 0);
+            assert_eq!(rotated(&cache, "code-a").await, None);
+            assert_eq!(rotated(&cache, "old").await, Some(false));
+
+            engine.resources().unblock_for_test();
+            let earliest = probe(&cache, b"probe-1", CODE_TTL_SECS).await;
+            let lsn = engine.last_applied_lsn();
+            cache.issue_code(hash_api_key("code-a"), code_for("fam-a", NOW + 1), NOW + 1).await.unwrap();
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            let latest = probe(&cache, b"probe-2", CODE_TTL_SECS).await;
+            assert_eq!(stored_expiry(&cache, "client").await, 0);
+            assert!((earliest..=latest).contains(&token_expiry(&cache, "code-a").await));
+            assert_eq!(rotated(&cache, "old").await, None);
+            assert_eq!(rotated(&cache, "edge").await, None);
+            assert_eq!(rotated(&cache, "code-a").await, Some(false));
+
+            let fresh = reloaded(&cache, RESOURCE).await;
+            let client = fresh.oauth_client("client", NOW + CLIENT_TTL_SECS).await.unwrap();
+            assert_eq!(client.expires_at, None);
+            assert_eq!(rotated(&fresh, "code-a").await, Some(false));
+        })
+    }
+
+    #[test]
+    fn auth_atomic_oauth_redeeming_a_code_is_one_write_or_none() {
+        const USED: &str = "the authorization code was already used; the grant is revoked";
+        const ELSEWHERE: &str = "the code was issued to another client or redirect URI";
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = cache().await;
+            let engine = &cache.engine;
+            cache.issue_code(hash_api_key("code-a"), code_for("fam-a", NOW), NOW).await.unwrap();
+
+            engine.resources().block_for_test(false, false);
+            let wrong = RedeemCode { code_verifier: "another-verifier".into(), ..redeem_as("code-a", "1", NOW + 1) };
+            assert_store_error(cache.redeem_code(wrong).await);
+            assert_store_error(cache.redeem_code(redeem_as("code-a", "1", NOW + 1)).await);
+            assert_eq!(rotated(&cache, "code-a").await, Some(false));
+            assert!(!signs_in(&cache, "lura_at_1", NOW + 1).await);
+
+            engine.resources().unblock_for_test();
+            assert_eq!(rotated(&reloaded(&cache, RESOURCE).await, "code-a").await, Some(false));
+            let lsn = engine.last_applied_lsn();
+            cache.redeem_code(redeem_as("code-a", "1", NOW + 1)).await.unwrap();
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            let code = token_expiry(&cache, "code-a").await;
+            let access = token_expiry(&cache, "lura_at_1").await;
+            let refresh = token_expiry(&cache, "lura_rt_1").await;
+            assert!(code != 0 && access != 0 && refresh != 0, "{code} {access} {refresh}");
+            assert_eq!(refresh - access, REFRESH_TTL_SECS - ACCESS_TTL_SECS);
+            assert_eq!(access - code, ACCESS_TTL_SECS - 59);
+            assert!(signs_in(&cache, "lura_at_1", NOW + 1).await);
+            let fresh = reloaded(&cache, RESOURCE).await;
+            assert!(signs_in(&fresh, "lura_at_1", NOW + 1).await);
+            assert_eq!(rotated(&fresh, "code-a").await, Some(true));
+
+            let lsn = engine.last_applied_lsn();
+            assert_refused(cache.redeem_code(redeem_as("code-a", "1", NOW + 2)).await, USED);
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            assert_eq!(stored_tokens(&cache).await, 0);
+            assert!(!signs_in(&cache, "lura_at_1", NOW + 2).await);
+
+            let attempt = |i: usize| redeem_as(&format!("code-r{i}"), &format!("1{i}"), NOW + 1);
+            let refusals = [
+                (RedeemCode { client_id: "other".into(), ..attempt(1) }, ELSEWHERE),
+                (RedeemCode { redirect_uri: "http://127.0.0.1:9000/other".into(), ..attempt(2) }, ELSEWHERE),
+                (
+                    RedeemCode { code_verifier: "another-verifier".into(), ..attempt(3) },
+                    "the code verifier does not match the code challenge",
+                ),
+                (attempt(4), "the user or its API key changed"),
+            ];
+            for (i, (refused, reason)) in (1..).zip(refusals) {
+                let (code, access) = (format!("code-r{i}"), format!("lura_at_1{i}"));
+                cache.issue_code(hash_api_key(&code), code_for(&format!("fam-r{i}"), NOW), NOW).await.unwrap();
+                if i == 4 {
+                    cache.rotate_key("zoé", &hash_api_key("lura_zoe_2")).await.unwrap();
+                }
+                let lsn = engine.last_applied_lsn();
+                assert_refused(cache.redeem_code(refused).await, reason);
+                assert_eq!(engine.last_applied_lsn(), lsn + 1, "{code}");
+                if i == 4 {
+                    cache.rotate_key("zoé", &hash_api_key("lura_zoe")).await.unwrap();
+                }
+                assert!(!signs_in(&cache, &access, NOW + 1).await, "{code}");
+                assert_eq!(rotated(&reloaded(&cache, RESOURCE).await, &code).await, Some(true), "{code}");
+                assert_ne!(token_expiry(&cache, &code).await, 0, "{code}");
+                assert_refused(cache.redeem_code(redeem_as(&code, &format!("1{i}"), NOW + 2)).await, USED);
+            }
+        })
+    }
+
+    #[test]
+    fn auth_atomic_oauth_refreshing_is_one_write_or_none() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = cache().await;
+            let engine = &cache.engine;
+            cache.issue_code(hash_api_key("code-a"), code_for("fam-a", NOW), NOW).await.unwrap();
+            cache.redeem_code(redeem_as("code-a", "1", NOW + 1)).await.unwrap();
+
+            engine.resources().block_for_test(false, false);
+            assert_store_error(cache.refresh(refresh("lura_rt_1", "2", NOW + 10)).await);
+            assert_eq!(rotated(&cache, "lura_rt_1").await, Some(false));
+            assert!(!signs_in(&cache, "lura_at_2", NOW + 10).await);
+
+            engine.resources().unblock_for_test();
+            let lsn = engine.last_applied_lsn();
+            let foreign = Refresh { client_id: "other".into(), ..refresh("lura_rt_1", "2", NOW + 10) };
+            assert_refused(cache.refresh(foreign).await, "the refresh token was issued to another client");
+            assert_eq!(engine.last_applied_lsn(), lsn);
+
+            let earliest = probe(&cache, b"probe-1", REFRESH_TTL_SECS).await;
+            let lsn = engine.last_applied_lsn();
+            cache.refresh(refresh("lura_rt_1", "2", NOW + 10)).await.unwrap();
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            let latest = probe(&cache, b"probe-2", REFRESH_TTL_SECS).await;
+            let next = token_expiry(&cache, "lura_rt_2").await;
+            assert!((earliest..=latest).contains(&next));
+            assert_eq!(next - token_expiry(&cache, "lura_rt_1").await, 9);
+            assert_eq!(next - token_expiry(&cache, "lura_at_2").await, REFRESH_TTL_SECS - ACCESS_TTL_SECS);
+            assert!(signs_in(&cache, "lura_at_2", NOW + 10).await);
+            let fresh = reloaded(&cache, RESOURCE).await;
+            assert!(signs_in(&fresh, "lura_at_2", NOW + 10).await);
+            assert_eq!(rotated(&fresh, "lura_rt_1").await, Some(true));
+
+            assert_eq!(stored_tokens(&cache).await, 5);
+            let lsn = engine.last_applied_lsn();
+            assert_refused(
+                cache.refresh(refresh("lura_rt_1", "3", NOW + 20)).await,
+                "the refresh token was already used; the grant is revoked",
+            );
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            assert_eq!(stored_tokens(&cache).await, 0);
+            for token in ["lura_at_1", "lura_at_2", "lura_at_3"] {
+                assert!(!signs_in(&cache, token, NOW + 20).await, "{token}");
+            }
+        })
+    }
+
+    #[test]
+    fn auth_atomic_oauth_revoking_a_grant_is_one_write_or_none() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = cache().await;
+            let engine = &cache.engine;
+            cache.issue_code(hash_api_key("code-a"), code_for("fam-a", NOW), NOW).await.unwrap();
+            cache.redeem_code(redeem_as("code-a", "1", NOW + 1)).await.unwrap();
+            cache.refresh(refresh("lura_rt_1", "2", NOW + 10)).await.unwrap();
+            assert_eq!(stored_tokens(&cache).await, 5);
+
+            engine.resources().block_for_test(false, false);
+            assert_store_error(cache.revoke_token(&hash_api_key("lura_rt_2")).await);
+            assert!(signs_in(&cache, "lura_at_2", NOW + 10).await);
+            assert!(signs_in(&reloaded(&cache, RESOURCE).await, "lura_at_2", NOW + 10).await);
+            assert_eq!(stored_tokens(&cache).await, 5);
+
+            engine.resources().unblock_for_test();
+            let lsn = engine.last_applied_lsn();
+            cache.revoke_token(&hash_api_key("lura_rt_2")).await.unwrap();
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            assert_eq!(stored_tokens(&cache).await, 0);
+            assert!(!signs_in(&cache, "lura_at_1", NOW + 10).await);
+            assert!(!signs_in(&cache, "lura_at_2", NOW + 10).await);
+            cache.revoke_token(&hash_api_key("lura_unknown")).await.unwrap();
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+
+            cache.issue_code(hash_api_key("code-b"), code_for("fam-b", NOW), NOW).await.unwrap();
+            cache.redeem_code(redeem_as("code-b", "3", NOW + 1)).await.unwrap();
+            assert_eq!(stored_tokens(&cache).await, 3);
+            cache.rotate_key("zoé", &hash_api_key("lura_zoe_2")).await.unwrap();
+            let lsn = engine.last_applied_lsn();
+            assert_refused(
+                cache.refresh(refresh("lura_rt_3", "4", NOW + 10)).await,
+                "the user or its API key changed",
+            );
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            assert_eq!(stored_tokens(&cache).await, 0);
+            cache.rotate_key("zoé", &hash_api_key("lura_zoe")).await.unwrap();
+
+            cache.issue_code(hash_api_key("code-c"), code_for("fam-c", NOW), NOW).await.unwrap();
+            cache.redeem_code(redeem_as("code-c", "5", NOW + 1)).await.unwrap();
+            let moved = reloaded(&cache, "https://db.example.org/mcp").await;
+            let lsn = engine.last_applied_lsn();
+            assert_refused(
+                moved.refresh(refresh("lura_rt_5", "6", NOW + 10)).await,
+                "the grant was made for another resource",
+            );
+            assert_eq!(engine.last_applied_lsn(), lsn + 1);
+            assert_eq!(stored_tokens(&cache).await, 0);
         })
     }
 

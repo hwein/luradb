@@ -78,21 +78,30 @@ impl LuraConfig {
         ))
     }
 
-    /// Raises `json.lsm.max_key_length` and `rel.lsm.max_key_length` to the
-    /// least that takes the keys of domain names up to
-    /// `domains.max_name_length`; returns a warning for each raised value.
+    /// Raises `rel.lsm.max_key_length` to the least that takes the keys of
+    /// domain names up to `domains.max_name_length`, and
+    /// `json.lsm.max_key_length` to its lower bound, which leaves document
+    /// keys at least that length minus 2; returns a warning for each raised
+    /// value.
     pub fn raise_key_lengths(&mut self) -> Vec<String> {
         let names = self.domains.max_name_length;
         let mut warnings = Vec::new();
-        for (key, value, min) in [
-            ("json.lsm.max_key_length", &mut self.json.lsm.max_key_length, json_domain::min_lsm_key_length(names)),
-            ("rel.lsm.max_key_length", &mut self.rel.lsm.max_key_length, rel_catalog::min_lsm_key_length(names)),
+        for (key, value, min, reason) in [
+            (
+                "json.lsm.max_key_length",
+                &mut self.json.lsm.max_key_length,
+                json_domain::min_lsm_key_length(names),
+                format!("its lower bound of 19 + domains.max_name_length ({names})"),
+            ),
+            (
+                "rel.lsm.max_key_length",
+                &mut self.rel.lsm.max_key_length,
+                rel_catalog::min_lsm_key_length(names),
+                format!("the least that takes domain names of domains.max_name_length ({names}) characters"),
+            ),
         ] {
             if *value < min {
-                warnings.push(format!(
-                    "{key} ({value}) is raised to {min}, the least that takes domain names of \
-                     domains.max_name_length ({names}) characters"
-                ));
+                warnings.push(format!("{key} ({value}) is raised to {min}, {reason}"));
                 *value = min;
             }
         }
@@ -3235,8 +3244,8 @@ mod tests {
         );
     }
 
-    // Key limits below the least the domain names need are raised with a
-    // warning, never a startup error; the WAL field cap and the value size
+    // Key limits below their lower bound for the domain names are raised with
+    // a warning, never a startup error; the WAL field cap and the value size
     // bound still are.
     #[test]
     fn test_json_and_rel_key_lengths_are_raised_to_take_the_domain_names() {
@@ -3246,8 +3255,8 @@ mod tests {
         assert_eq!(
             config.raise_key_lengths(),
             [
-                "json.lsm.max_key_length (68) is raised to 69, the least that takes domain names of \
-                 domains.max_name_length (50) characters",
+                "json.lsm.max_key_length (68) is raised to 69, \
+                 its lower bound of 19 + domains.max_name_length (50)",
                 "rel.lsm.max_key_length (72) is raised to 73, the least that takes domain names of \
                  domains.max_name_length (50) characters",
             ]

@@ -13,6 +13,7 @@ All notable changes to LuraDB are documented in this file.
 
 - **BREAKING** A shared-memory client names the SHM protocol version when it registers (`REGISTER <version>`); a registration without it or with another version is refused.
 - **BREAKING** The shared-memory snapshot carries a truncated flag, set when the key-value data did not fit the data buffer.
+- `json.lsm.max_key_length` bounds document keys only; index entries are stored under keys of up to 696 bytes whatever its value.
 
 ### Fixed
 
@@ -37,6 +38,9 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `DELETE /store-api/auth/users/{name}/permissions/{domain}` answers 400 to a domain name with characters outside [a-zA-Z0-9_-]; before, it answered 404 or revoked a different permission.
 - **BREAKING** API: `POST /store-api/domains` answers 409 to a name that maps to the internal domain prefix of another domain or of domains.default_domain.
 - **BREAKING** Startup rejects a domains.default_domain that maps to the internal domain prefix of an existing domain.
+- **BREAKING** API: JSON writes store every index entry of a document, whatever the length of value, field name and key; re-index each JSON domain with indexes once after the update.
+- **BREAKING** API: a completed JSON re-index reports `skipped`, the number of documents it could not read or index, and removes index entries that match no document.
+- **BREAKING** API: `POST /store-api/json/{domain}/indexes` no longer answers 500 for a valid field when `json.lsm.max_key_length` is small.
 
 ### Security
 

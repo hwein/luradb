@@ -54,7 +54,9 @@ impl From<JsonStoreError> for ApiError {
             JsonStoreError::VersionConflict { .. } => StatusCode::PRECONDITION_FAILED,
             JsonStoreError::PreconditionRequired { .. } => StatusCode::PRECONDITION_REQUIRED,
             JsonStoreError::SerializationError(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            JsonStoreError::StorageError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            JsonStoreError::IndexEntryTooLong { .. } | JsonStoreError::StorageError(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         let err = ApiError::new(status, e.to_string());
         match current_etag {
@@ -451,6 +453,8 @@ pub async fn count_documents(
 )]
 /// Creates an index definition. Existing documents are NOT back-indexed —
 /// trigger a re-index for that.
+/// A string value over 256 bytes is indexed by its first 256 bytes and a SHA-256 digest;
+/// filters compare the whole value.
 pub async fn create_index(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -684,6 +688,7 @@ pub async fn export_documents(
     tag = "JSON Indexes"
 )]
 /// Starts a background re-index of the domain (all indexes, or one field).
+/// It adds missing index entries and removes entries that match no document.
 pub async fn trigger_reindex(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -724,7 +729,7 @@ pub async fn trigger_reindex(
         ("task_id" = String, Path, description = "Re-index task id"),
     ),
     responses(
-        (status = 200, description = "Current re-index status"),
+        (status = 200, description = "Current re-index status: `state` is `running` (`processed`, `total_estimated`), `completed` (`processed`, `skipped`, `duration_secs`) or `failed` (`error`, `processed`); `skipped` counts the documents that could not be read or indexed"),
         (status = 404, description = "Unknown task id for this domain. The status of a finished task is kept until 20 newer ones of the domain have finished, until the domain's JSON data is deleted or replaced by a restore, or until the server restarts", body = String, content_type = "text/plain"),
         (status = 503, description = "JSON engine disabled", body = String, content_type = "text/plain"),
     ),

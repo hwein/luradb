@@ -136,11 +136,17 @@ impl JsonEngine {
         Ok(json)
     }
 
+    /// Key limit of the LSM instances: every index key fits, whatever the
+    /// configured length of document keys.
+    fn lsm_key_limit(config: &JsonStoreConfig) -> usize {
+        config.lsm.max_key_length.max(index::MAX_INDEX_KEY_LEN)
+    }
+
     /// Options of the JSON engine's LSM instances, with `block_cache`.
     pub fn lsm_options(config: &JsonStoreConfig, block_cache: BlockCacheConfig) -> LsmEngineOptions {
         LsmEngineOptions {
             engine: LsmEngineConfig {
-                max_key_length: config.lsm.max_key_length,
+                max_key_length: Self::lsm_key_limit(config),
                 max_value_size: config.lsm.max_value_size,
                 watch_replay_buffer_size: 0, // no watch endpoint on the JSON engine
                 ..LsmEngineConfig::default()
@@ -166,11 +172,10 @@ impl JsonEngine {
             domains,
             indexes,
             max_value_size: config.lsm.max_value_size,
-            // Effective limit: the composite doc key must fit the LSM key
-            // limit, otherwise valid keys fail deep in the engine (500).
+            // The configured limit counts the internal prefix of a document key.
             max_document_key_length: MAX_DOCUMENT_KEY_LENGTH
                 .min(config.lsm.max_key_length.saturating_sub(DOC_KEY_OVERHEAD)),
-            max_lsm_key_length: config.lsm.max_key_length,
+            max_lsm_key_length: Self::lsm_key_limit(config),
             bulk_body_limit_bytes: config.bulk_body_limit_bytes,
             reindex_batch_size: REINDEX_BATCH_SIZE,
             reindex_pause_ms: REINDEX_PAUSE_MS,
@@ -574,33 +579,21 @@ impl JsonEngine {
     }
 
     /// All index-entry keys for `content` under the domain's active index
-    /// definitions. Non-indexable values and oversized keys produce no entry.
+    /// definitions. Non-indexable values produce no entry.
     fn index_entry_keys(&self, dom: &JsonDomain, key: &str, content: &Value) -> HashSet<Vec<u8>> {
-        self.index_entry_keys_by(&self.indexes.get_indexes(&dom.name), dom, key, content)
+        Self::index_entry_keys_by(&self.indexes.get_indexes(&dom.name), dom, key, content)
     }
 
     /// [`Self::index_entry_keys`] under the index definitions `defs`.
     fn index_entry_keys_by(
-        &self,
         defs: &[IndexDefinition],
         dom: &JsonDomain,
         key: &str,
         content: &Value,
     ) -> HashSet<Vec<u8>> {
-        let mut keys = HashSet::new();
-        for def in defs {
-            let Some(value) = index::extract_field(content, &def.field) else {
-                continue;
-            };
-            let Some(encoded) = index::encode_index_value(&value, def.field_type) else {
-                continue;
-            };
-            let idx_key = index::index_key(&dom.system_prefix, &def.field, &encoded, key);
-            if idx_key.len() <= self.max_lsm_key_length {
-                keys.insert(idx_key);
-            }
-        }
-        keys
+        defs.iter()
+            .filter_map(|def| index::document_index_key(&dom.system_prefix, def, key, content))
+            .collect()
     }
 }
 
@@ -1580,6 +1573,75 @@ mod tests {
             let doc = json.get_document(&domain, "a").await.unwrap().expect("document stored");
             assert_eq!(doc.content, json!({"n": 1}));
             json.shutdown().await;
+        })
+    }
+
+    // 42. Entries longer than json.lsm.max_key_length are written: long value,
+    //     long field and long key, for a string and a number index.
+    #[test]
+    fn json_index_entry_is_written_for_a_long_value_a_long_field_and_a_long_key() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let (text, number) = ("t".repeat(128), "n".repeat(128));
+            json.create_index("default", &text, IndexFieldType::String).await.unwrap();
+            json.create_index("default", &number, IndexFieldType::Number).await.unwrap();
+            let (key, value) = ("k".repeat(235), json!("v".repeat(300)));
+            json.put_document("default", &key, json!({text.as_str(): value, number.as_str(): 7})).await.unwrap();
+
+            let prefix = default_prefix(&json).await;
+            let expected = [
+                (&text, index::encode_index_value(&value, IndexFieldType::String).unwrap()),
+                (&number, index::encode_index_value(&json!(7), IndexFieldType::Number).unwrap()),
+            ];
+            for (field, encoded) in expected {
+                let entry = index::index_key(&prefix, field, &encoded, &key);
+                assert!(json.engine().get(&entry).await.unwrap().is_some(), "no entry of {} bytes", entry.len());
+            }
+        })
+    }
+
+    // 43. An update replaces the entry of a long value, a delete removes it.
+    #[test]
+    fn json_index_entry_of_a_long_value_goes_with_update_and_delete() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let prefix = default_prefix(&json).await;
+            for value in ["a".repeat(300), format!("{}b", "a".repeat(299))] {
+                json.put_document("default", "a", json!({"city": value})).await.unwrap();
+                let encoded = index::encode_index_value(&json!(value), IndexFieldType::String).unwrap();
+                let entry = index::index_key(&prefix, "city", &encoded, "a");
+                assert_eq!(scan_field(&json, &prefix, "city").await, [entry]);
+            }
+            json.delete_document("default", "a").await.unwrap();
+            assert!(scan_field(&json, &prefix, "city").await.is_empty());
+        })
+    }
+
+    // 44. At the startup lower bound of json.lsm.max_key_length an index on
+    //     the longest field is created and finds a document with a long value.
+    #[test]
+    fn json_index_entry_and_the_index_definition_fit_at_the_lowest_key_limit() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = JsonStoreConfig {
+                lsm: crate::config::JsonLsmConfig {
+                    max_key_length: domain::min_lsm_key_length(50),
+                    ..Default::default()
+                },
+                ..config_in(dir.path())
+            };
+            let (json, _) = bootstrap_on(&config, false).await;
+            let (domain, field, key) = ("d".repeat(50), "f".repeat(128), "k".repeat(48));
+            json.create_domain(&domain).await.unwrap();
+            json.create_index(&domain, &field, IndexFieldType::String).await.unwrap();
+            let value = json!("v".repeat(300));
+            json.put_document(&domain, &key, json!({field.as_str(): value})).await.unwrap();
+
+            let query = SearchQuery { filters: HashMap::from([(field, FilterCondition::Eq(value))]), ..Default::default() };
+            let found = json.search_documents(&domain, query).await.unwrap();
+            assert_eq!(found.total, 1);
+            assert_eq!(found.documents[0].key, key);
         })
     }
 

@@ -1,21 +1,21 @@
 //! Re-indexing of existing documents.
 //!
 //! Runs as a background task: scans all documents of a domain and writes
-//! missing index entries in throttled batches. Idempotent — existing entries
-//! are left untouched. Each chunk runs under all document-write shards
-//! (concurrent updates cannot be clobbered with stale entries) and re-checks
-//! the domain state (a domain deleted mid-run ends the task as `Failed`).
+//! missing index entries in throttled batches, then goes through the entries
+//! of each index the same way and removes those that match no document.
+//! Each chunk runs under all document-write shards (concurrent updates cannot
+//! be clobbered with stale entries) and re-checks the domain state (a domain
+//! deleted mid-run ends the task as `Failed`).
 
-use super::document::{doc_scan_prefix, generate_uuid_v4, parse_doc_key};
+use super::document::{doc_scan_prefix, generate_uuid_v4, parse_doc_key, DOC_KEY_OVERHEAD};
 use super::domain::JsonDomain;
 use super::error::JsonStoreError;
-use super::index::{encode_index_value, extract_field, index_key, IndexDefinition};
+use super::index::{document_index_key, index_field_prefix, parse_index_key, IndexDefinition};
 use super::{JsonEngine, DOC_WRITE_SHARDS, MAX_FINISHED_REINDEX_TASKS};
 use crate::core::coop::YieldEvery;
 use crate::engines::lsm::engine::BatchOp;
 use crate::engines::StorageEngine;
 use serde::Serialize;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -23,7 +23,8 @@ use std::sync::Arc;
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum ReindexStatus {
     Running { processed: u64, total_estimated: u64 },
-    Completed { processed: u64, duration_secs: u64 },
+    /// `skipped` of the `processed` documents could not be read or indexed.
+    Completed { processed: u64, skipped: u64, duration_secs: u64 },
     Failed { error: String, processed: u64 },
 }
 
@@ -31,6 +32,13 @@ pub enum ReindexStatus {
 pub struct ReindexResult {
     pub task_id: String,
     pub status: ReindexStatus,
+}
+
+/// Documents a run has visited, and those of them it could not index.
+#[derive(Default)]
+struct Visited {
+    processed: u64,
+    skipped: u64,
 }
 
 struct ReindexTask {
@@ -153,12 +161,16 @@ impl JsonEngine {
         let domain_name = dom.name.clone();
         compio::runtime::spawn(async move {
             let started = std::time::Instant::now();
-            let final_status = match engine.run_reindex(&tid, &dom, &defs).await {
-                Ok(processed) => ReindexStatus::Completed {
+            let mut visited = Visited::default();
+            let result = engine.run_reindex(&tid, &dom, &defs, &mut visited).await;
+            let Visited { processed, skipped } = visited;
+            let final_status = match result {
+                Ok(()) => ReindexStatus::Completed {
                     processed,
+                    skipped,
                     duration_secs: started.elapsed().as_secs(),
                 },
-                Err((processed, e)) => {
+                Err(e) => {
                     tracing::warn!("[reindex] task {tid} failed after {processed} docs: {e}");
                     ReindexStatus::Failed { error: e.to_string(), processed }
                 }
@@ -175,13 +187,10 @@ impl JsonEngine {
         task_id: &str,
         dom: &JsonDomain,
         defs: &[IndexDefinition],
-    ) -> Result<u64, (u64, JsonStoreError)> {
-        let mut processed: u64 = 0;
-        let keys = self
-            .engine
-            .scan_keys(&doc_scan_prefix(&dom.system_prefix))
-            .await
-            .map_err(|e| (0, JsonStoreError::from(e)))?;
+        visited: &mut Visited,
+    ) -> Result<(), JsonStoreError> {
+        let pause = std::time::Duration::from_millis(self.reindex_pause_ms);
+        let keys = self.engine.scan_keys(&doc_scan_prefix(&dom.system_prefix)).await?;
         let total = keys.len() as u64;
         self.set_running_status(task_id, 0, total);
 
@@ -189,15 +198,21 @@ impl JsonEngine {
         let mut coop = YieldEvery::new(1);
         for chunk in keys.chunks(self.reindex_batch_size) {
             coop.tick().await;
-            self.reindex_chunk(dom, defs, chunk, &mut processed)
-                .await
-                .map_err(|e| (processed, e))?;
-            self.set_running_status(task_id, processed, total);
-            if self.reindex_pause_ms > 0 {
-                compio::time::sleep(std::time::Duration::from_millis(self.reindex_pause_ms)).await;
+            self.reindex_chunk(dom, defs, chunk, visited).await?;
+            self.set_running_status(task_id, visited.processed, total);
+            compio::time::sleep(pause).await;
+        }
+        drop(keys);
+
+        for def in defs {
+            let entries = self.engine.scan_keys(&index_field_prefix(&dom.system_prefix, &def.field)).await?;
+            for chunk in entries.chunks(self.reindex_batch_size) {
+                coop.tick().await;
+                self.reconcile_chunk(dom, def, chunk).await?;
+                compio::time::sleep(pause).await;
             }
         }
-        Ok(processed)
+        Ok(())
     }
 
     fn set_running_status(&self, task_id: &str, processed: u64, total: u64) {
@@ -211,7 +226,7 @@ impl JsonEngine {
         dom: &JsonDomain,
         defs: &[IndexDefinition],
         chunk: &[Vec<u8>],
-        processed: &mut u64,
+        visited: &mut Visited,
     ) -> Result<(), JsonStoreError> {
         // read → existence check → write of a chunk runs under every write
         // shard so concurrent updates/deletes cannot be overwritten with
@@ -222,63 +237,105 @@ impl JsonEngine {
         self.domains.require_active(&dom.name)?;
         let mut ops = Vec::new();
         for lsm_key in chunk {
-            let Some((_, document_key)) = parse_doc_key(lsm_key) else {
-                *processed += 1;
-                continue;
-            };
-            match self.read_stored(dom, &document_key).await {
-                Ok(Some(stored)) => {
-                    self.index_ops_for_doc(dom, defs, &document_key, &stored.content, &mut ops)
-                        .await?;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!("[reindex] skipping corrupt document '{document_key}': {e}");
-                }
+            let indexed = self.index_ops_for_doc(dom, defs, lsm_key, &mut ops).await?;
+            visited.processed += 1;
+            if !indexed {
+                visited.skipped += 1;
             }
-            *processed += 1;
         }
-        if !ops.is_empty() {
-            self.engine.write_batch(ops).await?;
-        }
-        Ok(())
+        Ok(self.engine.write_batch(ops).await?)
     }
 
+    /// Adds the missing index entries of a document to `ops`. `false` if the
+    /// document is unreadable or an entry of it exceeds the key limit.
     async fn index_ops_for_doc(
         &self,
         dom: &JsonDomain,
         defs: &[IndexDefinition],
-        document_key: &str,
-        content: &Value,
+        lsm_key: &[u8],
         ops: &mut Vec<BatchOp>,
-    ) -> Result<(), JsonStoreError> {
-        for def in defs {
-            let Some(value) = extract_field(content, &def.field) else {
-                continue;
-            };
-            let Some(encoded) = encode_index_value(&value, def.field_type) else {
-                continue;
-            };
-            let idx_key = index_key(&dom.system_prefix, &def.field, &encoded, document_key);
-            if idx_key.len() > self.max_lsm_key_length {
-                continue;
+    ) -> Result<bool, JsonStoreError> {
+        let Some((_, document_key)) = parse_doc_key(lsm_key) else {
+            let key = String::from_utf8_lossy(&lsm_key[DOC_KEY_OVERHEAD..]);
+            tracing::warn!("[reindex] skipping a document with an unreadable key: {key}");
+            return Ok(false);
+        };
+        let stored = match self.read_stored(dom, &document_key).await {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return Ok(true),
+            Err(e) => {
+                tracing::warn!("[reindex] skipping corrupt document '{document_key}': {e}");
+                return Ok(false);
             }
-            match self.engine.get(&idx_key).await {
-                Ok(None) => ops.push(BatchOp::Put { key: idx_key, value: Vec::new() }),
-                Ok(Some(_)) => {}
-                Err(e) => return Err(JsonStoreError::from(e)),
+        };
+        let mut too_long = None;
+        for def in defs {
+            let Some(idx_key) = document_index_key(&dom.system_prefix, def, &document_key, &stored.content) else {
+                continue;
+            };
+            if idx_key.len() > self.max_lsm_key_length {
+                too_long = too_long.max(Some(idx_key.len()));
+            } else if self.engine.get(&idx_key).await?.is_none() {
+                ops.push(BatchOp::Put { key: idx_key, value: Vec::new() });
             }
         }
-        Ok(())
+        if let Some(len) = too_long {
+            tracing::warn!(
+                "[reindex] skipping document '{document_key}': an index key of {len} bytes exceeds the limit of {} bytes",
+                self.max_lsm_key_length
+            );
+        }
+        Ok(too_long.is_none())
+    }
+
+    /// Removes the entries of `chunk`, all of the index `def`, that match no
+    /// document. Runs under every write shard like [`Self::reindex_chunk`],
+    /// so no document changes between the comparison and the removal.
+    async fn reconcile_chunk(
+        &self,
+        dom: &JsonDomain,
+        def: &IndexDefinition,
+        chunk: &[Vec<u8>],
+    ) -> Result<(), JsonStoreError> {
+        let _guards = self.lock_shards((0..DOC_WRITE_SHARDS).collect()).await;
+        self.domains.require_active(&dom.name)?;
+        let mut ops = Vec::new();
+        for entry in chunk {
+            if self.entry_matches(dom, def, entry).await {
+                continue;
+            }
+            if entry.len() > self.max_lsm_key_length {
+                return Err(JsonStoreError::IndexEntryTooLong { len: entry.len(), max: self.max_lsm_key_length });
+            }
+            ops.push(BatchOp::Delete { key: entry.clone() });
+        }
+        Ok(self.engine.write_batch(ops).await?)
+    }
+
+    /// Whether a write of its document would produce `entry`. An unreadable
+    /// document keeps its entries: nothing tells whether they match.
+    async fn entry_matches(&self, dom: &JsonDomain, def: &IndexDefinition, entry: &[u8]) -> bool {
+        let Some((_, _, _, document_key)) = parse_index_key(entry) else {
+            return false;
+        };
+        match self.read_stored(dom, &document_key).await {
+            Ok(Some(stored)) => {
+                document_index_key(&dom.system_prefix, def, &document_key, &stored.content).as_deref() == Some(entry)
+            }
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::{FilterCondition, IndexFieldType, JsonDomainPurger, JsonEngine, SearchQuery};
+    use super::super::document::{doc_key, StoredDocument};
+    use super::super::index::{encode_index_value, index_key};
     use super::*;
-    use crate::config::JsonStoreConfig;
-    use serde_json::json;
+    use crate::config::{JsonLsmConfig, JsonStoreConfig};
+    use serde_json::{json, Value};
     use std::collections::HashMap;
 
     async fn make_engine_cfg(
@@ -286,18 +343,24 @@ mod tests {
         pause_ms: u64,
     ) -> (Arc<JsonEngine>, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
-        let config = JsonStoreConfig {
-            wal_path: dir.path().join("json.wal").to_string_lossy().into_owned(),
-            vlog_path: dir.path().join("json.vlog").to_string_lossy().into_owned(),
-            sstable_dir: dir.path().join("json_sstables").to_string_lossy().into_owned(),
-            ..JsonStoreConfig::default()
-        };
-        let metrics = crate::metrics::MetricsStore::new(crate::metrics::MetricsConfig::default());
-        let mut engine = JsonEngine::bootstrap(&config, metrics).await.unwrap();
+        let mut engine = engine_in(dir.path(), JsonLsmConfig::default().max_key_length).await;
         let tuned = Arc::get_mut(&mut engine).unwrap();
         tuned.reindex_batch_size = batch;
         tuned.reindex_pause_ms = pause_ms;
         (engine, dir)
+    }
+
+    /// The engine on the data in `dir`, with this `json.lsm.max_key_length`.
+    async fn engine_in(dir: &std::path::Path, max_key_length: usize) -> Arc<JsonEngine> {
+        let config = JsonStoreConfig {
+            wal_path: dir.join("json.wal").to_string_lossy().into_owned(),
+            vlog_path: dir.join("json.vlog").to_string_lossy().into_owned(),
+            sstable_dir: dir.join("json_sstables").to_string_lossy().into_owned(),
+            lsm: JsonLsmConfig { max_key_length, ..Default::default() },
+            ..JsonStoreConfig::default()
+        };
+        let metrics = crate::metrics::MetricsStore::new(crate::metrics::MetricsConfig::default());
+        JsonEngine::bootstrap(&config, metrics).await.unwrap()
     }
 
     async fn wait_done(json: &Arc<JsonEngine>, domain: &str, task_id: &str) -> ReindexStatus {
@@ -540,7 +603,7 @@ mod tests {
 
     fn finish_task(tasks: &mut ReindexTasks, domain: &str, id: &str) {
         tasks.start(id, domain, running(0, 0));
-        tasks.finish(id, ReindexStatus::Completed { processed: 0, duration_secs: 0 });
+        tasks.finish(id, ReindexStatus::Completed { processed: 0, skipped: 0, duration_secs: 0 });
     }
 
     // 12. The oldest finished task goes first by start order, not by id order;
@@ -566,7 +629,7 @@ mod tests {
         tasks.start("gone", "e", running(0, 0));
         tasks.remove_domain("e");
         tasks.set_running("gone", running(1, 2));
-        tasks.finish("gone", ReindexStatus::Completed { processed: 2, duration_secs: 0 });
+        tasks.finish("gone", ReindexStatus::Completed { processed: 2, skipped: 0, duration_secs: 0 });
         assert!(tasks.status("e", "gone").is_none());
     }
 
@@ -595,6 +658,244 @@ mod tests {
             );
             drop(guard);
             wait_done(&json, "default", &result.task_id).await;
+        })
+    }
+
+    async fn reindex(json: &Arc<JsonEngine>) -> ReindexStatus {
+        let result = json.reindex_domain("default").unwrap();
+        wait_done(json, "default", &result.task_id).await
+    }
+
+    fn prefix(json: &JsonEngine) -> Vec<u8> {
+        json.get_domain("default").unwrap().system_prefix
+    }
+
+    /// Key of the entry in `default` that holds `value` in the form of a write.
+    fn entry(json: &JsonEngine, field: &str, value: &Value, key: &str) -> Vec<u8> {
+        index_key(&prefix(json), field, &encode_index_value(value, IndexFieldType::String).unwrap(), key)
+    }
+
+    /// Key of the entry in `default` that holds `value` whole.
+    fn whole_entry(json: &JsonEngine, value: &str, key: &str) -> Vec<u8> {
+        index_key(&prefix(json), "city", value.as_bytes(), key)
+    }
+
+    /// Writes `key` past the engine.
+    async fn put_raw(json: &JsonEngine, key: &[u8]) {
+        json.engine().put(key, b"").await.unwrap();
+    }
+
+    /// Stores a document past the engine, which would refuse its key.
+    async fn put_raw_document(json: &JsonEngine, key: &str, content: Value) {
+        let payload = serde_json::to_vec(&StoredDocument { version: 1, generation: 1, content }).unwrap();
+        json.engine().put(&doc_key(&prefix(json), key), &payload).await.unwrap();
+    }
+
+    async fn entries(json: &JsonEngine, field: &str) -> Vec<Vec<u8>> {
+        json.engine().scan_keys(&index_field_prefix(&prefix(json), field)).await.unwrap()
+    }
+
+    // 14. An unreadable document counts as skipped and keeps its entry; the
+    //     rest is indexed, long values included.
+    #[test]
+    fn json_reindex_reports_skipped_documents_and_indexes_the_rest() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            let long = "x".repeat(300);
+            json.put_document("default", "ok", json!({"city": "Essen"})).await.unwrap();
+            json.put_document("default", "long", json!({"city": long})).await.unwrap();
+            json.engine().put(&doc_key(&prefix(&json), "bad"), b"not a document").await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let bad = whole_entry(&json, "Bonn", "bad");
+            put_raw(&json, &bad).await;
+
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 3, skipped: 1, .. }), "got: {status:?}");
+            let body = serde_json::to_string(&status).unwrap();
+            assert!(body.starts_with(r#"{"state":"completed","processed":3,"skipped":1,"duration_secs":"#), "{body}");
+            assert_eq!(json.search_documents("default", city_query(&long)).await.unwrap().total, 1);
+            assert_eq!(json.search_documents("default", city_query("Essen")).await.unwrap().total, 1);
+            assert!(json.engine().get(&bad).await.unwrap().is_some());
+        })
+    }
+
+    // 15. A document whose stored key is not UTF-8 counts as skipped.
+    #[test]
+    fn json_reindex_counts_a_document_with_an_unreadable_key_as_skipped() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.put_document("default", "ok", json!({"city": "Essen"})).await.unwrap();
+            let mut unreadable = doc_scan_prefix(&prefix(&json));
+            unreadable.extend_from_slice(&[0xFF, 0xFE]);
+            json.engine().put(&unreadable, b"{}").await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 2, skipped: 1, .. }), "got: {status:?}");
+        })
+    }
+
+    // 16. Two entries beyond the key limit skip their document once; its
+    //     other entry is written.
+    #[test]
+    fn json_reindex_skips_a_document_once_and_writes_the_entries_that_fit() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let json = engine_in(dir.path(), 700).await;
+            let (f, g, key, long) = ("f".repeat(128), "g".repeat(128), "k".repeat(300), "v".repeat(300));
+            put_raw_document(&json, &key, json!({f.as_str(): long, g.as_str(): long, "n": 7})).await;
+            json.put_document("default", "ok", json!({"n": 1})).await.unwrap();
+            json.create_index("default", &f, IndexFieldType::String).await.unwrap();
+            json.create_index("default", &g, IndexFieldType::String).await.unwrap();
+            json.create_index("default", "n", IndexFieldType::Number).await.unwrap();
+
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 2, skipped: 1, .. }), "got: {status:?}");
+            let query = SearchQuery {
+                filters: HashMap::from([("n".to_string(), FilterCondition::Eq(json!(7)))]),
+                ..Default::default()
+            };
+            let found = json.search_documents("default", query).await.unwrap();
+            let keys: Vec<&str> = found.documents.iter().map(|d| d.key.as_str()).collect();
+            assert_eq!(keys, [key]);
+        })
+    }
+
+    // 17. An entry that holds a long value whole gives way to the shortened
+    //     one of its document.
+    #[test]
+    fn json_reindex_removes_entries_of_the_former_form() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let json = engine_in(dir.path(), 700).await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let value = json!("a".repeat(300));
+            json.put_document("default", "a", json!({"city": value})).await.unwrap();
+            put_raw(&json, &whole_entry(&json, &"x".repeat(300), "a")).await;
+
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 1, skipped: 0, .. }), "got: {status:?}");
+            assert_eq!(entries(&json, "city").await, [entry(&json, "city", &value, "a")]);
+            let query = SearchQuery {
+                filters: HashMap::from([("city".to_string(), FilterCondition::Gte(json!("x")))]),
+                ..Default::default()
+            };
+            assert_eq!(json.search_documents("default", query).await.unwrap().total, 0);
+        })
+    }
+
+    // 18. Entries without a document, of an earlier value or without a
+    //     document key go, over several batches; matching ones stay.
+    #[test]
+    fn json_reindex_removes_entries_that_match_no_document() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(2, 0).await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let inline = "q".repeat(256);
+            json.put_document("default", "k", json!({"city": inline})).await.unwrap();
+            json.put_document("default", "e", json!({"city": "Essen"})).await.unwrap();
+            for (value, key) in
+                [("Essen", "gone1"), ("Bonn", "gone2"), ("Lyon", "gone3"), ("x", "gone4"), ("Berlin", "e")]
+            {
+                put_raw(&json, &whole_entry(&json, value, key)).await;
+            }
+            let mut orphan = index_field_prefix(&prefix(&json), "city");
+            orphan.extend_from_slice(b"orphan");
+            put_raw(&json, &orphan).await;
+
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 2, skipped: 0, .. }), "got: {status:?}");
+            let expected = [whole_entry(&json, "Essen", "e"), whole_entry(&json, &inline, "k")];
+            assert_eq!(entries(&json, "city").await, expected);
+        })
+    }
+
+    // 19. An entry without a document beyond the key limit cannot be removed:
+    //     the task fails and names the limit it takes.
+    #[test]
+    fn json_reindex_fails_on_an_entry_it_cannot_remove() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let json = engine_in(dir.path(), 1000).await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            put_raw(&json, &whole_entry(&json, &"x".repeat(700), "a")).await;
+            json.shutdown().await;
+            drop(json);
+
+            let json = engine_in(dir.path(), 700).await;
+            let ReindexStatus::Failed { error, processed: 0 } = reindex(&json).await else {
+                panic!("the task must fail");
+            };
+            assert_eq!(
+                error,
+                "an index entry of 728 bytes matches no document and exceeds the key limit of 700 bytes; \
+                 raise json.lsm.max_key_length to at least 728 and re-index"
+            );
+            json.shutdown().await;
+        })
+    }
+
+    // 20. Removing entries stops once the domain is deleted.
+    #[test]
+    fn json_reindex_stops_reconciling_when_the_domain_is_deleted() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.create_domain("doomed").await.unwrap();
+            json.create_index("doomed", "city", IndexFieldType::String).await.unwrap();
+            let doomed = json.get_domain("doomed").unwrap().system_prefix;
+            let gone = index_key(&doomed, "city", b"Essen", "gone");
+            put_raw(&json, &gone).await;
+
+            let guard = json.doc_write_locks[0].lock().await;
+            let result = json.reindex_domain("doomed").unwrap();
+            json.delete_domain("doomed").await.unwrap();
+            drop(guard);
+            let status = wait_done(&json, "doomed", &result.task_id).await;
+            assert!(matches!(status, ReindexStatus::Failed { .. }), "got: {status:?}");
+            assert!(json.engine().get(&gone).await.unwrap().is_some());
+        })
+    }
+
+    // 21. An entry beyond the key limit that matches its document stays, and
+    //     the task completes.
+    #[test]
+    fn json_reindex_keeps_a_fitting_entry_longer_than_the_key_limit() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let json = engine_in(dir.path(), 1000).await;
+            let (field, key, value) = ("f".repeat(128), "k".repeat(300), json!("v".repeat(300)));
+            json.create_index("default", &field, IndexFieldType::String).await.unwrap();
+            put_raw_document(&json, &key, json!({field.as_str(): value})).await;
+            let fitting = entry(&json, &field, &value, &key);
+            assert_eq!(fitting.len(), 740);
+            put_raw(&json, &fitting).await;
+            json.shutdown().await;
+            drop(json);
+
+            let json = engine_in(dir.path(), 700).await;
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 1, skipped: 1, .. }), "got: {status:?}");
+            assert_eq!(entries(&json, &field).await, [fitting]);
+            json.shutdown().await;
+        })
+    }
+
+    // 22. An entry exactly at the key limit is written and removed like any
+    //     shorter one.
+    #[test]
+    fn json_reindex_writes_and_removes_entries_at_the_key_limit() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let json = engine_in(dir.path(), 700).await;
+            let (field, key, value) = ("f".repeat(128), "k".repeat(260), json!("v".repeat(300)));
+            put_raw_document(&json, &key, json!({field.as_str(): value})).await;
+            json.create_index("default", &field, IndexFieldType::String).await.unwrap();
+            let [written, orphan] = [key.as_str(), &"o".repeat(260)].map(|key| entry(&json, &field, &value, key));
+            assert_eq!((written.len(), orphan.len()), (700, 700));
+            put_raw(&json, &orphan).await;
+
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 1, skipped: 0, .. }), "got: {status:?}");
+            assert_eq!(entries(&json, &field).await, [written]);
         })
     }
 }

@@ -187,8 +187,9 @@ batch_size = 500
 # Domains: each holds data in the key-value, JSON and relational engines.
 [domains]
 # Longest domain name in characters ([a-zA-Z0-9_-]), in every engine. At most 438, so
-# that the name fits the keys of the system store; json.lsm.max_key_length and
-# rel.lsm.max_key_length are raised at the start, with a warning, to take it.
+# that the name fits the keys of the system store. At the start, with a warning,
+# rel.lsm.max_key_length is raised to take it and json.lsm.max_key_length to
+# 19 + this value.
 # At least 7, the length of `default`; a smaller value is raised with a warning
 # and has no effect.
 max_name_length = 50
@@ -234,8 +235,9 @@ sstable_dir = "luradb_json_sstables"
 bulk_body_limit_bytes = 67108864
 
 [json.lsm]
-# Longest stored key in bytes; document keys get this minus an internal
-# prefix, at most 256 bytes. Raised at the start, with a warning, below
+# Longest document key in bytes plus the 21-byte internal prefix; document
+# keys get at most 256 bytes. Index entries take keys of up to 696 bytes
+# whatever this value is. Raised at the start, with a warning, below
 # 19 + domains.max_name_length.
 max_key_length = 256
 # Largest stored document in bytes.

@@ -146,9 +146,9 @@ impl JsonEngine {
             doc.plan.errors.push((*line, error.to_string()));
         }
         let Some((content, payload)) = last else { return };
-        let new_keys = self.index_entry_keys_by(defs, dom, &doc.key, content);
+        let new_keys = Self::index_entry_keys_by(defs, dom, &doc.key, content);
         let old_keys = stored
-            .map(|o| self.index_entry_keys_by(defs, dom, &doc.key, &o.content))
+            .map(|o| Self::index_entry_keys_by(defs, dom, &doc.key, &o.content))
             .unwrap_or_default();
         let ops = &mut doc.plan.ops;
         ops.extend(old_keys.difference(&new_keys).cloned().map(|key| BatchOp::Delete { key }));
@@ -455,6 +455,31 @@ mod tests {
             };
             let found = json.search_documents("default", query).await.unwrap();
             assert_eq!(found.total, 2);
+        })
+    }
+
+    // 2b. Bulk load writes the entry of a long value; an update and a delete
+    //     find it.
+    #[test]
+    fn json_index_entry_is_written_by_bulk_load_for_a_long_value() {
+        crate::core::engine_runtime::block_on(async {
+            use super::super::index::{encode_index_value, index_field_prefix, index_key};
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let prefix = json.get_domain("default").unwrap().system_prefix;
+            let field_prefix = index_field_prefix(&prefix, "city");
+            let entry = |value: &Value| {
+                index_key(&prefix, "city", &encode_index_value(value, IndexFieldType::String).unwrap(), "a")
+            };
+            let (first, second) = (json!("a".repeat(300)), json!("b".repeat(300)));
+
+            let docs = vec![(Some("a".to_string()), json!({"city": first}))];
+            assert_eq!(json.bulk_load("default", docs).await.unwrap().imported, 1);
+            assert_eq!(json.engine().scan_keys(&field_prefix).await.unwrap(), [entry(&first)]);
+            json.put_document("default", "a", json!({"city": second})).await.unwrap();
+            assert_eq!(json.engine().scan_keys(&field_prefix).await.unwrap(), [entry(&second)]);
+            json.delete_document("default", "a").await.unwrap();
+            assert!(json.engine().scan_keys(&field_prefix).await.unwrap().is_empty());
         })
     }
 

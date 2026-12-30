@@ -5,18 +5,30 @@
 
 use super::domain::JsonDomainRegistry;
 use super::error::JsonStoreError;
+use super::MAX_DOCUMENT_KEY_LENGTH;
 use crate::engines::lsm::domain::now_secs;
 use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::StorageEngine;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 const SYS_INDEX_PREFIX: &[u8] = b"__sys:index:";
 const MAX_FIELD_PATH_LEN: usize = 128;
+/// Longest value an index key holds whole.
+pub(crate) const MAX_INLINE_INDEX_VALUE_LEN: usize = 256;
+/// A longer value's length in the key: its head, [`DIGEST_MARK`], its SHA-256.
+const SHORTENED_VALUE_LEN: usize = MAX_INLINE_INDEX_VALUE_LEN + 1 + 32;
+/// Separates head and digest; never occurs in UTF-8.
+const DIGEST_MARK: u8 = 0xFF;
+/// Longest index key: `IDX:`, 16-hex domain prefix, field, value and
+/// document key, separated by three colons.
+pub(crate) const MAX_INDEX_KEY_LEN: usize =
+    IDX_PREFIX.len() + 16 + 3 + MAX_FIELD_PATH_LEN + SHORTENED_VALUE_LEN + MAX_DOCUMENT_KEY_LENGTH;
 /// Tombstones per `write_batch` when delete_index purges `IDX:` entries.
 const DELETE_INDEX_BATCH: usize = 500;
 
@@ -85,10 +97,30 @@ pub fn extract_field(doc: &Value, path: &str) -> Option<Value> {
     Some(current.clone())
 }
 
+/// The form of a JSON value in an index key: [`sortable_value`], shortened
+/// if it is longer than [`MAX_INLINE_INDEX_VALUE_LEN`].
+pub fn encode_index_value(value: &Value, field_type: IndexFieldType) -> Option<Vec<u8>> {
+    let mut encoded = sortable_value(value, field_type)?;
+    if encoded.len() > MAX_INLINE_INDEX_VALUE_LEN {
+        let digest = Sha256::digest(&encoded);
+        encoded.truncate(MAX_INLINE_INDEX_VALUE_LEN);
+        encoded.push(DIGEST_MARK);
+        encoded.extend_from_slice(&digest);
+    }
+    Some(encoded)
+}
+
+/// The leading bytes of the value behind a shortened `encoded`; `None` if
+/// `encoded` holds the value whole.
+pub(crate) fn shortened_value_head(encoded: &[u8]) -> Option<&[u8]> {
+    let shortened = encoded.len() == SHORTENED_VALUE_LEN && encoded[MAX_INLINE_INDEX_VALUE_LEN] == DIGEST_MARK;
+    shortened.then(|| &encoded[..MAX_INLINE_INDEX_VALUE_LEN])
+}
+
 /// Encodes a JSON value into a byte representation whose lexicographic order
 /// matches the natural order of the type. Returns `None` for null, arrays,
 /// objects, and type mismatches — those produce no index entry.
-pub fn encode_index_value(value: &Value, field_type: IndexFieldType) -> Option<Vec<u8>> {
+pub(crate) fn sortable_value(value: &Value, field_type: IndexFieldType) -> Option<Vec<u8>> {
     match (field_type, value) {
         (IndexFieldType::String, Value::String(s)) => Some(s.as_bytes().to_vec()),
         (IndexFieldType::Number, Value::Number(n)) => {
@@ -152,9 +184,21 @@ pub fn index_key(
     k
 }
 
+/// Key of the entry that a document with `content` has in the index `def`;
+/// `None` if its field holds no indexable value.
+pub(crate) fn document_index_key(
+    domain_prefix: &[u8],
+    def: &IndexDefinition,
+    document_key: &str,
+    content: &Value,
+) -> Option<Vec<u8>> {
+    let encoded = encode_index_value(&extract_field(content, &def.field)?, def.field_type)?;
+    Some(index_key(domain_prefix, &def.field, &encoded, document_key))
+}
+
 /// Splits an index key into `(domain_prefix, field, value_bytes, document_key)`.
 ///
-/// The value may contain `:` bytes (raw number encodings, string values), so
+/// The value may contain `:` bytes (raw number encodings, string values, digests), so
 /// the document key is taken from the RIGHT — it is validated colon-free.
 pub fn parse_index_key(lsm_key: &[u8]) -> Option<(String, String, Vec<u8>, String)> {
     let rest = lsm_key.strip_prefix(IDX_PREFIX)?;
@@ -417,5 +461,51 @@ mod tests {
         assert!(validate_field_path("a b").is_err());
         assert!(validate_field_path(&"a".repeat(MAX_FIELD_PATH_LEN)).is_ok());
         assert!(validate_field_path(&"a".repeat(MAX_FIELD_PATH_LEN + 1)).is_err());
+    }
+
+    // 8. A string of 256 bytes stands whole in the key, one of 257 as its
+    //    first 256 bytes, 0xFF and the SHA-256 of all of it.
+    #[test]
+    fn json_index_entry_keeps_a_256_byte_string_and_shortens_a_257_byte_string() {
+        let encode = |s: &str| encode_index_value(&json!(s), IndexFieldType::String).unwrap();
+        let inline = "é".repeat(128);
+        assert_eq!(encode(&inline), inline.as_bytes());
+
+        let long = format!("{}z", "c".repeat(256));
+        let mut expected = vec![b'c'; 256];
+        expected.push(0xFF);
+        expected.extend_from_slice(&Sha256::digest(long.as_bytes()));
+        assert_eq!(encode(&long), expected);
+    }
+
+    // 8b. Only 289 bytes with 0xFF after the first 256 are a shortened value.
+    #[test]
+    fn json_index_entry_with_a_shortened_value_is_told_by_length_and_mark() {
+        let mut encoded = [b'c'; 290];
+        assert_eq!(shortened_value_head(&encoded[..289]), None);
+        encoded[256] = 0xFF;
+        assert_eq!(shortened_value_head(&encoded[..289]), Some(&[b'c'; 256][..]));
+        assert_eq!(shortened_value_head(&encoded[..288]), None);
+        assert_eq!(shortened_value_head(&encoded), None);
+        assert_eq!(shortened_value_head(b"c"), None);
+    }
+
+    // 9. The longest entry key and the longest definition key fit the key
+    //    limit of the instance, which follows a higher config value.
+    #[test]
+    fn json_index_entry_keys_fit_the_engine_limit() {
+        use crate::config::{BlockCacheConfig, JsonLsmConfig, JsonStoreConfig};
+        let limit = |config: &JsonStoreConfig| {
+            crate::engines::json::JsonEngine::lsm_options(config, BlockCacheConfig::default()).engine.max_key_length
+        };
+        assert_eq!(limit(&JsonStoreConfig::default()), 696);
+        let lsm = JsonLsmConfig { max_key_length: 1000, ..Default::default() };
+        assert_eq!(limit(&JsonStoreConfig { lsm, ..Default::default() }), 1000);
+
+        let field = "f".repeat(128);
+        let longest = index_key(&[b'0'; 16], &field, &[b'v'; 289], &"k".repeat(256));
+        assert_eq!(longest.len(), 696);
+        assert_eq!(MAX_INDEX_KEY_LEN, 696);
+        assert!(sys_index_key(&"d".repeat(438), &field).len() <= 696);
     }
 }

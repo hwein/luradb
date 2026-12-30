@@ -37,6 +37,12 @@ pub enum JsonStoreError {
     ReservedField { field: String },
     #[error("payload of {size} bytes exceeds maximum of {max} bytes")]
     PayloadTooLarge { size: usize, max: usize },
+    /// A re-index cannot remove the entry: the storage refuses its key.
+    #[error(
+        "an index entry of {len} bytes matches no document and exceeds the key limit of {max} bytes; \
+         raise json.lsm.max_key_length to at least {len} and re-index"
+    )]
+    IndexEntryTooLong { len: usize, max: usize },
     #[error("serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
     #[error("storage error: {0}")]

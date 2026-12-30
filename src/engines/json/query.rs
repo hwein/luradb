@@ -3,13 +3,16 @@
 //! Filters run exclusively over index entries (no full table scans): an
 //! `Eq` filter is a prefix scan on `IDX:{prefix}:{field}:{value}:`, range
 //! filters scan the field's entries and compare encoded bytes — the sortable
-//! index value encoding makes byte order equal value order.
+//! index value encoding makes byte order equal value order. A long string is
+//! shortened in its entry; a range filter reads its document where the
+//! stored part does not decide.
 
 use super::document::{doc_scan_prefix, parse_doc_key, Document};
 use super::domain::JsonDomain;
 use super::error::JsonStoreError;
 use super::index::{
-    self, encode_index_value, index_field_prefix, index_scan_prefix, IndexDefinition,
+    self, encode_index_value, extract_field, index_field_prefix, index_scan_prefix, shortened_value_head,
+    sortable_value, IndexDefinition,
 };
 use super::JsonEngine;
 use crate::core::coop::YieldEvery;
@@ -235,24 +238,22 @@ impl JsonEngine {
         condition: &FilterCondition,
         snapshot: &Snapshot,
     ) -> Result<BTreeSet<String>, JsonStoreError> {
-        let encode = |value: &Value| {
-            encode_index_value(value, def.field_type).ok_or_else(|| {
-                JsonStoreError::InvalidFilter(format!(
-                    "filter value for field '{}' does not match index type {:?}",
-                    def.field, def.field_type
-                ))
-            })
+        let mismatch = || {
+            JsonStoreError::InvalidFilter(format!(
+                "filter value for field '{}' does not match index type {:?}",
+                def.field, def.field_type
+            ))
         };
         match condition {
             FilterCondition::Eq(value) => {
-                let encoded = encode(value)?;
+                let encoded = encode_index_value(value, def.field_type).ok_or_else(mismatch)?;
                 self.eval_eq(dom, def, &encoded, snapshot).await
             }
             FilterCondition::Gt(value)
             | FilterCondition::Gte(value)
             | FilterCondition::Lt(value)
             | FilterCondition::Lte(value) => {
-                let bound = encode(value)?;
+                let bound = sortable_value(value, def.field_type).ok_or_else(mismatch)?;
                 self.eval_range(dom, def, condition, &bound, snapshot).await
             }
         }
@@ -293,12 +294,23 @@ impl JsonEngine {
         let mut matches = BTreeSet::new();
         let prefix = index_field_prefix(&dom.system_prefix, &def.field);
         let mut coop = YieldEvery::new(KEY_YIELD_INTERVAL);
+        let mut doc_coop = YieldEvery::new(DOC_YIELD_INTERVAL);
         for lsm_key in self.engine.scan_keys_with_snapshot(&prefix, snapshot).await? {
             coop.tick().await;
-            let Some((_, _, value_bytes, doc_key)) = index::parse_index_key(&lsm_key) else {
+            let Some((_, _, mut value, doc_key)) = index::parse_index_key(&lsm_key) else {
                 continue;
             };
-            if range_matches(condition, &value_bytes, bound) {
+            // The head of a shortened value decides, unless the bound begins
+            // with it: then only the document holds the rest.
+            if shortened_value_head(&value).is_some_and(|head| bound.starts_with(head)) {
+                doc_coop.tick().await;
+                let stored = self.read_stored_with_snapshot(dom, &doc_key, snapshot).await?;
+                let Some(Value::String(whole)) = stored.and_then(|s| extract_field(&s.content, &def.field)) else {
+                    continue;
+                };
+                value = whole.into_bytes();
+            }
+            if range_matches(condition, &value, bound) {
                 matches.insert(doc_key);
             }
         }
@@ -318,15 +330,22 @@ fn range_matches(condition: &FilterCondition, value: &[u8], bound: &[u8]) -> boo
 
 #[cfg(test)]
 mod tests {
+    use super::super::document::doc_key;
     use super::super::JsonEngine;
     use super::*;
-    use crate::config::JsonStoreConfig;
+    use crate::config::{JsonLsmConfig, JsonStoreConfig};
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use std::sync::Arc;
 
     async fn make_engine() -> (Arc<JsonEngine>, tempfile::TempDir) {
+        make_engine_lsm(JsonLsmConfig::default()).await
+    }
+
+    async fn make_engine_lsm(lsm: JsonLsmConfig) -> (Arc<JsonEngine>, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
         let config = JsonStoreConfig {
+            lsm,
             wal_path: dir.path().join("json.wal").to_string_lossy().into_owned(),
             vlog_path: dir.path().join("json.vlog").to_string_lossy().into_owned(),
             sstable_dir: dir.path().join("json_sstables").to_string_lossy().into_owned(),
@@ -510,6 +529,119 @@ mod tests {
             let result = json.search_documents("default", lte).await.unwrap();
             let keys: Vec<&str> = result.documents.iter().map(|d| d.key.as_str()).collect();
             assert_eq!(keys, vec!["a", "b"]);
+        })
+    }
+
+    fn after_256_c(tail: &str) -> String {
+        format!("{}{tail}", "c".repeat(256))
+    }
+
+    /// The keys of the documents in `default` whose `city` meets `condition`.
+    async fn keys_by_city(json: &JsonEngine, condition: FilterCondition) -> Vec<String> {
+        let query = SearchQuery { filters: HashMap::from([("city".to_string(), condition)]), ..Default::default() };
+        let result = json.search_documents("default", query).await.unwrap();
+        assert_eq!(result.total, result.documents.len() as u64);
+        result.documents.into_iter().map(|d| d.key).collect()
+    }
+
+    // 9b. Eq on a long value finds the document with this value and none
+    //     that shares its first 256 bytes.
+    #[test]
+    fn json_index_search_eq_finds_a_long_value_and_only_that_one() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", super::super::IndexFieldType::String).await.unwrap();
+            let [a, b, x] = ["a", "b", "x"].map(|c| json!(after_256_c(&c.repeat(44))));
+            for (key, value) in [("a", &a), ("b", &b), ("c", &json!("c"))] {
+                json.put_document("default", key, json!({"city": value})).await.unwrap();
+            }
+            assert_eq!(keys_by_city(&json, FilterCondition::Eq(a)).await, ["a"]);
+            assert_eq!(keys_by_city(&json, FilterCondition::Eq(b)).await, ["b"]);
+            assert!(keys_by_city(&json, FilterCondition::Eq(x)).await.is_empty());
+        })
+    }
+
+    // 9c. Range filters compare long values in full, also when they differ
+    //     from the bound only after their first 256 bytes.
+    #[test]
+    fn json_index_search_range_compares_the_whole_long_value() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", super::super::IndexFieldType::String).await.unwrap();
+            let long_a = json!("a".repeat(300));
+            let [t1, t2] = ["a", "z"].map(|c| json!(after_256_c(&format!("{c}{}", "x".repeat(43)))));
+            for (key, value) in [("s", &json!("b")), ("l", &long_a), ("t1", &t1), ("t2", &t2)] {
+                json.put_document("default", key, json!({"city": value})).await.unwrap();
+            }
+            let between = json!(after_256_c("m"));
+            for (condition, expected) in [
+                (FilterCondition::Gt(between.clone()), &["t2"][..]),
+                (FilterCondition::Lte(between), &["l", "s", "t1"]),
+                (FilterCondition::Gt(json!("b")), &["t1", "t2"]),
+                (FilterCondition::Lt(long_a), &[]),
+                (FilterCondition::Gte(t1), &["t1", "t2"]),
+                (FilterCondition::Lt(t2), &["l", "s", "t1"]),
+            ] {
+                let keys = keys_by_city(&json, condition.clone()).await;
+                assert_eq!(keys, expected, "{condition:?}");
+            }
+        })
+    }
+
+    /// An engine whose index `city` holds one entry, written past the
+    /// engine: a shortened value that goes on with `z` after 256 times `c`.
+    async fn engine_with_long_entry(key: &str) -> (Arc<JsonEngine>, tempfile::TempDir, Vec<u8>) {
+        let (json, dir) = make_engine_lsm(JsonLsmConfig { max_key_length: 700, ..Default::default() }).await;
+        json.create_index("default", "city", super::super::IndexFieldType::String).await.unwrap();
+        let prefix = json.get_domain("default").unwrap().system_prefix;
+        let value = after_256_c(&format!("z{}", "x".repeat(43)));
+        let mut encoded = value.as_bytes()[..256].to_vec();
+        encoded.push(0xFF);
+        encoded.extend_from_slice(&Sha256::digest(value.as_bytes()));
+        json.engine().put(&index::index_key(&prefix, "city", &encoded, key), b"").await.unwrap();
+        (json, dir, prefix)
+    }
+
+    /// Range search that ties with [`engine_with_long_entry`] in the first
+    /// 256 bytes and loads no page.
+    fn tie_query() -> SearchQuery {
+        let condition = FilterCondition::Gt(json!(after_256_c("m")));
+        SearchQuery { filters: HashMap::from([("city".to_string(), condition)]), limit: 0, offset: 0 }
+    }
+
+    // 9d. A tie whose document is gone is no hit; without a tie the entry
+    //     decides alone.
+    #[test]
+    fn json_index_search_range_tie_without_its_document_is_no_hit() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir, _) = engine_with_long_entry("ghost").await;
+            assert_eq!(json.search_documents("default", tie_query()).await.unwrap().total, 0);
+            let no_tie = SearchQuery {
+                filters: HashMap::from([("city".to_string(), FilterCondition::Gt(json!("b")))]),
+                ..tie_query()
+            };
+            assert_eq!(json.search_documents("default", no_tie).await.unwrap().total, 1);
+        })
+    }
+
+    // 9e. A tie whose document holds no string in the field is no hit.
+    #[test]
+    fn json_index_search_range_tie_on_a_field_that_is_no_string_is_no_hit() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir, _) = engine_with_long_entry("num").await;
+            json.put_document("default", "num", json!({"city": 5})).await.unwrap();
+            assert_eq!(json.search_documents("default", tie_query()).await.unwrap().total, 0);
+        })
+    }
+
+    // 9f. A tie whose document is unreadable fails the search.
+    #[test]
+    fn json_index_search_range_tie_on_an_unreadable_document_fails() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir, prefix) = engine_with_long_entry("bad").await;
+            json.engine().put(&doc_key(&prefix, "bad"), b"not a document").await.unwrap();
+            let err = json.search_documents("default", tie_query()).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::SerializationError(_)), "got: {err}");
         })
     }
 

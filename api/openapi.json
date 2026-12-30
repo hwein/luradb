@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.21.0",
+    "version": "0.22.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -101,7 +101,7 @@
             }
           },
           "400": {
-            "description": "Invalid name",
+            "description": "Invalid name, including one with leading or trailing whitespace",
             "content": {
               "text/plain": {
                 "schema": {
@@ -283,7 +283,7 @@
             "description": "Permission revoked"
           },
           "400": {
-            "description": "Invalid engine, or `store_type`, which is no longer accepted (use `engine`)",
+            "description": "Invalid domain name or engine, or `store_type`, which is no longer accepted (use `engine`)",
             "content": {
               "text/plain": {
                 "schema": {
@@ -5714,7 +5714,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "Username (1-50 chars, only [a-zA-Z0-9_-])."
+            "description": "Username: 1 to 50 characters of [a-zA-Z0-9_-], checked exactly as sent."
           }
         }
       },
@@ -6478,7 +6478,7 @@
         "properties": {
           "access": {
             "type": "string",
-            "description": "Access level: `\"read\"`, `\"write\"` or `\"ddl\"`; `\"ddl\"` acts as\n`\"write\"` on keys and documents."
+            "description": "Access level: `\"read\"`, `\"write\"` or `\"ddl\"`; `\"ddl\"` acts as\n`\"write\"` on keys and documents.\nLowercase only: another spelling such as `\"READ\"` is refused."
           },
           "domain": {
             "type": "string",

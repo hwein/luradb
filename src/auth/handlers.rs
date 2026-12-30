@@ -50,7 +50,7 @@ pub struct WhoamiResponse {
 
 #[derive(Deserialize, ToSchema)]
 pub struct CreateUserRequest {
-    /// Username (1-50 chars, only [a-zA-Z0-9_-]).
+    /// Username: 1 to 50 characters of [a-zA-Z0-9_-], checked exactly as sent.
     pub name: String,
 }
 
@@ -91,6 +91,7 @@ pub struct SetPermissionRequest {
     pub domain: String,
     /// Access level: `"read"`, `"write"` or `"ddl"`; `"ddl"` acts as
     /// `"write"` on keys and documents.
+    /// Lowercase only: another spelling such as `"READ"` is refused.
     pub access: String,
     /// Limits the permission to one engine of the domain: `"kv"`, `"json"`
     /// or `"rel"`. Without it, the permission covers the whole domain.
@@ -224,7 +225,7 @@ pub async fn whoami(
     responses(
         (status = 201, description = "User created. API key is shown once in the response.", body = CreateUserResponse),
         (status = 409, description = "User already exists", body = String, content_type = "text/plain"),
-        (status = 400, description = "Invalid name", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid name, including one with leading or trailing whitespace", body = String, content_type = "text/plain"),
         (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
     ),
     tag = "Auth"
@@ -236,7 +237,7 @@ pub async fn create_user(
     State(state): State<AuthState>,
     Json(body): Json<CreateUserRequest>,
 ) -> Response {
-    let name = body.name.trim().to_string();
+    let name = body.name;
     if !valid_name(&name) {
         return err(StatusCode::BAD_REQUEST, INVALID_USER_NAME);
     }
@@ -409,7 +410,7 @@ pub async fn set_permission(
     if !active && !params.allow_missing.unwrap_or(false) {
         return err(StatusCode::NOT_FOUND, "404 Not Found: domain not found");
     }
-    let access = match body.access.to_lowercase().as_str() {
+    let access = match body.access.as_str() {
         "read" => AccessLevel::Read,
         "write" => AccessLevel::Write,
         "ddl" => AccessLevel::Ddl,
@@ -432,7 +433,7 @@ pub async fn set_permission(
     ),
     responses(
         (status = 204, description = "Permission revoked"),
-        (status = 400, description = "Invalid engine, or `store_type`, which is no longer accepted (use `engine`)", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid domain name or engine, or `store_type`, which is no longer accepted (use `engine`)", body = String, content_type = "text/plain"),
         (status = 404, description = "Neither a permission on the domain nor on the engine", body = String, content_type = "text/plain"),
     ),
     tag = "Auth"
@@ -454,6 +455,11 @@ pub async fn remove_permission(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
+    // A ':' would address the stored key of another permission.
+    if !crate::control::domains::is_valid_name(&domain, usize::MAX) {
+        let reason = format!("invalid domain name '{domain}': allowed are [a-zA-Z0-9_-]");
+        return err(StatusCode::BAD_REQUEST, &bad_request(reason));
+    }
     if state.cache.effective(&name, &domain, engine).await.is_none() {
         return err(StatusCode::NOT_FOUND, "404 Not Found: permission not found");
     }
@@ -1704,6 +1710,88 @@ mod tests {
                 let body = Body::from(serde_json::json!({ "name": name }).to_string());
                 assert_eq!(send(&app, Method::POST, "/store-api/auth/users", body).await.status(), expected);
             }
+        })
+    }
+
+    #[test]
+    fn auth_input_user_name_with_surrounding_whitespace_answers_400() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _cache, _dir) = make_app(false).await;
+            let create = |name: &str| {
+                let body = Body::from(serde_json::json!({ "name": name }).to_string());
+                send(&app, Method::POST, "/store-api/auth/users", body)
+            };
+            for name in [" alice ", "alice ", "\talice", "alice\n"] {
+                let (status, text) = text_of(create(name).await).await;
+                assert_eq!(
+                    (status, text.as_str()),
+                    (StatusCode::BAD_REQUEST, "name must be 1-50 chars of [a-zA-Z0-9_-]"),
+                    "{name:?}"
+                );
+            }
+            let users = json_body(send(&app, Method::GET, "/store-api/auth/users", Body::empty()).await).await;
+            assert!(users.as_array().unwrap().iter().all(|u| u["name"] != "alice"), "{users}");
+
+            let resp = create("alice").await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            assert_eq!(json_body(resp).await["name"], "alice");
+        })
+    }
+
+    #[test]
+    fn auth_input_access_in_another_spelling_answers_400() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _cache, _dir) = listing_fixture().await;
+            for access in ["READ", "Write", "dDl"] {
+                let (status, text) = permit(&app, serde_json::json!({"domain": "a", "access": access})).await;
+                assert_eq!(
+                    (status, text.as_str()),
+                    (StatusCode::BAD_REQUEST, "access must be 'read', 'write' or 'ddl'"),
+                    "{access}"
+                );
+                assert_eq!(worker_permissions(&app).await, serde_json::json!([]), "{access}");
+            }
+            assert_eq!(permit(&app, serde_json::json!({"domain": "a", "access": "read"})).await.0, StatusCode::OK);
+        })
+    }
+
+    #[test]
+    fn auth_input_revoke_on_an_invalid_domain_name_answers_400_and_keeps_every_permission() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _cache, _dir) = listing_fixture().await;
+            for grant in [
+                serde_json::json!({"domain": "a", "access": "read", "engine": "json"}),
+                serde_json::json!({"domain": "b", "access": "write"}),
+                serde_json::json!({"domain": "c", "access": "ddl", "engine": "rel"}),
+            ] {
+                assert_eq!(permit(&app, grant).await.0, StatusCode::OK);
+            }
+            let all = serde_json::json!([
+                {"domain": "b", "access": "write"},
+                {"domain": "a", "engine": "json", "access": "read"},
+                {"domain": "c", "engine": "rel", "access": "ddl"},
+            ]);
+
+            for (domain, query) in [
+                ("a.b", ""),
+                ("json%3Aa", "?engine=kv"),
+                ("json%3Aa", ""),
+                ("domain%3Ab", "?engine=kv"),
+                ("rel%3Ac", "?engine=kv"),
+            ] {
+                let (status, text) = revoke(&app, domain, query).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{domain}{query}");
+                if domain == "json%3Aa" {
+                    assert_eq!(text, "400 Bad Request: invalid domain name 'json:a': allowed are [a-zA-Z0-9_-]");
+                }
+                assert_eq!(worker_permissions(&app).await, all, "{domain}{query}");
+            }
+            assert_eq!(
+                revoke(&app, &"a".repeat(51), "").await,
+                (StatusCode::NOT_FOUND, "404 Not Found: permission not found".to_string())
+            );
+            assert_eq!(worker_permissions(&app).await, all);
+            assert_eq!(revoke(&app, "a", "?engine=json").await.0, StatusCode::NO_CONTENT);
         })
     }
 }

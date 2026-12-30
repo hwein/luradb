@@ -378,6 +378,12 @@ impl ThreadHook {
         reached.send(std::thread::current().id()).unwrap();
         release.recv().unwrap();
     }
+
+    /// Called once the path has ended: if it never parked, the test's wait
+    /// on `reached` fails instead of lasting forever.
+    pub fn ended(&self) {
+        self.ends.lock().take();
+    }
 }
 
 /// Test-only pause points inside the engine — set before
@@ -5496,7 +5502,7 @@ mod tests {
 
             let mut seqs = Vec::new();
             for _ in 0..5 {
-                seqs.push(rx.recv().await.unwrap().seq);
+                seqs.push(rx.try_recv().unwrap().seq);
             }
             assert_eq!(seqs, vec![1, 2, 3, 4, 5], "sequences must be gapless and in write order: {seqs:?}");
         })
@@ -5526,7 +5532,7 @@ mod tests {
             let mut batch_seqs = Vec::new();
             let mut single_seq = None;
             for _ in 0..21 {
-                let event = rx.recv().await.unwrap();
+                let event = rx.try_recv().unwrap();
                 if event.key == b"single" {
                     single_seq = Some(event.seq);
                 } else {
@@ -7223,14 +7229,16 @@ mod tests {
         let reader = {
             let engine = Arc::clone(engine);
             std::thread::spawn(move || {
-                reached.recv().unwrap();
+                reached.recv().expect("the batch ended before it parked");
                 let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
                 let seen = rt.block_on(read(engine));
                 release.send(()).unwrap();
                 seen
             })
         };
-        engine.write_batch(ops).await.unwrap();
+        let written = engine.write_batch(ops).await;
+        engine.hooks.batch_first_applied.as_ref().unwrap().ended();
+        written.unwrap();
         tokio::task::spawn_blocking(move || reader.join().unwrap()).await.unwrap()
     }
 

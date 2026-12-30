@@ -1041,6 +1041,10 @@ mod tests {
             let fresh = reloaded(&cache, RESOURCE).await;
             assert!(signs_in(&fresh, "lura_at_1", NOW + 1).await);
             assert_eq!(rotated(&fresh, "code-a").await, Some(true));
+            for token in ["lura_at_1", "lura_rt_1"] {
+                let record = fresh.oauth.read().await.tokens[&hash_api_key(token)].clone();
+                assert_eq!((record.redirect_uri, record.code_challenge), (None, None), "{token}");
+            }
 
             let lsn = engine.last_applied_lsn();
             assert_refused(cache.redeem_code(redeem_as("code-a", "1", NOW + 2)).await, USED);

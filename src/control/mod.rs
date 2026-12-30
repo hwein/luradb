@@ -2455,9 +2455,13 @@ mod tests {
             let batch = {
                 let engine = Arc::clone(&s.engines[1]);
                 let ops = ["x", "y"].map(|key| BatchOp::Put { key: key.as_bytes().to_vec(), value: b"v".to_vec() });
-                std::thread::spawn(move || crate::core::engine_runtime::block_on(engine.write_batch(ops.to_vec())))
+                std::thread::spawn(move || {
+                    let written = crate::core::engine_runtime::block_on(engine.write_batch(ops.to_vec()));
+                    hook.ended();
+                    written
+                })
             };
-            reached.recv().unwrap();
+            reached.recv().expect("the batch ended before it parked");
             let logged = s.engines[1].wal_head_lsn().await.unwrap();
 
             let cut = compio::runtime::spawn({

@@ -191,7 +191,7 @@ impl RelDomainPurger {
 mod tests {
     use super::*;
     use crate::config::RelStoreConfig;
-    use crate::engines::rel::{CatalogEntry, CrossEngineResolver, RelStoreError, TableSchema};
+    use crate::engines::rel::{CatalogEntry, CrossEngineResolver, ExecOutcome, RelStoreError, TableSchema};
     use crate::metrics::{MetricsConfig, MetricsStore};
     use std::path::Path;
     use std::sync::atomic::Ordering;
@@ -456,26 +456,37 @@ mod tests {
     }
 
     // 9. Orphan sweep after DROP INDEX: only the dropped index_id's IDX entries
-    //    go; the table's rows and other indexes stay.
+    //    go; the table's rows and the other index stay.
     #[test]
     fn test_orphan_sweep_drop_index() {
         crate::core::engine_runtime::block_on(async {
             let (rel, _dir) = make().await;
-            ok(&rel, "default", "CREATE TABLE t (id INTEGER PRIMARY KEY, city TEXT)").await;
+            ok(&rel, "default", "CREATE TABLE t (id INTEGER PRIMARY KEY, city TEXT, name TEXT)").await;
             ok(&rel, "default", "CREATE INDEX t_city ON t (city)").await;
-            ok(&rel, "default", "INSERT INTO t VALUES (1, 'E'), (2, 'F')").await;
+            ok(&rel, "default", "CREATE INDEX t_name ON t (name)").await;
+            ok(&rel, "default", "INSERT INTO t VALUES (1, 'E', 'a'), (2, 'F', 'b')").await;
             let prefix = rel.get_domain("default").unwrap().system_prefix;
             let t = table_schema(&rel, "default", "t");
             let t_id = t.table_id;
-            let ix_id = t.indexes.iter().find(|i| i.name == "t_city").unwrap().index_id;
-            assert!(!rel.engine().scan_keys(&keys::index_value_prefix(&prefix, ix_id, &[])).await.unwrap().is_empty());
+            let index_prefix = |name: &str| {
+                let id = t.indexes.iter().find(|i| i.name == name).unwrap().index_id;
+                keys::index_value_prefix(&prefix, id, &[])
+            };
+            let live = index_prefix("t_city");
+            let dropped = index_prefix("t_name");
+            assert_eq!(rel.engine().scan_keys(&dropped).await.unwrap().len(), 2);
 
-            rel.execute("default", "DROP INDEX t_city", &[]).await.unwrap(); // catalog-only
+            rel.execute("default", "DROP INDEX t_name", &[]).await.unwrap(); // catalog-only
 
             purger(&rel, 100).purge_tick().await.unwrap();
 
+            match rel.execute("default", "SELECT id FROM t WHERE city = 'E'", &[]).await.unwrap() {
+                ExecOutcome::Select(r) => assert_eq!(r.rows.len(), 1, "query over the live index"),
+                o => panic!("expected SELECT, got {o:?}"),
+            }
             let e = rel.engine();
-            assert!(e.scan_keys(&keys::index_value_prefix(&prefix, ix_id, &[])).await.unwrap().is_empty(), "orphan index entries swept");
+            assert_eq!(e.scan_keys(&live).await.unwrap().len(), 2, "live index entries intact");
+            assert!(e.scan_keys(&dropped).await.unwrap().is_empty(), "orphan index entries swept");
             assert_eq!(e.scan_keys(&keys::row_table_prefix(&prefix, t_id)).await.unwrap().len(), 2, "rows intact");
             rel.shutdown().await;
         })

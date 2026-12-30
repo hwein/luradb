@@ -653,12 +653,7 @@ impl DomainStore {
     ) -> Result<()> {
         self.validate_user_key(key)?;
         if let KeyWrite::Put { value, .. } = &op {
-            anyhow::ensure!(
-                value.len() <= self.max_value_size,
-                "413 Payload Too Large: value of {} bytes exceeds lsm.max_value_size ({} bytes)",
-                value.len(),
-                self.max_value_size
-            );
+            self.check_value_size(value)?;
         }
         if !self.runtime.rate_limiter.check_write() {
             self.metrics.record_rate_limit_rejection(&self.domain.name);
@@ -681,6 +676,16 @@ impl DomainStore {
             self.apply(&key, op).await?
         };
         self.metrics.record_write(&self.domain.name, elapsed_us);
+        Ok(())
+    }
+
+    fn check_value_size(&self, value: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            value.len() <= self.max_value_size,
+            "413 Payload Too Large: value of {} bytes exceeds lsm.max_value_size ({} bytes)",
+            value.len(),
+            self.max_value_size
+        );
         Ok(())
     }
 
@@ -893,13 +898,14 @@ impl DomainStore {
         self.runtime.rate_limiter.write_bucket.drain_for_test();
     }
 
-    /// Restore-path upsert: same key validation as
+    /// Restore-path upsert: same key and value size validation as
     /// [`Self::put`]/[`Self::put_with_ttl`] but takes the absolute
     /// `expire_at` directly (no now-relative round trip) and bypasses the
     /// rate limiter (admin-only maintenance operation — the restore throttle
     /// is `scan_batch_size`/`scan_pause_ms`).
     pub(crate) async fn put_unthrottled(&self, key: &[u8], value: &[u8], expire_at: Option<u64>) -> Result<()> {
         self.validate_user_key(key)?;
+        self.check_value_size(value)?;
         let start = std::time::Instant::now();
         self.engine.write_kv_pair_admitted(&self.prefixed_key(key), value, expire_at, || self.admit()).await?;
         self.metrics.record_write(&self.domain.name, start.elapsed().as_micros() as u64);

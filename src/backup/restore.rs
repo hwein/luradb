@@ -7,6 +7,7 @@ use super::writer::{
     ManifestLine, RelDefault, RelDomainLine, RelRowLine, RelSeqLine, RelTableLine, RelViewLine,
 };
 use super::{BackupError, MAX_LINE_BYTES};
+use crate::auth::handlers::{bad_request, valid_name, INVALID_USER_NAME, USER_NOT_FOUND};
 use crate::auth::middleware::split_permission_domain;
 use crate::auth::{DomainPermission, UserRecord};
 use crate::control::{AuthChange, ConditionalWrites, ControlPlane, Engine, Lifecycle};
@@ -91,7 +92,7 @@ fn short_label(mut key: String) -> String {
 /// Runs the full restore: checksum-verify the archive, prepare (create or
 /// replace) every target domain, then stream-apply the data. Each domain
 /// goes to the data shard that owns it on this server, whatever shard count
-/// wrote the archive. Per-entry KV and JSON failures are counted in the
+/// wrote the archive. Per-entry KV, JSON and auth failures are counted in the
 /// returned [`RestoreOutcome`] and the job keeps going; an `Err` here means
 /// an engine-level failure or a failed relational line aborted the whole
 /// job.
@@ -737,7 +738,10 @@ async fn apply_kv_line(store: &DomainStore, line: &KvLine, now: u64, outcome: &m
     };
     match result {
         Ok(()) => outcome.imported += 1,
-        Err(e) => outcome.fail(String::from_utf8_lossy(&key), e.to_string()),
+        Err(e) => {
+            let reason = format!("key-value domain '{}': {e}", store.domain().name);
+            outcome.fail(String::from_utf8_lossy(&key), reason)
+        }
     }
 }
 
@@ -774,6 +778,10 @@ async fn apply_auth_user(value: &Value, control: &ControlPlane, outcome: &mut Re
         }
     };
     let name = record.name.clone();
+    if !valid_name(&name) {
+        outcome.fail(name, INVALID_USER_NAME);
+        return;
+    }
     match control.change_auth(AuthChange::UpsertUser(record)).await {
         Ok(()) => outcome.imported += 1,
         Err(e) => outcome.fail(name, e.to_string()),
@@ -789,9 +797,18 @@ async fn apply_auth_perm(value: &Value, control: &ControlPlane, outcome: &mut Re
         }
     };
     let label = format!("{}:{}", perm.username, perm.domain);
-    // The grant as POST …/permissions sets it: the archive cannot hold a user
-    // with both a whole-domain grant and engine grants afterwards.
+    // The grant as POST …/permissions sets it, after the same checks: the
+    // archive cannot hold a user with both a whole-domain grant and engine
+    // grants afterwards.
+    if !control.user_exists(&perm.username).await {
+        outcome.fail(label, USER_NOT_FOUND);
+        return;
+    }
     let (engine, domain) = split_permission_domain(&perm.domain);
+    if let Err(e) = control.check_name(domain) {
+        outcome.fail(label, bad_request(e));
+        return;
+    }
     let change =
         AuthChange::SetPermission { username: perm.username, domain: domain.to_string(), engine, access: perm.access };
     match control.change_auth(change).await {
@@ -1442,8 +1459,8 @@ mod tests {
                 "luradb_version": "0.4.0", "scope": "kv", "include_auth": true, "kv_snapshot_ts": 1,
                 "json_snapshot_ts": 0, "encoding": "hex", "schedule": null,
             });
-            let user = json!({"t": "auth-user", "name": "zoé", "api_key_hash": "f00d", "role": "User", "created_at": 1});
-            let perm = json!({"t": "auth-perm", "username": "zoé", "domain": "json:shop", "access": "Write"});
+            let user = json!({"t": "auth-user", "name": "mia", "api_key_hash": "f00d", "role": "User", "created_at": 1});
+            let perm = json!({"t": "auth-perm", "username": "mia", "domain": "json:shop", "access": "Write"});
             reseal(&path, &[manifest.to_string(), user.to_string(), perm.to_string()]);
 
             let dst = instance(false).await;
@@ -1451,13 +1468,13 @@ mod tests {
 
             assert_eq!((outcome.imported, outcome.failed), (2, 0));
             let system = dst.control.system_store();
-            assert!(system.get("__sys:auth:user:zoé".as_bytes()).await.unwrap().is_some());
-            assert!(system.get("__sys:auth:perm:zoé:json:shop".as_bytes()).await.unwrap().is_some());
+            assert!(system.get(b"__sys:auth:user:mia").await.unwrap().is_some());
+            assert!(system.get(b"__sys:auth:perm:mia:json:shop").await.unwrap().is_some());
             assert!(dst.kv.engine().scan_keys(b"__sys:auth:").await.unwrap().is_empty());
-            assert_eq!(dst.auth.get_user_by_name("zoé").await.unwrap().api_key_hash, "f00d", "the cache knows the user");
+            assert_eq!(dst.auth.get_user_by_name("mia").await.unwrap().api_key_hash, "f00d", "the cache knows the user");
             let json = Some(crate::control::Engine::Json);
-            assert_eq!(dst.auth.effective("zoé", "shop", json).await, Some(crate::auth::AccessLevel::Write));
-            assert_eq!(dst.auth.effective("zoé", "shop", Some(crate::control::Engine::Kv)).await, None);
+            assert_eq!(dst.auth.effective("mia", "shop", json).await, Some(crate::auth::AccessLevel::Write));
+            assert_eq!(dst.auth.effective("mia", "shop", Some(crate::control::Engine::Kv)).await, None);
         })
     }
 
@@ -1468,7 +1485,11 @@ mod tests {
     }
 
     fn perm_line(domain: &str, access: &str) -> Value {
-        json!({"t": "auth-perm", "username": "zoé", "domain": domain, "access": access})
+        json!({"t": "auth-perm", "username": "mia", "domain": domain, "access": access})
+    }
+
+    fn mia_line() -> Value {
+        json!({"t": "auth-user", "name": "mia", "api_key_hash": "f00d", "role": "User", "created_at": 1})
     }
 
     // A version 2 archive, from before whole-domain grants, holds key-value
@@ -1477,13 +1498,13 @@ mod tests {
     fn a_v2_archive_grant_without_a_prefix_stays_a_key_value_grant() {
         crate::core::engine_runtime::block_on(async {
             let out_dir = tempfile::TempDir::new().unwrap();
-            v2_archive(&out_dir.path().join("bk_v2.ndjson"), "kv", &[perm_line("shop", "Write")]);
+            v2_archive(&out_dir.path().join("bk_v2.ndjson"), "kv", &[mia_line(), perm_line("shop", "Write")]);
             let dst = instance(false).await;
             let outcome = dst.restore(out_dir.path(), "bk_v2", RestoreMode::FailIfExists, None, true).await.unwrap();
 
-            assert_eq!((outcome.imported, outcome.failed), (1, 0));
-            assert_eq!(stored_permissions(&dst).await, ["zoé:shop"]);
-            let level = |engine| dst.auth.effective("zoé", "shop", Some(engine));
+            assert_eq!((outcome.imported, outcome.failed), (2, 0));
+            assert_eq!(stored_permissions(&dst).await, ["mia:shop"]);
+            let level = |engine| dst.auth.effective("mia", "shop", Some(engine));
             assert_eq!(level(Engine::Kv).await, Some(crate::auth::AccessLevel::Write));
             assert_eq!(level(Engine::Json).await, None);
             assert_eq!(level(Engine::Rel).await, None);
@@ -1497,8 +1518,10 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let src = instance(false).await;
             src.create("shop").await;
+            let mia = serde_json::from_value(mia_line()).unwrap();
+            src.control.change_auth(AuthChange::UpsertUser(mia)).await.unwrap();
             let grant = AuthChange::SetPermission {
-                username: "zoé".to_string(),
+                username: "mia".to_string(),
                 domain: "shop".to_string(),
                 engine: None,
                 access: crate::auth::AccessLevel::Write,
@@ -1512,8 +1535,8 @@ mod tests {
             let purging = dst.purging();
             dst.restore(out_dir.path(), "bk_domain_grant", RestoreMode::Replace, None, true).await.unwrap();
             drop(purging);
-            assert_eq!(stored_permissions(&dst).await, ["zoé:domain:shop"]);
-            assert_eq!(dst.auth.effective("zoé", "shop", Some(Engine::Rel)).await, Some(crate::auth::AccessLevel::Write));
+            assert_eq!(stored_permissions(&dst).await, ["mia:domain:shop"]);
+            assert_eq!(dst.auth.effective("mia", "shop", Some(Engine::Rel)).await, Some(crate::auth::AccessLevel::Write));
         })
     }
 
@@ -1524,15 +1547,15 @@ mod tests {
     fn a_restore_leaves_a_user_either_a_domain_grant_or_engine_grants() {
         crate::core::engine_runtime::block_on(async {
             let cases = [
-                ([perm_line("domain:shop", "Read"), perm_line("json:shop", "Write")], vec!["zoé:json:shop", "zoé:rel:shop", "zoé:shop"]),
-                ([perm_line("json:shop", "Write"), perm_line("domain:shop", "Read")], vec!["zoé:domain:shop"]),
+                ([perm_line("domain:shop", "Read"), perm_line("json:shop", "Write")], vec!["mia:json:shop", "mia:rel:shop", "mia:shop"]),
+                ([perm_line("json:shop", "Write"), perm_line("domain:shop", "Read")], vec!["mia:domain:shop"]),
             ];
-            for (lines, expected) in cases {
+            for ([first, second], expected) in cases {
                 let out_dir = tempfile::TempDir::new().unwrap();
-                v2_archive(&out_dir.path().join("bk_v2.ndjson"), "kv", &lines);
+                v2_archive(&out_dir.path().join("bk_v2.ndjson"), "kv", &[mia_line(), first, second]);
                 let dst = instance(false).await;
                 let outcome = dst.restore(out_dir.path(), "bk_v2", RestoreMode::FailIfExists, None, true).await.unwrap();
-                assert_eq!((outcome.imported, outcome.failed), (2, 0));
+                assert_eq!((outcome.imported, outcome.failed), (3, 0));
                 assert_eq!(stored_permissions(&dst).await, expected);
             }
         })
@@ -1617,6 +1640,141 @@ mod tests {
             let outcome = dst.restore(out_dir.path(), "bk_rl", RestoreMode::FailIfExists, None, false).await.unwrap();
             assert_eq!(outcome.imported, 5, "a 1-write/s quota must not drop restore entries");
             assert_eq!(outcome.failed, 0);
+        })
+    }
+
+    #[test]
+    fn restore_checks_kv_value_over_the_limit_is_counted_as_failed_and_the_restore_goes_on() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(false).await;
+            src.create("shop").await;
+            let store = src.store("shop").await;
+            store.put(b"a", b"v").await.unwrap();
+            store.put(b"m", &[b'm'; 1025]).await.unwrap();
+            store.put(b"z", &[b'z'; 1024]).await.unwrap();
+            let out_dir = tempfile::TempDir::new().unwrap();
+            src.backup(out_dir.path(), "bk_limit", BackupScope::KvDomain("shop".to_string()), false).await;
+
+            let limited = |max_value_size| instance_with(DomainConfig { max_value_size, ..DomainConfig::default() }, false);
+            let dst = limited(1025).await;
+            let outcome = dst.restore(out_dir.path(), "bk_limit", RestoreMode::FailIfExists, None, false).await.unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (3, 0));
+            assert_eq!(dst.store("shop").await.get(b"m").await.unwrap(), GetResult::Present(vec![b'm'; 1025]));
+
+            let dst = limited(1024).await;
+            let outcome = dst.restore(out_dir.path(), "bk_limit", RestoreMode::FailIfExists, None, false).await.unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (2, 1));
+            let refused = "key-value domain 'shop': 413 Payload Too Large: value of 1025 bytes exceeds \
+                           lsm.max_value_size (1024 bytes)";
+            assert_eq!(outcome.errors, [("m".to_string(), refused.to_string())]);
+            let store = dst.store("shop").await;
+            assert_eq!(store.get(b"m").await.unwrap(), GetResult::Absent);
+            assert_eq!(store.get(b"z").await.unwrap(), GetResult::Present(vec![b'z'; 1024]));
+        })
+    }
+
+    #[test]
+    fn restore_checks_kv_refused_key_and_null_entry_name_the_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(false).await;
+            src.create("shop").await;
+            let store = src.store("shop").await;
+            store.put(b"abcde", b"v").await.unwrap();
+            store.set_null(b"abcdef").await.unwrap();
+            store.put(b"abcdefg", b"v").await.unwrap();
+            store.put(b"b", b"v").await.unwrap();
+            let out_dir = tempfile::TempDir::new().unwrap();
+            src.backup(out_dir.path(), "bk_keys", BackupScope::KvDomain("shop".to_string()), false).await;
+
+            let dst = instance_with(DomainConfig { max_user_key_length: 5, ..DomainConfig::default() }, false).await;
+            let outcome = dst.restore(out_dir.path(), "bk_keys", RestoreMode::FailIfExists, None, false).await.unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (2, 2));
+            let refused = |key: &str| {
+                let reason = format!(
+                    "key-value domain 'shop': 400 Bad Request: Key length {} exceeds maximum of 5 bytes",
+                    key.len()
+                );
+                (key.to_string(), reason)
+            };
+            assert_eq!(outcome.errors, [refused("abcdef"), refused("abcdefg")]);
+            let store = dst.store("shop").await;
+            for key in ["abcde", "b"] {
+                assert_eq!(store.get(key.as_bytes()).await.unwrap(), GetResult::Present(b"v".to_vec()), "{key}");
+            }
+            let scanned = store.scan_keys(b"").await.unwrap();
+            assert_eq!(scanned, [b"abcde".to_vec(), b"b".to_vec()]);
+        })
+    }
+
+    #[test]
+    fn restore_checks_user_with_an_invalid_name_is_counted_as_failed() {
+        crate::core::engine_runtime::block_on(async {
+            let out_dir = tempfile::TempDir::new().unwrap();
+            let user = |name: &str, hash: &str| {
+                json!({"t": "auth-user", "name": name, "api_key_hash": hash, "role": "User", "created_at": 1})
+            };
+            let lines = [user("zoé", "a1"), user("a:b", "b2"), user("mia", "c3")];
+            v2_archive(&out_dir.path().join("bk_v2.ndjson"), "kv", &lines);
+
+            let dst = instance(false).await;
+            let outcome = dst.restore(out_dir.path(), "bk_v2", RestoreMode::FailIfExists, None, true).await.unwrap();
+
+            assert_eq!((outcome.imported, outcome.failed), (1, 2));
+            let refused = |name: &str| (name.to_string(), "name must be 1-50 chars of [a-zA-Z0-9_-]".to_string());
+            assert_eq!(outcome.errors, [refused("zoé"), refused("a:b")]);
+            assert!(dst.auth.get_user_by_name("mia").await.is_some());
+            assert!(dst.auth.get_user_by_name("zoé").await.is_none());
+            assert!(dst.auth.get_user_by_name("a:b").await.is_none());
+            assert_eq!(dst.control.system_store().scan_keys(b"__sys:auth:user:").await.unwrap().len(), 1);
+        })
+    }
+
+    #[test]
+    fn restore_checks_permission_of_an_unknown_user_or_on_an_invalid_domain_name_is_counted_as_failed() {
+        crate::core::engine_runtime::block_on(async {
+            let dst = instance(false).await;
+            let ann = UserRecord {
+                name: "ann".to_string(),
+                api_key_hash: "a1".to_string(),
+                role: crate::auth::UserRole::User,
+                created_at: 1,
+            };
+            dst.control.change_auth(AuthChange::UpsertUser(ann)).await.unwrap();
+
+            let perm = |user: &str, domain: &str, access: &str| {
+                json!({"t": "auth-perm", "username": user, "domain": domain, "access": access})
+            };
+            let lines = [
+                json!({"t": "auth-user", "name": "mia", "api_key_hash": "c3", "role": "User", "created_at": 1}),
+                perm("mia", "domain:json:shop", "Read"),
+                perm("mia", "a.b", "Read"),
+                perm("mia", "json:shop", "Write"),
+                perm("ghost", "shop", "Read"),
+                perm("ghost", "a.b", "Read"),
+                perm("ann", "shop", "Read"),
+            ];
+            let out_dir = tempfile::TempDir::new().unwrap();
+            v2_archive(&out_dir.path().join("bk_v2.ndjson"), "kv", &lines);
+            let outcome = dst.restore(out_dir.path(), "bk_v2", RestoreMode::FailIfExists, None, true).await.unwrap();
+
+            assert_eq!((outcome.imported, outcome.failed), (3, 4));
+            let invalid = |label: &str, name: &str| {
+                let reason = format!(
+                    "400 Bad Request: invalid domain name '{name}': allowed are [a-zA-Z0-9_-], 1 to 50 characters"
+                );
+                (label.to_string(), reason)
+            };
+            let unknown = |label: &str| (label.to_string(), "404 Not Found: user not found".to_string());
+            assert_eq!(
+                outcome.errors,
+                [
+                    invalid("mia:domain:json:shop", "json:shop"),
+                    invalid("mia:a.b", "a.b"),
+                    unknown("ghost:shop"),
+                    unknown("ghost:a.b"),
+                ]
+            );
+            assert_eq!(stored_permissions(&dst).await, ["ann:shop", "mia:json:shop"]);
         })
     }
 

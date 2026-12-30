@@ -644,6 +644,12 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<(), A
 /// remap and format-version checks happen synchronously here; a domain
 /// already existing (`fail_if_exists`) only surfaces asynchronously via
 /// `GET /restores/{id}`.
+/// A restore applies checks of a direct write to the archive. A table beyond
+/// the column, index or table limits or with a primary key or AUTOINCREMENT
+/// column that CREATE TABLE rejects, or an AUTOINCREMENT state out of range,
+/// fails the job. A value over lsm.max_value_size, a user with an invalid
+/// name, a permission of an unknown user and a permission on an invalid
+/// domain name are counted in failed and listed in errors.
 pub async fn restore_backup(
     State(state): State<AppState>,
     Path(id): Path<String>,

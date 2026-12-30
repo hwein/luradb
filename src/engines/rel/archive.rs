@@ -147,9 +147,16 @@ impl RelEngine {
 
     /// Raises the AUTOINCREMENT high-water mark of `table` to `hw`, and at
     /// least to its largest positive primary key, so a later insert never
-    /// hands out a key a row already has. Never lowers it.
+    /// hands out a key a row already has. Never lowers it. Refuses a table
+    /// without AUTOINCREMENT and an `hw` no integer key can reach.
     pub(crate) async fn raise_autoincrement(&self, domain: &str, table: &str, hw: u64) -> Result<(), RelStoreError> {
         let (dom, schema) = self.require_table(domain, table)?;
+        if !schema.columns.iter().any(|c| c.autoincrement) {
+            return Err(RelStoreError::InvalidSchema(format!("table '{}' has no AUTOINCREMENT column", schema.name)));
+        }
+        if hw > i64::MAX as u64 {
+            return Err(RelStoreError::InvalidSchema(format!("AUTOINCREMENT state {hw} exceeds {}", i64::MAX)));
+        }
         let prefix = &dom.system_prefix;
         let pk = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
         let lock = self.table_locks.get(prefix, schema.table_id);

@@ -554,6 +554,7 @@ pub struct ControlPlane {
     directory: RwLock<Arc<Directory>>,
     bus: Arc<GlobalEventBus>,
     system: Arc<LsmStorageEngine>,
+    auth: Arc<AuthCache>,
     shards: Vec<Shard>,
     /// One held round at a time: two whose commands reach the shards in
     /// different orders would each hold one shard and wait for the other.
@@ -583,6 +584,7 @@ impl ControlPlane {
             directory: RwLock::new(Arc::new(Directory::of(&system).await?)),
             bus,
             system,
+            auth: Arc::clone(&auth),
             pings: Mutex::new(vec![None; shards.len()]),
             shards,
             rounds: tokio::sync::Mutex::new(()),
@@ -842,6 +844,10 @@ impl ControlPlane {
 
     pub async fn change_auth(&self, change: AuthChange) -> anyhow::Result<()> {
         self.request(|reply| Command::ChangeAuth { change, reply }).await
+    }
+
+    pub(crate) async fn user_exists(&self, name: &str) -> bool {
+        self.auth.get_user_by_name(name).await.is_some()
     }
 
     /// Publishes one event of an object in `engine` on the global event
@@ -3143,11 +3149,13 @@ mod tests {
     /// A control plane with no worker behind it; the receiver is the worker's end.
     async fn without_worker(dir: &tempfile::TempDir) -> (ControlPlane, mpsc::UnboundedReceiver<Command>) {
         let (commands, inbox) = mpsc::unbounded_channel();
+        let system = system::open(&dir.path().join("sys")).await.unwrap();
         let control = ControlPlane {
             commands,
             directory: RwLock::default(),
             bus: Arc::new(GlobalEventBus::new(16, 16)),
-            system: system::open(&dir.path().join("sys")).await.unwrap(),
+            auth: Arc::new(AuthCache::new(Arc::clone(&system), None)),
+            system,
             shards: Vec::new(),
             rounds: tokio::sync::Mutex::new(()),
             pings: Mutex::default(),

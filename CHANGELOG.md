@@ -17,6 +17,11 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `POST /store-api/json/{domain}/bulk` stores the documents of a request in one step, all or none; a failed request no longer leaves a part of them stored.
 - **BREAKING** API: `POST /store-api/rel/{domain}/tables/from-file` creates the table and its rows in one step, all or none; a failed request no longer leaves a partly filled table.
 - **BREAKING** API: `POST /store-api/rel/{domain}/tables/from-file` no longer rejects a valid row as a duplicate after a failed row with the same primary key.
+- **BREAKING** API: a restore fails at a relational table beyond the column, index or table limits or with a primary key or AUTOINCREMENT column that CREATE TABLE rejects.
+- **BREAKING** API: a restore fails at an AUTOINCREMENT state above 9223372036854775807 or for a table without an AUTOINCREMENT column.
+- **BREAKING** API: a restore counts a key-value value larger than lsm.max_value_size as failed and does not store it.
+- **BREAKING** API: the error of a key-value entry that a restore refuses names the domain.
+- **BREAKING** API: a restore counts a user with an invalid name, a permission of an unknown user and a permission on an invalid domain name as failed and does not store them.
 
 ### Security
 

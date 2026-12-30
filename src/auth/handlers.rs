@@ -157,6 +157,14 @@ pub(crate) fn valid_name(name: &str) -> bool {
     crate::control::domains::is_valid_name(name, MAX_USER_NAME_LENGTH)
 }
 
+pub(crate) const INVALID_USER_NAME: &str = "name must be 1-50 chars of [a-zA-Z0-9_-]";
+
+pub(crate) const USER_NOT_FOUND: &str = "404 Not Found: user not found";
+
+pub(crate) fn bad_request(reason: impl std::fmt::Display) -> String {
+    format!("400 Bad Request: {reason}")
+}
+
 fn err(status: StatusCode, msg: &str) -> Response {
     (status, msg.to_string()).into_response()
 }
@@ -230,7 +238,7 @@ pub async fn create_user(
 ) -> Response {
     let name = body.name.trim().to_string();
     if !valid_name(&name) {
-        return err(StatusCode::BAD_REQUEST, "name must be 1-50 chars of [a-zA-Z0-9_-]");
+        return err(StatusCode::BAD_REQUEST, INVALID_USER_NAME);
     }
 
     if state.cache.get_user_by_name(&name).await.is_some() {
@@ -340,7 +348,7 @@ pub async fn delete_user(
     Path(name): Path<String>,
 ) -> Response {
     if state.cache.get_user_by_name(&name).await.is_none() {
-        return err(StatusCode::NOT_FOUND, "404 Not Found: user not found");
+        return err(StatusCode::NOT_FOUND, USER_NOT_FOUND);
     }
     match state.control.change_auth(AuthChange::RemoveUser(name)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -388,14 +396,14 @@ pub async fn set_permission(
         Err(resp) => return *resp,
     };
     if state.cache.get_user_by_name(&name).await.is_none() {
-        return err(StatusCode::NOT_FOUND, "404 Not Found: user not found");
+        return err(StatusCode::NOT_FOUND, USER_NOT_FOUND);
     }
     let engine = match parse_engine(body.engine.as_deref()) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
     if let Err(e) = state.control.check_name(&body.domain) {
-        return err(StatusCode::BAD_REQUEST, &format!("400 Bad Request: {e}"));
+        return err(StatusCode::BAD_REQUEST, &bad_request(e));
     }
     let active = state.control.directory().get(&body.domain).is_some_and(|entry| entry.state == Lifecycle::Active);
     if !active && !params.allow_missing.unwrap_or(false) {
@@ -473,7 +481,7 @@ pub async fn rotate_key(
     Path(name): Path<String>,
 ) -> Response {
     if state.cache.get_user_by_name(&name).await.is_none() {
-        return err(StatusCode::NOT_FOUND, "404 Not Found: user not found");
+        return err(StatusCode::NOT_FOUND, USER_NOT_FOUND);
     }
     let new_key = generate_api_key();
     let new_hash = hash_api_key(&new_key);
@@ -1109,6 +1117,16 @@ mod tests {
 
             assert_eq!(set_perm(&app, "ghost_user", "dom", Some("kv"), None).await, StatusCode::NOT_FOUND);
             assert_eq!(set_perm(&app, "ghost_user", "dom", None, Some(true)).await, StatusCode::NOT_FOUND);
+        })
+    }
+
+    #[test]
+    fn rotate_key_of_an_unknown_user_answers_404() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _auth_cache, _dir) = make_app(false).await;
+            let uri = "/store-api/auth/users/ghost/rotate-key";
+            let (status, text) = text_of(send(&app, Method::POST, uri, Body::empty()).await).await;
+            assert_eq!((status, text.as_str()), (StatusCode::NOT_FOUND, "404 Not Found: user not found"));
         })
     }
 

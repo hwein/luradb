@@ -474,10 +474,11 @@ impl RelCatalog {
     }
 
     /// Recreates a table from a backup with exactly the given columns and
-    /// indexes under their stored names: no implicit index is added and no
-    /// `REFERENCES` target is resolved, since a source catalog may legally
-    /// hold cycles, dangling targets and renamed implicit indexes. Ids are
-    /// assigned afresh, as in [`Self::create_table`].
+    /// indexes under their stored names, after the limit, key and DEFAULT
+    /// checks of [`Self::create_table`]. No implicit index is added for a
+    /// UNIQUE column and no `REFERENCES` target is resolved, since a source
+    /// catalog may legally hold cycles, dangling targets and renamed implicit
+    /// indexes. Ids are assigned afresh.
     pub async fn restore_table(
         &self,
         domains: &RelDomainRegistry,
@@ -492,6 +493,13 @@ impl RelCatalog {
         if self.entries.read().get(&prefix).is_some_and(|m| m.contains_key(&name)) {
             return Err(RelStoreError::TableAlreadyExists { domain: dom.name.clone(), name });
         }
+        // Before the loop: its duplicate-name check is quadratic.
+        if input.columns.len() > self.limits.max_columns {
+            return Err(RelStoreError::LimitExceeded {
+                which: "max_columns".to_string(),
+                max: self.limits.max_columns,
+            });
+        }
 
         let mut columns: Vec<ColumnDef> = Vec::with_capacity(input.columns.len());
         for (idx, col) in input.columns.iter().enumerate() {
@@ -499,6 +507,7 @@ impl RelCatalog {
             if columns.iter().any(|c| c.name == cname) {
                 return Err(RelStoreError::InvalidSchema(format!("duplicate column '{cname}'")));
             }
+            Self::check_key_rules(&cname, col)?;
             Self::check_default(&cname, col.col_type, &col.default)?;
             columns.push(ColumnDef {
                 name: cname,
@@ -518,6 +527,13 @@ impl RelCatalog {
                 "table '{name}' must have exactly one primary key (has {pk_count})"
             )));
         }
+        if indexes.len() > self.limits.max_indexes_per_table {
+            return Err(RelStoreError::LimitExceeded {
+                which: "max_indexes_per_table".to_string(),
+                max: self.limits.max_indexes_per_table,
+            });
+        }
+        self.check_object_limit(&dom)?;
 
         let last = self.last_allocated_id(&dom.name, &prefix);
         let new_last = (last as u64)
@@ -909,16 +925,7 @@ impl RelCatalog {
         col: &ColumnInput,
     ) -> Result<(ColumnDef, bool), RelStoreError> {
         let cname = normalize_identifier(&col.name)?;
-        if col.primary_key && !matches!(col.col_type, ColumnType::Integer | ColumnType::Text) {
-            return Err(RelStoreError::InvalidSchema(format!(
-                "primary key '{cname}' must be Integer or Text"
-            )));
-        }
-        if col.autoincrement && !(col.primary_key && col.col_type == ColumnType::Integer) {
-            return Err(RelStoreError::InvalidSchema(format!(
-                "AUTOINCREMENT requires an Integer primary key ('{cname}')"
-            )));
-        }
+        Self::check_key_rules(&cname, col)?;
         Self::check_default(&cname, col.col_type, &col.default)?;
         let references =
             self.resolve_references(prefix, domain_name, &cname, col.col_type, &col.references)?;
@@ -937,6 +944,21 @@ impl RelCatalog {
             },
             col.primary_key,
         ))
+    }
+
+    /// PK type and AUTOINCREMENT rules of one column.
+    fn check_key_rules(cname: &str, col: &ColumnInput) -> Result<(), RelStoreError> {
+        if col.primary_key && !matches!(col.col_type, ColumnType::Integer | ColumnType::Text) {
+            return Err(RelStoreError::InvalidSchema(format!(
+                "primary key '{cname}' must be Integer or Text"
+            )));
+        }
+        if col.autoincrement && !(col.primary_key && col.col_type == ColumnType::Integer) {
+            return Err(RelStoreError::InvalidSchema(format!(
+                "AUTOINCREMENT requires an Integer primary key ('{cname}')"
+            )));
+        }
+        Ok(())
     }
 
     /// Checks a `DEFAULT` clause against its column's type — shared by
@@ -2575,6 +2597,113 @@ mod tests {
             c.drop_index(&d, "default", "extra").await.unwrap();
             let err = c.drop_index(&d, "default", &implicit).await.unwrap_err();
             assert!(matches!(err, RelStoreError::InvalidSchema(_)), "implicit index stays protected: {err}");
+        })
+    }
+
+    fn assert_limit(err: RelStoreError, which: &str, max: usize) {
+        match err {
+            RelStoreError::LimitExceeded { which: w, max: m } => assert_eq!((w.as_str(), m), (which, max)),
+            other => panic!("expected LimitExceeded {which}, got {other}"),
+        }
+    }
+
+    fn assert_absent(c: &RelCatalog, d: &RelDomainRegistry, name: &str) {
+        let err = c.get(d, "default", name).unwrap_err();
+        assert!(matches!(err, RelStoreError::ObjectNotFound { .. }), "{err}");
+    }
+
+    fn index(name: &str, column: &str) -> IndexInput {
+        IndexInput { name: name.to_string(), column: column.to_string(), unique: false }
+    }
+
+    #[test]
+    fn restore_checks_table_with_columns_at_the_limit_passes_and_one_more_is_refused() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog_with(CatalogLimits { max_columns: 3, ..default_limits() }).await;
+            let at = table("at", vec![pk_int("id"), col("a"), col("b")]);
+            let schema = c.restore_table(&d, "default", at, vec![]).await.unwrap();
+            assert_eq!(schema.columns.iter().map(|c| c.col_id).collect::<Vec<_>>(), [1, 2, 3]);
+            assert_eq!(schema.next_col_id, 4);
+
+            let over = table("over", vec![pk_int("id"), col("a"), col("b"), col("c")]);
+            let err = c.restore_table(&d, "default", over, vec![]).await.unwrap_err();
+            assert_limit(err, "max_columns", 3);
+            assert_absent(&c, &d, "over");
+
+            let twice = table("twice", vec![pk_int("id"), col("a"), col("b"), col("b")]);
+            let err = c.restore_table(&d, "default", twice, vec![]).await.unwrap_err();
+            assert_limit(err, "max_columns", 3);
+            assert_absent(&c, &d, "twice");
+        })
+    }
+
+    #[test]
+    fn restore_checks_table_with_indexes_at_the_limit_passes_and_one_more_is_refused() {
+        crate::core::engine_runtime::block_on(async {
+            let limits = CatalogLimits { max_indexes_per_table: 1, ..default_limits() };
+            let (_e, d, c, _dir) = make_catalog_with(limits).await;
+            let columns = || vec![pk_int("id"), col("a"), col("b")];
+            let at = c.restore_table(&d, "default", table("at", columns()), vec![index("at_a", "a")]).await.unwrap();
+            assert_eq!(at.indexes.len(), 1);
+
+            let two = vec![index("over_a", "a"), index("over_b", "b")];
+            let err = c.restore_table(&d, "default", table("over", columns()), two).await.unwrap_err();
+            assert_limit(err, "max_indexes_per_table", 1);
+            assert_absent(&c, &d, "over");
+        })
+    }
+
+    #[test]
+    fn restore_checks_table_beyond_the_table_limit_is_refused_and_views_count() {
+        crate::core::engine_runtime::block_on(async {
+            let limits = CatalogLimits { max_tables_per_domain: 2, ..default_limits() };
+            let (_e, d, c, _dir) = make_catalog_with(limits).await;
+            let one = |name: &str| table(name, vec![pk_int("id")]);
+            c.restore_table(&d, "default", one("a"), vec![]).await.unwrap();
+            c.create_view(&d, "default", "v", "SELECT id FROM a").await.unwrap();
+
+            let err = c.restore_table(&d, "default", one("b"), vec![]).await.unwrap_err();
+            assert_limit(err, "max_tables_per_domain", 2);
+            assert_absent(&c, &d, "b");
+
+            c.drop_object(&d, "default", "v").await.unwrap();
+            c.restore_table(&d, "default", one("b"), vec![]).await.unwrap();
+        })
+    }
+
+    #[test]
+    fn restore_checks_table_key_rules_match_create_table() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            let autoincrement = |mut column: ColumnInput| {
+                column.autoincrement = true;
+                column
+            };
+            let mut real_key = ColumnInput::new("id", ColumnType::Real);
+            real_key.primary_key = true;
+            let refused = [
+                (vec![real_key], "invalid schema: primary key 'id' must be Integer or Text"),
+                (
+                    vec![autoincrement(pk_text("id"))],
+                    "invalid schema: AUTOINCREMENT requires an Integer primary key ('id')",
+                ),
+                (
+                    vec![pk_int("id"), autoincrement(col("n"))],
+                    "invalid schema: AUTOINCREMENT requires an Integer primary key ('n')",
+                ),
+            ];
+            for (columns, text) in refused {
+                let restored = c.restore_table(&d, "default", table("t", columns.clone()), vec![]).await;
+                let created = c.create_table(&d, "default", table("t", columns)).await;
+                assert_eq!(restored.unwrap_err().to_string(), text);
+                assert_eq!(created.unwrap_err().to_string(), text);
+                assert_absent(&c, &d, "t");
+            }
+
+            c.restore_table(&d, "default", table("text_key", vec![pk_text("id")]), vec![]).await.unwrap();
+            let counting = table("counting", vec![autoincrement(pk_int("id"))]);
+            let schema = c.restore_table(&d, "default", counting, vec![]).await.unwrap();
+            assert!(schema.columns[0].autoincrement);
         })
     }
 }

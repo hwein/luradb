@@ -142,6 +142,7 @@ max_key_length = 512
 # Largest value in bytes; larger writes are rejected.
 # A value written over REST arrives in one request body of at most
 # 2097152 bytes (2 MiB); a higher limit has no effect there.
+# A restore counts a larger key-value value as failed and skips it.
 max_value_size = 524288
 # How often, in milliseconds, the flush loop checks for a full MemTable. At least 1.
 flush_check_interval_ms = 100
@@ -260,6 +261,7 @@ vlog_path = "luradb_rel.vlog"
 sstable_dir = "luradb_rel_sstables"
 # Most tables per relational domain.
 # Catalog entries are held in memory.
+# A restore fails at the first table or view beyond it.
 max_tables_per_domain = 256
 # Largest encoded row in bytes; the storage accepts values up to this or
 # 512 KiB, whichever is larger.

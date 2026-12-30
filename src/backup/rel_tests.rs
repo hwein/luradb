@@ -6,7 +6,7 @@ use super::restore::{run_restore, RestoreMode, RestoreOutcome, RestoreParams};
 use super::writer::{resolve_scope, run_backup, BackupParams};
 use super::{BackupError, BackupManager, BackupScope, RestoreState};
 use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelStoreConfig};
-use crate::control::{slots, testing, ControlPlane, Lifecycle, ShardOwners};
+use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
 use crate::core::wal::WriteAheadLog;
 use crate::engines::json::{JsonDomainPurger, JsonEngine};
 use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
@@ -14,7 +14,7 @@ use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine};
 use crate::engines::lsm::rate_limiter::DomainQuota;
 use crate::engines::lsm::reader::GetResult;
 use crate::engines::rel::{
-    CrossEngineResolver, ExecOutcome, FileFormat, LinkAuth, RelDomainPurger, RelEngine,
+    CatalogEntry, CrossEngineResolver, ExecOutcome, FileFormat, LinkAuth, RelDomainPurger, RelEngine,
     ScalarValue, SqlOutcome,
 };
 use crate::engines::StorageEngine;
@@ -810,6 +810,106 @@ fn a_refused_relational_row_fails_the_restore_job() {
         assert_eq!(status.state, RestoreState::Failed);
         let (_, message) = status.errors.last().unwrap();
         assert!(message.contains("'f'") && message.contains("'t'"), "{message}");
+    })
+}
+
+/// The lines of an archive without its checksum, each passed through `edit`.
+fn edited_body(path: &Path, edit: impl Fn(&mut Value)) -> Vec<String> {
+    archive_lines(path)
+        .into_iter()
+        .filter(|line| line["t"] != "checksum")
+        .map(|mut line| {
+            edit(&mut line);
+            line.to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn restore_checks_archive_with_a_refused_table_fails_the_job_naming_domain_and_table() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", &[]).await;
+        src.sql("f", "INSERT INTO t VALUES (1, 2)", &[]).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = src.backup(dir.path(), "bk_bad_table", BackupScope::RelDomain("f".to_string())).await;
+        let body = edited_body(&path, |line| {
+            if line["t"] == "rel-table" {
+                line["columns"][0]["type"] = json!("REAL");
+            }
+        });
+        reseal(&path, &body);
+
+        let dst = server(1, false, true).await;
+        let config = BackupConfig { enabled: true, dir: dir.path().to_string_lossy().into_owned(), schedule: Vec::new() };
+        let manager = BackupManager::new(&config, Arc::clone(&dst.control)).unwrap();
+        let (id, job) = manager.start_restore("bk_bad_table", RestoreMode::FailIfExists, None, false).await.unwrap();
+        compio::time::timeout(Duration::from_secs(10), job).await.expect("the job never ends").unwrap();
+
+        let status = manager.get_restore_status(&id).unwrap();
+        assert_eq!(status.state, RestoreState::Failed);
+        assert_eq!((status.imported, status.skipped, status.failed), (0, 0, 0));
+        let reason = "relational domain 'f', table 't': invalid schema: primary key 'id' must be Integer or Text";
+        assert_eq!(status.errors, [("_restore_".to_string(), reason.to_string())]);
+        assert!(dst.catalog("f").is_empty());
+        assert!(dst.control.directory().get("f").is_some());
+    })
+}
+
+#[test]
+fn restore_checks_seq_out_of_range_or_without_autoincrement_fails_the_restore_and_keeps_the_state() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER)", &[]).await;
+        src.sql("f", "CREATE TABLE u (id INTEGER PRIMARY KEY, v INTEGER)", &[]).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = src.backup(dir.path(), "bk_seq", BackupScope::RelDomain("f".to_string())).await;
+        let with_hw = |id: &str, hw: u64| {
+            let body = edited_body(&path, |line| {
+                if line["t"] == "rel-seq" {
+                    line["hw"] = json!(hw);
+                }
+            });
+            reseal(&dir.path().join(format!("{id}.ndjson")), &body);
+        };
+        let max = i64::MAX as u64;
+
+        with_hw("bk_over", max + 1);
+        let dst = server(1, false, true).await;
+        let err = dst.restore(dir.path(), "bk_over", RestoreMode::FailIfExists, None).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "relational domain 'f', table 't': invalid schema: AUTOINCREMENT state 9223372036854775808 exceeds \
+             9223372036854775807"
+        );
+        let insert = dst.sql("f", "INSERT INTO t (v) VALUES (7)", &[]).await;
+        assert_eq!(last_pk(insert), Some(ScalarValue::Integer(1)));
+
+        with_hw("bk_max", max);
+        let dst = server(1, false, true).await;
+        dst.restore(dir.path(), "bk_max", RestoreMode::FailIfExists, None).await.unwrap();
+        let again = dst.backup(dir.path(), "bk_again", BackupScope::RelDomain("f".to_string())).await;
+        let seq = archive_lines(&again).into_iter().find(|line| line["t"] == "rel-seq").unwrap();
+        assert_eq!((seq["table"].as_str(), seq["hw"].as_u64()), (Some("t"), Some(max)));
+
+        let mut body = edited_body(&path, |_| {});
+        body.push(json!({"t": "rel-seq", "domain": "f", "table": "u", "hw": 5}).to_string());
+        reseal(&dir.path().join("bk_extra.ndjson"), &body);
+        let dst = server(1, false, true).await;
+        let err = dst.restore(dir.path(), "bk_extra", RestoreMode::FailIfExists, None).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "relational domain 'f', table 'u': invalid schema: table 'u' has no AUTOINCREMENT column"
+        );
+        let u = match dst.rel("f").get_object("f", "u").unwrap() {
+            CatalogEntry::Table(u) => u,
+            other => panic!("expected a table, got {other:?}"),
+        };
+        let cut = dst.control.consistent_cut(Engine::Rel).await.unwrap();
+        let snapshot = cut.read_of(dst.control.shard_of("f"));
+        assert_eq!(dst.rel("f").autoincrement_hw_at("f", u.table_id, snapshot).await.unwrap(), 0);
     })
 }
 

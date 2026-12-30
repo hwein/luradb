@@ -131,7 +131,7 @@ fn create_request(body: Result<Json<serde_json::Value>, JsonRejection>) -> Resul
     responses(
         (status = 201, description = "Domain created in every engine", body = DomainResponse),
         (status = 400, description = "Invalid domain name, unusable body, or `require_conditional_writes` not an object", body = String, content_type = "text/plain"),
-        (status = 409, description = "Domain exists, also while it is being deleted", body = String, content_type = "text/plain"),
+        (status = 409, description = "Domain exists, also while it is being deleted, or its name maps to the internal domain prefix of another domain or of the configured default domain",body = String, content_type = "text/plain"),
         (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 500, description = "An engine could not create its part; the domain is deleted again", body = String, content_type = "text/plain"),
     ),

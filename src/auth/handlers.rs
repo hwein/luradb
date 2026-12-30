@@ -1478,6 +1478,24 @@ mod tests {
         })
     }
 
+    #[test]
+    fn prefix_collision_rest_answers_409_and_names_the_other_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = crate::control::testing::names_sharing_a_prefix();
+            let (app, _cache, _json, _rel, _dir) = make_app_with_engines(false, true, true).await;
+            create_domain(&app, a).await;
+            let body = Body::from(serde_json::json!({ "name": b }).to_string());
+            assert_eq!(
+                text_of(send(&app, Method::POST, "/store-api/domains", body).await).await,
+                (StatusCode::CONFLICT, format!("409 Conflict: {}", crate::control::testing::collision_text(b, a)))
+            );
+            for (name, status) in [(b, StatusCode::NOT_FOUND), (a, StatusCode::OK)] {
+                let resp = send(&app, Method::GET, &format!("/store-api/domains/{name}"), Body::empty()).await;
+                assert_eq!(resp.status(), status, "{name}");
+            }
+        })
+    }
+
     /// `listing_fixture` with a key `k`, a document `d` and a table `t` in
     /// the domain `a`.
     async fn data_fixture() -> (axum::Router, Arc<AuthCache>, tempfile::TempDir) {

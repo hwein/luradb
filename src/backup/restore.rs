@@ -1022,6 +1022,30 @@ mod tests {
         })
     }
 
+    #[test]
+    fn prefix_collision_restore_fails_and_leaves_the_other_domain_untouched() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = testing::names_sharing_a_prefix();
+            let src = instance(false).await;
+            src.create(a).await;
+            src.store(a).await.put(b"k", b"archived").await.unwrap();
+            let out_dir = tempfile::TempDir::new().unwrap();
+            src.backup(out_dir.path(), "bk_prefix", BackupScope::KvDomain(a.to_string()), false).await;
+
+            let dst = instance(false).await;
+            dst.create(b).await;
+            dst.store(b).await.put(b"b", b"kept").await.unwrap();
+            let refused =
+                dst.restore(out_dir.path(), "bk_prefix", RestoreMode::FailIfExists, None, false).await.unwrap_err();
+            assert_eq!(refused.to_string(), testing::collision_text(a, b));
+
+            assert!(dst.control.directory().get(a).is_none());
+            let store = dst.store(b).await;
+            assert_eq!(store.get(b"b").await.unwrap(), GetResult::Present(b"kept".to_vec()));
+            assert_eq!(store.get(b"k").await.unwrap(), GetResult::Absent);
+        })
+    }
+
     // 2. Roundtrip: json:<domain> export -> restore -> documents and index
     //    definitions survive, and search over the restored index works.
     #[test]

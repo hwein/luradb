@@ -25,6 +25,8 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `POST /store-api/auth/users` answers 400 to a name with leading or trailing whitespace instead of creating the user under the trimmed name.
 - **BREAKING** API: `POST /store-api/auth/users/{name}/permissions` accepts `access` in lowercase only; another spelling such as `READ` is refused.
 - **BREAKING** API: `DELETE /store-api/auth/users/{name}/permissions/{domain}` answers 400 to a domain name with characters outside [a-zA-Z0-9_-]; before, it answered 404 or revoked a different permission.
+- **BREAKING** API: `POST /store-api/domains` answers 409 to a name that maps to the internal domain prefix of another domain or of domains.default_domain.
+- **BREAKING** Startup rejects a domains.default_domain that maps to the internal domain prefix of an existing domain.
 
 ### Security
 

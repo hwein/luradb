@@ -73,7 +73,7 @@ impl From<DomainError> for ApiError {
         }
         let (status, prefix) = match &e {
             DomainError::InvalidName { .. } => (StatusCode::BAD_REQUEST, "400 Bad Request"),
-            DomainError::Exists(_) => (StatusCode::CONFLICT, "409 Conflict"),
+            DomainError::Exists(_) | DomainError::Collides { .. } => (StatusCode::CONFLICT, "409 Conflict"),
             DomainError::Deleting(_) => (StatusCode::GONE, "410 Gone"),
             DomainError::NotFound(_) => (StatusCode::NOT_FOUND, "404 Not Found"),
             DomainError::Failed(_) => (StatusCode::INTERNAL_SERVER_ERROR, "500 Internal Server Error"),

@@ -1271,6 +1271,47 @@ mod tests {
         assert!(dir.path().join("sstables").exists(), "the engines booted before the failure");
     }
 
+    // A default domain on the prefix of an existing domain stops the start,
+    // which creates nothing and leaves the data directory free; with another
+    // name the next start serves the domain as before.
+    #[test]
+    fn prefix_collision_start_is_refused_until_another_default_domain_is_set() {
+        let [a, b] = crate::control::testing::names_sharing_a_prefix();
+        let dir = tempfile::TempDir::new().unwrap();
+        let start = |default_domain: &str| {
+            let mut cfg = test_config(dir.path());
+            (cfg.json.enabled, cfg.rel.enabled) = (true, true);
+            cfg.domains.default_domain = default_domain.to_string();
+            Server::start(Arc::new(cfg), &dir.path().join("luradb.toml"))
+        };
+        let client = tokio::runtime::Runtime::new().unwrap();
+        let key = format!("/store-api/kv/{a}/keys/k");
+
+        let server = start(a).unwrap();
+        let addr = server.http_addr.expect("HTTP listener enabled");
+        then_shutdown(server, || {
+            assert_eq!(client.block_on(request(addr, &with_body("PUT", &key, "clé"))).0, 200);
+        });
+
+        let err = start(b).map(|server| server.shutdown().unwrap()).expect_err("the start must fail");
+        let text = format!(
+            "invalid config: domains.default_domain ('{b}') maps to the same internal domain prefix as the domain '{a}'; set another name"
+        );
+        assert!(format!("{err:#}").contains(&text), "{err:#}");
+
+        let server = start("main").unwrap();
+        let addr = server.http_addr.expect("HTTP listener enabled");
+        then_shutdown(server, || {
+            client.block_on(async {
+                let (status, body) = request(addr, &get("/store-api/domains")).await;
+                assert_eq!(status, 200);
+                let names: Vec<Value> = serde_json::from_slice::<Vec<Value>>(&body).unwrap().iter().map(|d| d["name"].clone()).collect();
+                assert_eq!(names, [json!(a), json!("main")]);
+                assert_eq!(request(addr, &get(&key)).await, (200, "clé".as_bytes().to_vec()));
+            })
+        });
+    }
+
     /// The key-value engine on `cfg`'s paths, as a server opens it: those of
     /// `shard`, or with `None` those of a data directory without shards; and
     /// the hub that writes its log once a server made that a directory of

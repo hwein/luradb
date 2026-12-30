@@ -171,6 +171,11 @@ pub enum DomainError {
     Exists(String),
     #[error("domain '{0}' is being deleted")]
     Deleting(String),
+    #[error(
+        "domain name '{name}' maps to the same internal domain prefix as '{other}', an existing domain or the \
+         configured default domain; choose another name"
+    )]
+    Collides { name: String, other: String },
     #[error("domain '{0}' not found")]
     NotFound(String),
     /// A step in the system store or an engine failed.
@@ -562,20 +567,20 @@ pub struct ControlPlane {
     /// The last ping sent to each data shard, by shard index.
     pings: Mutex<Vec<Option<Shared<BoxFuture<'static, bool>>>>>,
     resources: resources::Resources,
-    max_name_length: usize,
+    rules: DomainRules,
 }
 
 impl ControlPlane {
     /// Reads the domain records into the directory, attaches itself to the
     /// engines of every shard — before any purger runs, so none finishes a
     /// deletion behind its back — and starts the worker on the current
-    /// runtime. Domain names are valid up to `max_name_length`.
+    /// runtime. Domain names follow `rules`.
     pub async fn start(
         owners: Owners,
         system: Arc<LsmStorageEngine>,
         bus: Arc<GlobalEventBus>,
         resources: resources::Resources,
-        max_name_length: usize,
+        rules: DomainRules,
     ) -> anyhow::Result<Arc<Self>> {
         let Owners { shards, auth } = owners;
         let (commands, inbox) = mpsc::unbounded_channel();
@@ -589,7 +594,7 @@ impl ControlPlane {
             shards,
             rounds: tokio::sync::Mutex::new(()),
             resources,
-            max_name_length,
+            rules,
         });
         for Shard { owners, .. } in &control.shards {
             owners.kv.attach_control_plane(Arc::clone(&control));
@@ -794,15 +799,15 @@ impl ControlPlane {
 
     /// The longest valid domain name.
     pub fn max_name_length(&self) -> usize {
-        self.max_name_length
+        self.rules.max_name_length
     }
 
     /// Fails unless `name` is a valid domain name.
     pub fn check_name(&self, name: &str) -> Result<(), DomainError> {
-        if domains::is_valid_name(name, self.max_name_length) {
+        if domains::is_valid_name(name, self.rules.max_name_length) {
             Ok(())
         } else {
-            Err(DomainError::InvalidName { name: name.to_string(), max: self.max_name_length })
+            Err(DomainError::InvalidName { name: name.to_string(), max: self.rules.max_name_length })
         }
     }
 
@@ -949,6 +954,23 @@ impl Worker {
         Ok(())
     }
 
+    /// Fails when a domain in any state has `name` or its internal prefix, or
+    /// the configured default domain, which the next start creates if it is
+    /// missing, has that prefix.
+    fn check_free(&self, name: &str) -> Result<(), DomainError> {
+        let directory = self.control.directory();
+        match directory.get(name) {
+            Some(entry) if entry.state == Lifecycle::Deleting => return Err(DomainError::Deleting(name.to_string())),
+            Some(_) => return Err(DomainError::Exists(name.to_string())),
+            None => {}
+        }
+        let taken = directory.domains().map(|entry| entry.name.as_str());
+        match domains::sharing_prefix(taken.chain([self.control.rules.default_domain.as_str()]), name) {
+            Some(other) => Err(DomainError::Collides { name: name.to_string(), other: other.to_string() }),
+            None => Ok(()),
+        }
+    }
+
     /// The domain record first, then its part in each enabled engine; a
     /// failed part deletes what was created, without an event.
     async fn create_domain(
@@ -957,11 +979,7 @@ impl Worker {
         require_conditional_writes: ConditionalWrites,
     ) -> Result<DomainEntry, DomainError> {
         self.control.check_name(name)?;
-        match self.control.directory().get(name) {
-            Some(entry) if entry.state == Lifecycle::Deleting => return Err(DomainError::Deleting(name.to_string())),
-            Some(_) => return Err(DomainError::Exists(name.to_string())),
-            None => {}
-        }
+        self.check_free(name)?;
         let owners = &self.control.owner(name).owners;
         let mut record = DomainRecord::new(crate::engines::lsm::domain::now_secs(), require_conditional_writes);
         domains::put(&self.control.system, name, &record).await.map_err(DomainError::Failed)?;
@@ -1127,24 +1145,41 @@ pub(crate) mod testing {
                 Shard { owners, commands }
             })
             .collect();
-        start_over(dir, shards, bus).await
+        start_over(dir, shards, bus, DomainRules::default()).await
+    }
+
+    /// Two valid domain names with the same internal domain prefix.
+    pub(crate) fn names_sharing_a_prefix() -> [&'static str; 2] {
+        use crate::engines::lsm::domain::fnv64;
+        let [a, b] = ["NTSE04pvvYj", "7dixCZiBfbc"];
+        assert_eq!(fnv64(a.as_bytes()), fnv64(b.as_bytes()));
+        assert_ne!(a, b);
+        [a, b]
+    }
+
+    /// The text that refuses the create of `name` because of `other`.
+    pub(crate) fn collision_text(name: &str, other: &str) -> String {
+        format!(
+            "domain name '{name}' maps to the same internal domain prefix as '{other}', an existing domain or the \
+             configured default domain; choose another name"
+        )
     }
 
     /// A control plane over `shards` as they are, with a system store of its
     /// own under `dir/sys` and an auth cache on it, after the reconciliation
-    /// a start runs.
+    /// a start under `rules` runs.
     pub(super) async fn start_over(
         dir: &Path,
         shards: Vec<Shard>,
         bus: Arc<GlobalEventBus>,
+        rules: DomainRules,
     ) -> (Arc<ControlPlane>, Arc<AuthCache>) {
         let system = system::open(&dir.join("sys")).await.unwrap();
-        let rules = DomainRules::default();
         let owners: Vec<_> = shards.iter().map(|shard| shard.owners.clone()).collect();
         domains::reconcile(&system, &owners, &rules).await.unwrap();
         let auth = Arc::new(AuthCache::new(Arc::clone(&system), None));
         let owners = Owners { shards, auth: Arc::clone(&auth) };
-        (ControlPlane::start(owners, system, bus, Default::default(), rules.max_name_length).await.unwrap(), auth)
+        (ControlPlane::start(owners, system, bus, Default::default(), rules).await.unwrap(), auth)
     }
 
     /// A key-value domain registry on an engine of its own under `dir/kv`.
@@ -1248,14 +1283,19 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            let (f, serving) = Self::serving().await;
+            Self::with_rules(DomainRules::default()).await
+        }
+
+        /// A fixture started under `rules`.
+        async fn with_rules(rules: DomainRules) -> Self {
+            let (f, serving) = Self::serving(rules).await;
             serving.detach();
             f
         }
 
         /// A fixture whose data shard serves its commands in the task returned
         /// beside it.
-        async fn serving() -> (Self, compio::runtime::JoinHandle<Option<DrainReply>>) {
+        async fn serving(rules: DomainRules) -> (Self, compio::runtime::JoinHandle<Option<DrainReply>>) {
             let dir = tempfile::TempDir::new().unwrap();
             let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
             let metrics = crate::metrics::MetricsStore::new(crate::metrics::MetricsConfig::default());
@@ -1280,7 +1320,7 @@ mod tests {
             let owners = ShardOwners { kv: Arc::clone(&kv), json: Some(Arc::clone(&json)), rel: Some(Arc::clone(&rel)) };
             let (commands, inbox) = mpsc::unbounded_channel();
             let serving = compio::runtime::spawn(serve_shard(owners.clone(), inbox));
-            let (control, auth) = testing::start_over(dir.path(), vec![Shard { owners, commands }], bus).await;
+            let (control, auth) = testing::start_over(dir.path(), vec![Shard { owners, commands }], bus, rules).await;
             (Self { kv, json, rel, auth, control, events, _dir: dir }, serving)
         }
 
@@ -1707,7 +1747,7 @@ mod tests {
     #[test]
     fn a_drain_waits_for_a_delete_in_progress() {
         crate::core::engine_runtime::block_on(async {
-            let (mut f, serving) = Fixture::serving().await;
+            let (mut f, serving) = Fixture::serving(DomainRules::default()).await;
             f.control.create_domain("doomed", Default::default()).await.unwrap();
             assert_eq!(f.next_event(), (None, "domain_created", "doomed".to_string()));
             let guard = f.rel.write_guard_for_test().await;
@@ -1753,6 +1793,89 @@ mod tests {
             for result in results.into_iter().filter_map(Result::err) {
                 assert!(matches!(result, DomainError::Deleting(_)), "got: {result:?}");
             }
+        })
+    }
+
+    fn assert_collides<T: std::fmt::Debug>(result: Result<T, DomainError>, name: &str, other: &str) {
+        let refused = result.unwrap_err();
+        assert!(matches!(&refused, DomainError::Collides { name: n, other: o } if n == name && o == other), "{refused:?}");
+        assert_eq!(refused.to_string(), testing::collision_text(name, other));
+    }
+
+    #[test]
+    fn prefix_collision_create_is_refused_and_leaves_the_first_domain_untouched() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = testing::names_sharing_a_prefix();
+            let mut f = Fixture::new().await;
+            f.control.create_domain(a, Default::default()).await.unwrap();
+            f.kv.store(a).await.unwrap().put(b"k", b"v").await.unwrap();
+            f.json.put_document(a, "d", json!({"n": 1})).await.unwrap();
+            f.rel.execute(a, "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await.unwrap();
+            f.rel.execute(a, "INSERT INTO t VALUES (1)", &[]).await.unwrap();
+            while f.events.try_recv().is_ok() {}
+
+            assert_collides(f.control.create_domain(b, Default::default()).await, b, a);
+            assert_eq!((f.state(b), f.record(b).await, f.parts(b)), (None, None, [None; 3]));
+            assert!(f.events.try_recv().is_err(), "no event for a refused create");
+
+            f.purge_all().await;
+            assert_eq!(f.kv.store(a).await.unwrap().get(b"k").await.unwrap(), GetResult::Present(b"v".to_vec()));
+            assert_eq!(f.json.get_document(a, "d").await.unwrap().unwrap().content, json!({"n": 1}));
+            match f.rel.execute(a, "SELECT id FROM t", &[]).await.unwrap() {
+                crate::engines::rel::ExecOutcome::Select(selected) => assert_eq!(selected.rows.len(), 1),
+                other => panic!("expected SELECT, got {other:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn prefix_collision_create_is_refused_while_the_other_domain_is_deleting() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = testing::names_sharing_a_prefix();
+            let f = Fixture::new().await;
+            f.control.create_domain(a, Default::default()).await.unwrap();
+            f.control.delete_domain(a).await.unwrap();
+            assert_eq!(f.state(a), Some(Lifecycle::Deleting));
+            assert_collides(f.control.create_domain(b, Default::default()).await, b, a);
+
+            f.purge_all().await;
+            assert_eq!(f.state(a), None);
+            f.control.create_domain(b, Default::default()).await.unwrap();
+            assert_eq!(f.parts(b), [Some(Lifecycle::Active); 3]);
+            assert_collides(f.control.create_domain(a, Default::default()).await, a, b);
+        })
+    }
+
+    // All four commands are queued before the worker runs the first one.
+    #[test]
+    fn prefix_collision_create_of_both_names_at_once_has_one_winner() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = testing::names_sharing_a_prefix();
+            let f = Fixture::new().await;
+            let creates = [a, b, a, b].map(|name| f.control.create_domain(name, Default::default()));
+            let created = futures::future::join_all(creates).await;
+            let [first, second, third, fourth] = <[_; 4]>::try_from(created).unwrap();
+            assert_eq!(first.unwrap().name, a);
+            assert_collides(second, b, a);
+            assert!(matches!(third, Err(DomainError::Exists(_))), "{third:?}");
+            assert_collides(fourth, b, a);
+        })
+    }
+
+    // The next start creates a missing default domain again, so its prefix
+    // stays reserved; its own name stays free.
+    #[test]
+    fn prefix_collision_create_is_refused_for_the_configured_default_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = testing::names_sharing_a_prefix();
+            let f = Fixture::with_rules(DomainRules { default_domain: a.to_string(), ..Default::default() }).await;
+            f.control.delete_domain(a).await.unwrap();
+            f.purge_all().await;
+            assert_eq!(f.state(a), None);
+
+            assert_collides(f.control.create_domain(b, Default::default()).await, b, a);
+            assert_eq!(f.record(b).await, None);
+            f.control.create_domain(a, Default::default()).await.unwrap();
         })
     }
 
@@ -1838,6 +1961,10 @@ mod tests {
             (DomainError::Exists("shop".to_string()), "domain 'shop' already exists"),
             (DomainError::NotFound("ghost".to_string()), "domain 'ghost' not found"),
             (DomainError::Deleting("doomed".to_string()), "domain 'doomed' is being deleted"),
+            (
+                DomainError::Collides { name: "new".to_string(), other: "old".to_string() },
+                "domain name 'new' maps to the same internal domain prefix as 'old', an existing domain or the configured default domain; choose another name",
+            ),
             (DomainError::Failed(anyhow::anyhow!("disk gone")), "disk gone"),
             (DomainError::Stopped, "the control plane is not running"),
         ];
@@ -2096,7 +2223,7 @@ mod tests {
                 shards.push(Shard { owners, commands: relay });
             }
             let bus = Arc::new(GlobalEventBus::new(64, 64));
-            let (control, _) = testing::start_over(dir.path(), shards, bus).await;
+            let (control, _) = testing::start_over(dir.path(), shards, bus, DomainRules::default()).await;
             Self {
                 control,
                 engines,
@@ -3160,7 +3287,7 @@ mod tests {
             rounds: tokio::sync::Mutex::new(()),
             pings: Mutex::default(),
             resources: Default::default(),
-            max_name_length: 50,
+            rules: Default::default(),
         };
         (control, inbox)
     }

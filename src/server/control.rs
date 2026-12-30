@@ -518,8 +518,7 @@ async fn prepare_control(
         .map(|(owners, thread)| Shard { owners: owners.clone(), commands: thread.commands.clone() })
         .collect();
     let owners_auth = Owners { shards, auth: Arc::clone(&auth_cache) };
-    let control =
-        ControlPlane::start(owners_auth, Arc::clone(system_store), event_bus, resources, rules.max_name_length).await?;
+    let control = ControlPlane::start(owners_auth, Arc::clone(system_store), event_bus, resources, rules).await?;
 
     let loops = spawn_loops(config);
     let backup_manager = init_backup(config, &control, &loops);

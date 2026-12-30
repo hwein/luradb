@@ -195,7 +195,8 @@ max_name_length = 50
 # Longest key a client may use in the key-value engine, in bytes.
 max_user_key_length = 256
 # Domain created in every engine at a start if it is missing. Must be a valid
-# domain name, else the start is refused.
+# domain name that shares its internal domain prefix with no existing domain,
+# else the start is refused. No other domain can be created on its prefix.
 default_domain = "default"
 # Keys removed per step while a deleted domain is purged in the background.
 purger_batch_size = 100

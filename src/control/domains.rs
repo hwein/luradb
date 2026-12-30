@@ -4,6 +4,7 @@
 //! records.
 
 use super::{slots, Engine, EngineRecord, Lifecycle, ShardOwners};
+use crate::engines::lsm::domain::fnv64;
 use crate::engines::lsm::engine::{BatchOp, LsmEngineConfig, LsmStorageEngine};
 use crate::engines::StorageEngine;
 use serde::{Deserialize, Serialize};
@@ -127,6 +128,13 @@ pub fn is_valid_name(name: &str, max: usize) -> bool {
     (1..=max).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// The first of `names` other than `name` that has its internal domain
+/// prefix: two such domains would share their data in every engine.
+pub(crate) fn sharing_prefix<'a>(names: impl IntoIterator<Item = &'a str>, name: &str) -> Option<&'a str> {
+    let hash = fnv64(name.as_bytes());
+    names.into_iter().find(|other| *other != name && fnv64(other.as_bytes()) == hash)
+}
+
 /// What one reconciliation changed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Reconciled {
@@ -149,7 +157,8 @@ impl Reconciled {
 /// records, before the shards serve and before any event can go out:
 /// engine records without a domain record get one, an engine that must
 /// purge is marked for its purger, a missing engine record is created, and
-/// the default domain is created when it has no record.
+/// the default domain is created when it has no record. Fails when another
+/// domain has the internal prefix of the default domain to create.
 pub(crate) async fn reconcile(
     system: &LsmStorageEngine,
     shards: &[ShardOwners],
@@ -222,6 +231,12 @@ pub(crate) async fn reconcile(
 
     if !records.contains_key(&rules.default_domain) {
         let name = &rules.default_domain;
+        if let Some(other) = sharing_prefix(records.keys().map(String::as_str), name) {
+            anyhow::bail!(
+                "invalid config: domains.default_domain ('{name}') maps to the same internal domain prefix as the \
+                 domain '{other}'; set another name"
+            );
+        }
         let owners = owner(name);
         let record = DomainRecord::new(crate::engines::lsm::domain::now_secs(), ConditionalWrites::default());
         put(system, name, &record).await?;
@@ -302,7 +317,7 @@ mod tests {
         let events = bus.subscribe();
         let auth = Arc::new(crate::auth::AuthCache::new(Arc::clone(system), None));
         let shards = vec![Shard { owners: owners.clone(), commands }];
-        let control = ControlPlane::start(Owners { shards, auth }, Arc::clone(system), bus, Default::default(), 50);
+        let control = ControlPlane::start(Owners { shards, auth }, Arc::clone(system), bus, Default::default(), Default::default());
         (control.await.unwrap(), events)
     }
 
@@ -540,6 +555,50 @@ mod tests {
             assert_eq!(after_the_purge.created, 3);
             assert_eq!(load_all(&system).await.unwrap()["main"].state, Lifecycle::Active);
             assert_eq!(parts(&owners, "main"), [Some(Lifecycle::Active); 3]);
+        })
+    }
+
+    // The default domain is refused while another domain holds its prefix,
+    // active or with something left to purge, and created once that one is gone.
+    #[test]
+    fn prefix_collision_default_domain_is_refused_by_the_reconciliation() {
+        crate::core::engine_runtime::block_on(async {
+            let [a, b] = testing::names_sharing_a_prefix();
+            let dir = tempfile::TempDir::new().unwrap();
+            let (owners, system) = start_of(dir.path()).await;
+            run(&system, &owners, &DomainRules::default()).await;
+            let mut record = DomainRecord::new(1, ConditionalWrites::default());
+            put(&system, a, &record).await.unwrap();
+            for engine in Engine::ALL {
+                owners.create_record(engine, a, false).await.unwrap();
+            }
+
+            let rules = DomainRules { default_domain: b.to_string(), ..DomainRules::default() };
+            let assert_refused = async || {
+                let refused = reconcile(&system, std::slice::from_ref(&owners), &rules).await.unwrap_err();
+                assert_eq!(
+                    refused.to_string(),
+                    format!(
+                        "invalid config: domains.default_domain ('{b}') maps to the same internal domain prefix as the domain '{a}'; set another name"
+                    )
+                );
+                assert!(!load_all(&system).await.unwrap().contains_key(b));
+                assert_eq!(parts(&owners, b), [None; 3]);
+            };
+            assert_refused().await;
+
+            (record.state, record.purging) = (Lifecycle::Deleting, Engine::ALL.to_vec());
+            put(&system, a, &record).await.unwrap();
+            for engine in Engine::ALL {
+                owners.mark_deleting(engine, a).await.unwrap();
+            }
+            assert_refused().await;
+
+            for engine in Engine::ALL {
+                owners.finalize_deletion(engine, a).await.unwrap();
+            }
+            run(&system, &owners, &rules).await;
+            assert_eq!(parts(&owners, b), [Some(Lifecycle::Active); 3]);
         })
     }
 

@@ -787,8 +787,13 @@ mod tests {
             let (cache, _dir) = cache().await;
             cache.issue_code(hash_api_key("code"), code_at(NOW), NOW).await.unwrap();
             cache.redeem_code(redeem(NOW, VERIFIER)).await.unwrap();
+            cache.issue_code(hash_api_key("other"), code_for("other", NOW), NOW).await.unwrap();
+            cache.redeem_code(redeem_as("other", "2", NOW)).await.unwrap();
             cache.revoke_token(&hash_api_key("lura_rt_1")).await.unwrap();
             assert!(cache.resolve_bearer(&bearer("lura_at_1"), true, NOW).await.is_none());
+            for cache in [&cache, &reloaded(&cache, RESOURCE).await] {
+                assert!(signs_in(cache, "lura_at_2", NOW).await);
+            }
             cache.revoke_token(&hash_api_key("lura_unknown")).await.unwrap();
         })
     }
@@ -997,8 +1002,10 @@ mod tests {
             assert_eq!(rotated(&cache, "code-a").await, Some(false));
 
             let fresh = reloaded(&cache, RESOURCE).await;
-            let client = fresh.oauth_client("client", NOW + CLIENT_TTL_SECS).await.unwrap();
-            assert_eq!(client.expires_at, None);
+            for cache in [&cache, &fresh] {
+                let client = cache.oauth_client("client", NOW + CLIENT_TTL_SECS).await.unwrap();
+                assert_eq!(client.expires_at, None);
+            }
             assert_eq!(rotated(&fresh, "code-a").await, Some(false));
         })
     }

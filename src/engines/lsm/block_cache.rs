@@ -6,8 +6,9 @@
 //! # S3-FIFO structure
 //! - **Small Queue** (~10 % of capacity): newly inserted blocks.
 //! - **Main Queue** (~90 % of capacity): blocks promoted after ≥ 2 accesses.
-//! - **Ghost Buffer** (metadata only): tracks recently evicted block IDs so
-//!   that re-requested blocks skip the Small Queue and land directly in Main.
+//! - **Ghost Buffer** (metadata only): remembers the block IDs of
+//!   the latest evictions from Small, a fixed number of them, so that
+//!   re-requested blocks skip the Small Queue and land directly in Main.
 //!
 //! # Eviction rules
 //! 1. New block → Small Queue.
@@ -19,7 +20,7 @@
 //! 5. Ghost Buffer hit on insert → block goes directly to Main Queue.
 
 use parking_lot::{Mutex, MutexGuard};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -83,14 +84,15 @@ pub struct BlockCache {
     /// Insertion-order queues (keys only; data lives in `index`).
     small: VecDeque<BlockCacheKey>,
     main: VecDeque<BlockCacheKey>,
-    /// Ghost buffer: key-only, tracks recently evicted block identifiers.
-    ghost: VecDeque<BlockCacheKey>,
+    /// Latest evictions from Small, oldest first, each with its number.
+    ghost: VecDeque<(BlockCacheKey, u64)>,
 
     /// Authoritative state: location, frequency, and block data.
     index: HashMap<BlockCacheKey, IndexEntry>,
-    /// O(1) ghost membership test.
-    ghost_set: HashSet<BlockCacheKey>,
+    /// Number of the latest eviction of every remembered block.
+    ghost_index: HashMap<BlockCacheKey, u64>,
 
+    ghost_evictions: u64,
     current_bytes: usize,
     small_bytes: usize,
     capacity_bytes: usize,
@@ -107,7 +109,8 @@ impl BlockCache {
             main: VecDeque::new(),
             ghost: VecDeque::new(),
             index: HashMap::new(),
-            ghost_set: HashSet::new(),
+            ghost_index: HashMap::new(),
+            ghost_evictions: 0,
             current_bytes: 0,
             small_bytes: 0,
             capacity_bytes,
@@ -165,11 +168,8 @@ impl BlockCache {
             return;
         }
 
-        let is_ghost = self.ghost_set.contains(&key);
-
-        if is_ghost {
+        if self.ghost_index.remove(&key).is_some() {
             // Ghost hit → bypass Small, insert directly to Main with freq = 1.
-            self.remove_from_ghost(&key);
             self.main.push_back(key);
             self.index.insert(key, IndexEntry {
                 location: Location::Main,
@@ -196,7 +196,8 @@ impl BlockCache {
     }
 
     /// Removes all cache entries (Small, Main, and Ghost) that belong to
-    /// `file_id`. Called after an SSTable file is deleted by compaction.
+    /// `file_id`.
+    /// Called for every SSTable that a compaction or the value log cleanup replaces.
     pub fn invalidate_file(&mut self, file_id: u64) {
         let to_remove: Vec<BlockCacheKey> = self
             .index
@@ -217,13 +218,13 @@ impl BlockCache {
                     }
                 }
             }
-            self.ghost_set.remove(key);
         }
 
-        // Purge stale keys from ordering deques (linear scan, but infrequent).
+        // Purge the file's keys from queues and ghost buffer (linear scan, but infrequent).
         self.small.retain(|k| k.file_id != file_id);
         self.main.retain(|k| k.file_id != file_id);
-        self.ghost.retain(|k| k.file_id != file_id);
+        self.ghost_index.retain(|k, _| k.file_id != file_id);
+        self.ghost.retain(|(k, _)| k.file_id != file_id);
 
         self.metrics.current_bytes.store(self.current_bytes as u64, Ordering::Relaxed);
     }
@@ -328,27 +329,19 @@ impl BlockCache {
     }
 
     fn add_to_ghost(&mut self, key: BlockCacheKey) {
-        // Trim ghost to its capacity (evict oldest active ghost entry first).
-        while self.ghost_set.len() >= self.ghost_capacity {
-            match self.ghost.pop_front() {
-                Some(k) if self.ghost_set.contains(&k) => {
-                    self.ghost_set.remove(&k);
-                    break;
-                }
-                Some(_) => continue, // Stale deque entry.
-                None => break,
+        while self.ghost.len() >= self.ghost_capacity {
+            let Some((oldest, number)) = self.ghost.pop_front() else {
+                break;
+            };
+            // A later eviction of the same block keeps it remembered.
+            if self.ghost_index.get(&oldest) == Some(&number) {
+                self.ghost_index.remove(&oldest);
             }
         }
 
-        if !self.ghost_set.contains(&key) {
-            self.ghost.push_back(key);
-            self.ghost_set.insert(key);
-        }
-    }
-
-    /// Removes `key` from the ghost set (lazy: deque entry becomes stale).
-    fn remove_from_ghost(&mut self, key: &BlockCacheKey) {
-        self.ghost_set.remove(key);
+        self.ghost_evictions += 1;
+        self.ghost.push_back((key, self.ghost_evictions));
+        self.ghost_index.insert(key, self.ghost_evictions);
     }
 }
 
@@ -417,6 +410,7 @@ fn stripe_index(key: &BlockCacheKey) -> usize {
 mod tests {
     use super::*;
     use rkyv::util::AlignedVec;
+    use std::collections::HashSet;
 
     fn make_block(n: usize, size: usize) -> (BlockCacheKey, CachedBlock) {
         let key = BlockCacheKey { file_id: 1, block_offset: n as u64 };
@@ -452,14 +446,14 @@ mod tests {
         let (k0, b0) = make_block(0, block_size);
         cache.insert(k0, b0);
         // k0 should have been moved to ghost (freq=0, evicted from small)
-        assert!(cache.ghost_set.contains(&k0));
+        assert!(cache.ghost_index.contains_key(&k0));
         assert_eq!(cache.metrics.small_evictions.load(Ordering::Relaxed), 1);
 
         // Insert second block
         let (k1, b1) = make_block(1, block_size);
         cache.insert(k1, b1);
         // k1 also evicted to ghost
-        assert!(cache.ghost_set.contains(&k1));
+        assert!(cache.ghost_index.contains_key(&k1));
 
         assert!(cache.metrics.small_evictions.load(Ordering::Relaxed) >= 2);
     }
@@ -473,11 +467,11 @@ mod tests {
         // Insert and let k0 be evicted to ghost (freq=0 → ghost).
         let (k0, b0) = make_block(0, block_size);
         cache.insert(k0, b0.clone());
-        assert!(cache.ghost_set.contains(&k0));
+        assert!(cache.ghost_index.contains_key(&k0));
 
         // Re-insert the same block → ghost hit → Main Queue.
         cache.insert(k0, b0.clone());
-        assert!(!cache.ghost_set.contains(&k0));
+        assert!(!cache.ghost_index.contains_key(&k0));
         let entry = cache.index.get(&k0).expect("should be in index");
         assert_eq!(entry.location, Location::Main);
     }
@@ -547,7 +541,7 @@ mod tests {
         for i in 0..5usize {
             let key = BlockCacheKey { file_id: 1, block_offset: i as u64 };
             assert!(!cache.index.contains_key(&key));
-            assert!(!cache.ghost_set.contains(&key));
+            assert!(!cache.ghost_index.contains_key(&key));
         }
 
         // file_id=2 entries remain.
@@ -579,7 +573,7 @@ mod tests {
     fn insert_into_main(cache: &mut BlockCache, n: usize, size: usize) -> BlockCacheKey {
         let (key, block) = make_block(n, size);
         cache.insert(key, block.clone());
-        assert!(cache.ghost_set.contains(&key));
+        assert!(cache.ghost_index.contains_key(&key));
         cache.insert(key, block);
         assert_eq!(cache.index.get(&key).unwrap().location, Location::Main);
         key
@@ -689,6 +683,123 @@ mod tests {
             assert!(striped.stripe(&kept).get(&kept).is_some(), "block {n} of file 2 must stay");
         }
         assert_eq!(striped.metrics().current_bytes.load(Ordering::Relaxed), 64 * 64);
+    }
+
+    #[test]
+    fn ghost_buffer_stays_within_its_capacity_under_ghost_hits() {
+        let mut cache = BlockCache::new(256, 0.25, 100);
+        let mut ghost_hits = 0;
+        for _ in 0..200 {
+            for n in 0..8 {
+                let (key, block) = make_block(n, 64);
+                let absent = !cache.index.contains_key(&key);
+                cache.insert(key, block);
+                if absent && cache.index.get(&key).is_some_and(|e| e.location == Location::Main) {
+                    ghost_hits += 1;
+                }
+                assert!(cache.ghost.len() <= 100, "{} entries", cache.ghost.len());
+            }
+        }
+        assert_eq!(cache.ghost.len(), 100);
+        assert!(cache.ghost_index.len() <= 8);
+        assert!(ghost_hits > 400, "{ghost_hits} ghost hits");
+
+        let mut none = BlockCache::new(1000, 0.10, 0);
+        for n in 0..3 {
+            let (key, block) = make_block(n, 400);
+            none.insert(key, block);
+            assert_eq!((none.ghost.len(), none.ghost_index.len()), (1, 1));
+        }
+    }
+
+    #[test]
+    fn ghost_buffer_forgets_the_blocks_of_a_replaced_file() {
+        let mut cache = BlockCache::new(1000, 0.10, 4);
+        cache.insert(block_key(100, 0), make_aligned(0, 400));
+        for file_id in 1..=20 {
+            for n in 0..3 {
+                cache.insert(block_key(file_id, n), make_aligned(0, 400));
+            }
+            cache.invalidate_file(file_id);
+            assert_eq!((cache.ghost.len(), cache.ghost_index.len()), (1, 1), "file {file_id}");
+        }
+        for n in 1..4 {
+            cache.insert(block_key(100, n), make_aligned(0, 400));
+        }
+        for n in 0..4 {
+            assert!(cache.ghost_index.contains_key(&block_key(100, n)), "block {n}");
+        }
+    }
+
+    #[test]
+    fn ghost_buffer_remembers_the_latest_evictions() {
+        let insert = |cache: &mut BlockCache, n: usize| {
+            let (key, block) = make_block(n, 400);
+            cache.insert(key, block);
+        };
+        let (k0, _) = make_block(0, 400);
+
+        // The first eviction of block 0 has left the queue before the second.
+        let mut cache = BlockCache::new(1000, 0.10, 4);
+        for n in 0..4 {
+            insert(&mut cache, n);
+        }
+        insert(&mut cache, 0);
+        cache.evict_from_main();
+        insert(&mut cache, 0);
+        for n in 4..7 {
+            insert(&mut cache, n);
+            assert!(cache.ghost_index.contains_key(&k0), "after block {n}");
+        }
+        insert(&mut cache, 0);
+        assert_eq!(cache.index.get(&k0).map(|e| e.location), Some(Location::Main));
+
+        // Both evictions of block 0 are in the queue.
+        let mut cache = BlockCache::new(1000, 0.10, 4);
+        insert(&mut cache, 0);
+        insert(&mut cache, 0);
+        cache.evict_from_main();
+        insert(&mut cache, 0);
+        for n in 1..4 {
+            insert(&mut cache, n);
+            assert!(cache.ghost_index.contains_key(&k0), "after block {n}");
+        }
+        insert(&mut cache, 4);
+        assert!(!cache.ghost_index.contains_key(&k0));
+        insert(&mut cache, 0);
+        assert!(cache.main.is_empty());
+    }
+
+    #[test]
+    fn ghost_buffer_and_queues_agree_with_their_maps() {
+        let mut cache = BlockCache::new(20 * 64, 0.10, 16);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for step in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let file_id = 1 + (state >> 8) % 4;
+            if state.is_multiple_of(97) {
+                cache.invalidate_file(file_id);
+            } else {
+                let key = block_key(file_id, (state >> 16) % 16);
+                if cache.get(&key).is_none() {
+                    cache.insert(key, make_aligned(0, 64));
+                }
+            }
+
+            assert!(cache.ghost.len() <= 16, "step {step}: {} entries", cache.ghost.len());
+            for (key, number) in &cache.ghost_index {
+                let queued = cache.ghost.iter().filter(|&&entry| entry == (*key, *number)).count();
+                assert_eq!(queued, 1, "step {step}: {key:?}");
+                assert!(!cache.index.contains_key(key), "step {step}: {key:?}");
+            }
+            let rising = cache.ghost.iter().zip(cache.ghost.iter().skip(1)).all(|(a, b)| a.1 < b.1);
+            assert!(rising, "step {step}");
+            assert_eq!(cache.small.len() + cache.main.len(), cache.index.len(), "step {step}");
+            assert_eq!(cache.current_bytes, cache.index.len() * 64, "step {step}");
+        }
+        assert!(cache.metrics.main_hits.load(Ordering::Relaxed) > 0);
     }
 
     // A block larger than its stripe's share goes around the cache: inserting

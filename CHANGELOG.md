@@ -46,6 +46,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: JSON writes store every index entry of a document, whatever the length of value, field name and key; re-index each JSON domain with indexes once after the update.
 - **BREAKING** API: a completed JSON re-index reports `skipped`, the number of documents it could not read or index, and removes index entries that match no document.
 - **BREAKING** API: `POST /store-api/json/{domain}/indexes` no longer answers 500 for a valid field when `json.lsm.max_key_length` is small.
+- Memory use of the block cache no longer grows without limit with reads and compactions.
 
 ### Security
 

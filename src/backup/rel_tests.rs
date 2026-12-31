@@ -2948,13 +2948,13 @@ fn shutdown_jobs_restore_reads_on_with_one_checkpoint_per_batch() {
     crate::core::engine_runtime::block_on(async {
         let src = server(1, false, false).await;
         src.create("a").await;
-        for i in 1..=5 {
+        for i in 1..=6 {
             src.put("a", &format!("k{i}"), "v").await;
         }
         let out = tempfile::TempDir::new().unwrap();
         let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain("a".to_string())).await;
         let kinds: Vec<_> = archive_lines(&path).iter().map(|line| line["t"].as_str().unwrap().to_string()).collect();
-        assert_eq!(kinds, ["manifest", "kv-domain", "kv", "kv", "kv", "kv", "kv", "checksum"]);
+        assert_eq!(kinds, ["manifest", "kv-domain", "kv", "kv", "kv", "kv", "kv", "kv", "checksum"]);
 
         let dst = server(1, false, false).await;
         let hook = Arc::new(TestHook::default());
@@ -2970,8 +2970,8 @@ fn shutdown_jobs_restore_reads_on_with_one_checkpoint_per_batch() {
             hook.release.notify_one();
         };
         beside(run_bounded(params), act).await.unwrap_err();
-        // One in the three lines up to the error, two in the five after it.
-        assert_eq!(dst.stop.reached.lock()["apply"], 1 + 2);
+        // One in the three lines up to the error, three in the six after it.
+        assert_eq!(dst.stop.reached.lock()["apply"], 1 + 3);
     })
 }
 

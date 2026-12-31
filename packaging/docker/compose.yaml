@@ -8,6 +8,8 @@ services:
         debdir: ../../target/debian
     image: luradb:local
     init: true
+    # Time to cancel running jobs and flush the data before Docker kills the server.
+    stop_grace_period: 90s
     # Docker's default seccomp profile blocks io_uring — LuraDB requires it.
     security_opt:
       - seccomp=unconfined

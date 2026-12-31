@@ -94,6 +94,10 @@ requires; `compose.yaml` carries the exemption (`security_opt:
 seccomp=unconfined`). A bare `docker run` without that option fails at
 startup.
 
+## Stopping
+
+docker compose stop gives LuraDB 90 seconds (stop_grace_period in compose.yaml) to cancel running backups, restores and JSON re-indexes and to flush its data; after that Docker kills it, and the next start recovers from the write-ahead log.
+
 ## Exit codes and restarts
 
 The stock `compose.yaml` sets no `restart:` policy, so a stopped container

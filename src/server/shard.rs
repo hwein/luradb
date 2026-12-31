@@ -1,7 +1,8 @@
 //! A data shard's thread: takes over the engine instances the control plane
 //! recovered for it, runs their background tasks, its domain purgers and
 //! sweepers, its metrics ticker and the requests of its domains on its own
-//! compio runtime, and flushes its engines when the control plane drains it.
+//! compio runtime, and ends its re-indexes and flushes its engines when the
+//! control plane drains it.
 
 use super::layout;
 use crate::{
@@ -126,6 +127,7 @@ async fn run(boot: ShardBoot) {
     } else {
         commands
     };
+    let json = owners.json.clone();
     let drained = control::serve_shard(owners, commands).await;
     #[cfg(test)]
     super::test_hook::forget_owners(&config.storage.system_dir, shard);
@@ -135,8 +137,17 @@ async fn run(boot: ShardBoot) {
     // Every sender of the shard's lane is gone by now; the request loop ends
     // after dropping the requests still in flight.
     let _ = serving.await;
+    if let Some(json) = json {
+        #[cfg(test)]
+        super::test_hook::record(&config.storage.system_dir, format!("shard {shard} stopping re-index"));
+        json.stop_reindex().await;
+        #[cfg(test)]
+        super::test_hook::record(&config.storage.system_dir, format!("shard {shard} re-index stopped"));
+    }
     loops.stop().await;
     let flushed = close(&storage).await;
+    #[cfg(test)]
+    super::test_hook::record(&config.storage.system_dir, format!("shard {shard} flushed"));
     if let Some(reply) = drained {
         let _ = reply.send(flushed);
     }
@@ -228,8 +239,8 @@ async fn init_io_engine(cfg: &LuraConfig, vlog_path: &Path) -> Option<IoEngine> 
     }
 }
 
-/// Purgers and sweepers of a shard or the control plane: each a task that
-/// runs a tick, then sleeps its interval, until [`Loops::stop`].
+/// Background loops of a shard or the control plane, each a task that runs
+/// until [`Loops::stop`].
 pub(super) struct Loops {
     /// Dropped to wake every loop out of its sleep.
     stop: watch::Sender<()>,
@@ -241,14 +252,22 @@ impl Loops {
         Self { stop: watch::channel(()).0, tasks: Vec::new() }
     }
 
+    /// Runs `task`, which ends once the sender of its receiver drops.
+    pub(super) fn spawn_task<F, Fut>(&mut self, task: F)
+    where
+        F: FnOnce(watch::Receiver<()>) -> Fut,
+        Fut: Future<Output = ()> + 'static,
+    {
+        self.tasks.push(compio::runtime::spawn(task(self.stop.subscribe())));
+    }
+
     /// Runs `tick` every `interval`; a failed tick is logged.
     pub(super) fn spawn<F, Fut>(&mut self, name: &'static str, interval: Duration, tick: F)
     where
         F: Fn() -> Fut + 'static,
         Fut: Future<Output = anyhow::Result<()>> + 'static,
     {
-        let mut stop = self.stop.subscribe();
-        self.tasks.push(compio::runtime::spawn(async move {
+        self.spawn_task(|mut stop| async move {
             loop {
                 if let Err(e) = tick().await {
                     tracing::warn!("[{name}] {e:#}");
@@ -258,7 +277,7 @@ impl Loops {
                     _ = stop.changed() => break,
                 }
             }
-        }));
+        });
     }
 
     /// Returns once every loop has ended the tick it was in.

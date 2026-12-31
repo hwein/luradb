@@ -85,6 +85,10 @@ impl From<BackupError> for ApiError {
                     "507 Insufficient Storage: no space left in backup.dir",
                 )
             }
+            BackupError::Stopping => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "503 Service Unavailable: the server is shutting down",
+            ),
             BackupError::Other(inner) => {
                 tracing::error!("[Backup API] internal error: {inner:#}");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "500 Internal Server Error: internal error")

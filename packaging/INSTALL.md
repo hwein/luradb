@@ -39,6 +39,8 @@ journalctl -u luradb
 journalctl -u luradb -f    # follow live
 ```
 
+Stopping the service cancels running backups, restores and JSON re-indexes first: a backup removes its partial file, a re-index keeps the index entries it wrote so far, and a restore is reported at the next start like one a crash interrupted, unless it stopped before it changed any domain. Start them again after the restart. The log names each job the stop waits for.
+
 ## Reading the admin API key
 
 ```sh
@@ -193,7 +195,7 @@ A backup or upload that cannot finish removes what it wrote. If only the final d
 sudo apt reinstall ./target/debian/luradb_*.deb
 ```
 
-Updates the binary and systemd unit — even for the same package version, for which `apt install` would be a no-op. The conffile `/etc/luradb/luradb.toml` stays unchanged (standard dpkg behavior for conffiles), the existing admin API key is kept, and a running service is restarted afterward; a stopped service stays stopped.
+Updates the binary and systemd unit — even for the same package version, for which `apt install` would be a no-op. The conffile `/etc/luradb/luradb.toml` stays unchanged (standard dpkg behavior for conffiles), the existing admin API key is kept, and a running service is restarted afterward; a stopped service stays stopped. The restart cancels running backups, restores and JSON re-indexes like any stop; wait for them to end before an update.
 
 Each write-ahead log of this version is a directory of segment files at its configured path (`wal_path` of `[storage]`, `[json]` and `[rel]`, and `wal` in `system_dir`). The first start of this version replays a write-ahead log file an earlier version left there and puts the directory in its place; the change is one-way. Once this version has started on a data directory, an earlier version refuses to start on it, with an error that the write-ahead log is a directory, and changes no data. To go back to an earlier version, either restore a backup into it, or stop this version cleanly, which leaves each write-ahead log directory with one segment that holds its 16-byte header alone, and delete these directories before the earlier version starts. The next update to this version then replays the logs the earlier version wrote once in full.
 

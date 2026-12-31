@@ -2,11 +2,9 @@ use crate::config::{LogConfig, LogFormat, LogLevel, LogRotation};
 use anyhow::Result;
 use std::fmt::Write;
 use std::path::PathBuf;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex, PoisonError,
-};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
+use tokio::sync::watch;
 use tracing_appender::{
     non_blocking::WorkerGuard,
     rolling::{RollingFileAppender, Rotation},
@@ -127,15 +125,16 @@ impl LogJanitor {
         }
     }
 
-    pub async fn run(self, shutdown: Arc<AtomicBool>) {
+    /// Runs until the sender of `stop` drops; a cleanup in progress ends first.
+    pub async fn run(self, mut stop: watch::Receiver<()>) {
         let check_interval = Duration::from_secs(60);
         let run_interval = Duration::from_secs(86_400);
         let mut elapsed = Duration::ZERO;
 
         loop {
-            compio::time::sleep(check_interval).await;
-            if shutdown.load(Ordering::Relaxed) {
-                return;
+            tokio::select! {
+                _ = compio::time::sleep(check_interval) => {}
+                _ = stop.changed() => return,
             }
             elapsed += check_interval;
             if elapsed >= run_interval {
@@ -278,6 +277,23 @@ mod tests {
 
             assert!(!old.exists(), "Old file should have been deleted");
             assert!(recent.exists(), "Recent file should survive");
+        })
+    }
+
+    #[test]
+    fn shutdown_order_log_janitor_ends_when_stopped() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempdir().unwrap();
+            let (stop, stopped) = watch::channel(());
+            let running = compio::runtime::spawn(LogJanitor::new(dir.path(), 30).run(stopped));
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!running.is_finished());
+
+            drop(stop);
+            // Upper bound against hanging only.
+            compio::time::timeout(Duration::from_secs(5), running).await.expect("the janitor never ends").unwrap();
         })
     }
 

@@ -3,12 +3,12 @@
 //! (`fail_if_exists`/`replace`) and a streaming apply pass in archive order
 //! (domains already exist by then -> indexes -> data).
 
-use super::journal::{self, affected_entries, next_steps, plan_text, Header, Progress, RestoreFailed, Step};
+use super::journal::{affected_entries, next_steps, plan_text, Header, Journal, Progress, RestoreFailed, Step};
 use super::writer::{
     is_supported_format, maybe_pause, ChecksumLine, DocLine, JsonDomainLine, JsonIndexLine, KvDomainLine, KvLine,
     ManifestLine, RelDefault, RelDomainLine, RelRowLine, RelSeqLine, RelTableLine, RelViewLine,
 };
-use super::{BackupError, MAX_LINE_BYTES};
+use super::{BackupError, JobStop, MAX_LINE_BYTES};
 use crate::auth::handlers::{bad_request, valid_name, INVALID_USER_NAME, USER_NOT_FOUND};
 use crate::auth::middleware::split_permission_domain;
 use crate::auth::{DomainPermission, UserRecord};
@@ -64,10 +64,13 @@ pub(crate) struct RestoreParams<'a> {
     /// the engines of the data shard that owns it here, and takes the auth
     /// records as auth changes.
     pub control: &'a ControlPlane,
+    /// Ends the restore at its next checkpoint.
+    pub stop: &'a JobStop,
     pub scan_batch_size: usize,
     pub scan_pause_ms: u64,
-    /// `<restore_id>.restore`, created before the first write; the caller
-    /// removes it once the restore has ended.
+    /// `<restore_id>.restore`, created with the first step that changes a
+    /// domain; the caller removes it once the restore has ended, unless the
+    /// server's stop ended it.
     pub journal: Option<PathBuf>,
     /// Parks after every check, before the first write to a domain.
     #[cfg(test)]
@@ -119,9 +122,12 @@ fn short_label(mut key: String) -> String {
 /// failures are counted in the returned [`RestoreOutcome`] and the job keeps
 /// going; an `Err` means that the job ended before it changed a domain, or, as
 /// a [`RestoreFailed`], that it aborted after that. Then the domains it created
-/// are deleted again. Both passes read the one file opened here, whatever
-/// happens to its name meanwhile.
+/// are deleted again, except after [`BackupError::Stopping`]: that one comes
+/// back as it is and leaves every domain and the journal to the next start.
+/// Both passes read the one file opened here, whatever happens to its name
+/// meanwhile.
 pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<RestoreOutcome> {
+    params.stop.check("job").await?;
     let started_at = now_secs();
     let control = params.control;
     let archive = Archive::open(&params.dir.join(format!("{}.ndjson", params.backup_id))).await?;
@@ -129,6 +135,8 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
     let checks = ArchiveChecks {
         into_domain: params.into_domain,
         rel: control.shard_owners().find_map(|owners| owners.rel.as_deref()),
+        stop: params.stop,
+        scan_batch_size: params.scan_batch_size,
     };
     let mut scan = verify_and_scan(&archive, Some(&checks)).await?;
     // An archive with JSON or relational data cannot be applied without that
@@ -144,22 +152,22 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
     if let Some(refusal) = scan.refusal.take() {
         return Err(refusal);
     }
-    let to_empty = check_targets(&scan, params.mode, &remap, control).await?;
+    let to_empty = check_targets(&scan, params.mode, &remap, control, params.stop).await?;
 
     tracing::info!(
         "[Restore] archive '{}' passed all checks; writing starts: {}",
         params.backup_id,
         write_plan(&scan, &remap, &to_empty)
     );
-    if let Some(path) = &params.journal {
+    let mut journal = params.journal.as_ref().map(|path| {
         let header = Header {
             restore_id: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
             backup_id: params.backup_id.to_string(),
             into_domain: params.into_domain.map(str::to_string),
             started_at,
         };
-        journal::create(path, &header).await?;
-    }
+        Journal::new(path, header)
+    });
     #[cfg(test)]
     if let Some(hook) = &params.prepare_parked {
         hook.pause().await;
@@ -167,23 +175,30 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
 
     let mut progress = Progress::default();
     let restored = async {
-        prepare_domains(&scan, &remap, &to_empty, &params, &mut progress).await?;
+        prepare_domains(&scan, &remap, &to_empty, &params, &mut journal, &mut progress).await?;
         apply_pass(&archive, &scan, &remap, &params).await
     }
     .await;
     match restored {
-        Err(cause) if !progress.is_empty() => Err(abort(cause, &progress, &params).await.into()),
+        Err(cause) if !progress.is_empty() && !BackupError::is_stopping(&cause) => {
+            Err(abort(cause, &progress, &params, &mut journal).await.into())
+        }
         restored => restored,
     }
 }
 
 /// Deletes the domains the failed restore created, but none a client created
 /// under their names since, and says what became of each domain it changed.
-async fn abort(cause: anyhow::Error, progress: &Progress, params: &RestoreParams<'_>) -> RestoreFailed {
+async fn abort(
+    cause: anyhow::Error,
+    progress: &Progress,
+    params: &RestoreParams<'_>,
+    journal: &mut Option<Journal<'_>>,
+) -> RestoreFailed {
     let mut deletions = BTreeMap::new();
     for (domain, created_in) in progress.created_domains() {
         let deleted: anyhow::Result<()> = async {
-            begin_step(params, Step::Delete { delete: domain.to_string() }).await?;
+            begin_step(params, journal, Step::Delete { delete: domain.to_string() }).await?;
             Ok(params.control.delete_created_domain(domain, created_in).await?)
         }
         .await;
@@ -195,10 +210,18 @@ async fn abort(cause: anyhow::Error, progress: &Progress, params: &RestoreParams
     RestoreFailed { cause, affected, next: next_steps(params.backup_id, params.into_domain) }
 }
 
-/// Writes `step` to the journal; the caller takes it only after that.
-async fn begin_step(params: &RestoreParams<'_>, step: Step) -> anyhow::Result<()> {
-    if let Some(path) = &params.journal {
-        journal::record(path, &step).await?;
+/// Writes `step` to the journal; the caller takes it only after that. The
+/// server's stop holds back every step but the deletions of an abort.
+async fn begin_step(
+    params: &RestoreParams<'_>,
+    journal: &mut Option<Journal<'_>>,
+    step: Step,
+) -> anyhow::Result<()> {
+    if !matches!(step, Step::Delete { .. }) {
+        params.stop.check("step").await?;
+    }
+    if let Some(journal) = journal {
+        journal.record(&step).await?;
     }
     #[cfg(test)]
     if let Some(hook) = &params.step_parked {
@@ -227,6 +250,9 @@ pub(crate) struct ArchiveChecks<'a> {
     /// Checks the relational lines, with limits every data shard shares;
     /// without it they stay unchecked.
     pub rel: Option<&'a RelEngine>,
+    /// A checkpoint every `scan_batch_size` lines.
+    pub stop: &'a JobStop,
+    pub scan_batch_size: usize,
 }
 
 /// Checks the relational lines of an archive in order, without writing, as
@@ -417,6 +443,11 @@ pub(crate) async fn verify_and_scan(
 
         hasher.update(&raw);
         line_count += 1;
+        if let Some(checks) = checks {
+            if line_count.is_multiple_of(checks.scan_batch_size as u64) {
+                checks.stop.check("scan").await?;
+            }
+        }
     }
 
     let Some(sha256) = sha256 else {
@@ -703,6 +734,7 @@ async fn check_targets<'a>(
     mode: RestoreMode,
     remap: &'a Option<(String, String)>,
     control: &ControlPlane,
+    stop: &JobStop,
 ) -> anyhow::Result<BTreeMap<&'a str, u64>> {
     let directory = control.directory();
     let mut to_empty = BTreeMap::new();
@@ -739,7 +771,7 @@ async fn check_targets<'a>(
         }
     }
     for target in deleting {
-        wait_for_purge(target, PURGE_WAIT_TIMEOUT, || control.directory().get(target).is_none()).await?;
+        wait_for_purge(target, PURGE_WAIT_TIMEOUT, stop, || control.directory().get(target).is_none()).await?;
     }
     // Last: the watch may have started to refuse writes during the wait.
     control.resources().check_write()?;
@@ -768,13 +800,14 @@ async fn prepare_domains(
     remap: &Option<(String, String)>,
     to_empty: &BTreeMap<&str, u64>,
     params: &RestoreParams<'_>,
+    journal: &mut Option<Journal<'_>>,
     progress: &mut Progress,
 ) -> anyhow::Result<()> {
     let control = params.control;
     for (name, engines) in &scan.domains {
         let target = remapped(remap, name);
         if let Some(created_in) = to_empty.get(target) {
-            replace_engines(target, *created_in, engines, params, progress).await?;
+            replace_engines(target, *created_in, engines, params, journal, progress).await?;
             continue;
         }
         if control.directory().get(target).is_some() {
@@ -784,7 +817,7 @@ async fn prepare_domains(
         for (engine, value) in engines {
             setting.set(*engine, value.unwrap_or(false));
         }
-        begin_step(params, Step::Create { create: target.to_string() }).await?;
+        begin_step(params, journal, Step::Create { create: target.to_string() }).await?;
         match control.create_domain(target, setting).await {
             Ok(entry) => progress.created(target, entry.created_in),
             Err(e) => {
@@ -809,11 +842,12 @@ async fn replace_engines(
     created_in: u64,
     engines: &[(Engine, Option<bool>)],
     params: &RestoreParams<'_>,
+    journal: &mut Option<Journal<'_>>,
     progress: &mut Progress,
 ) -> anyhow::Result<()> {
     let control = params.control;
     for (i, (engine, setting)) in engines.iter().enumerate() {
-        begin_step(params, Step::Empty { empty: target.to_string(), engine: *engine }).await?;
+        begin_step(params, journal, Step::Empty { empty: target.to_string(), engine: *engine }).await?;
         progress.emptied(target, *engine, false);
         if let Err(e) = control.clear_engine(*engine, target, created_in, *setting).await {
             // These refuse the clear before it writes; any other error may come after.
@@ -827,7 +861,7 @@ async fn replace_engines(
     }
     let owners = control.owners_of(target);
     let enabled = owners.engines();
-    wait_for_purge(target, PURGE_WAIT_TIMEOUT, || {
+    wait_for_purge(target, PURGE_WAIT_TIMEOUT, params.stop, || {
         let directory = control.directory();
         let Some(entry) = directory.get(target) else { return true };
         !entry.purging.iter().any(|engine| enabled.contains(engine))
@@ -846,10 +880,16 @@ async fn replace_engines(
 
 /// Polls `is_gone` until the purgers finished. Bounded by `timeout`: a
 /// stalled purger must not park the restore (and its job slot) for the
-/// process lifetime.
-async fn wait_for_purge(name: &str, timeout: Duration, is_gone: impl Fn() -> bool) -> anyhow::Result<()> {
+/// process lifetime. Every poll is a checkpoint of `stop`.
+async fn wait_for_purge(
+    name: &str,
+    timeout: Duration,
+    stop: &JobStop,
+    is_gone: impl Fn() -> bool,
+) -> anyhow::Result<()> {
     let deadline = Instant::now() + timeout;
     loop {
+        stop.check("purge").await?;
         if is_gone() {
             return Ok(());
         }
@@ -864,7 +904,8 @@ async fn wait_for_purge(name: &str, timeout: Duration, is_gone: impl Fn() -> boo
 /// what `scan` verified. A line that cannot belong to it fails the restore
 /// before it is applied, any other change at the checksum line. An error in
 /// applying a line stands only if the rest of the file, read without
-/// writing, confirms the archive as unchanged.
+/// writing, confirms the archive as unchanged; the server's stop ends the
+/// pass where it is.
 async fn apply_pass(
     archive: &Archive,
     scan: &ArchiveScan,
@@ -881,7 +922,7 @@ async fn apply_pass(
         lines.reader.refill_parked = params.refill_parked.clone();
     }
     let applied = apply_lines(&mut lines, remap, params).await;
-    if applied.is_err() {
+    if applied.as_ref().is_err_and(|e| !BackupError::is_stopping(e)) {
         lines.read_to_end().await?;
     }
     applied
@@ -895,13 +936,14 @@ async fn apply_pass(
 /// entries, flushed on a domain change, a full batch, or once the checksum is
 /// confirmed. Relational rows are grouped the same way per table; relational
 /// tables, views and AUTOINCREMENT marks apply one by one. Users and
-/// permissions apply last, after the confirmed checksum.
+/// permissions apply last, after the confirmed checksum. Every
+/// `scan_batch_size`-th line and every batch is a checkpoint.
 async fn apply_lines(
     lines: &mut VerifiedLines<'_>,
     remap: &Option<(String, String)>,
     params: &RestoreParams<'_>,
 ) -> anyhow::Result<RestoreOutcome> {
-    let RestoreParams { include_auth, control, scan_batch_size, scan_pause_ms, .. } = *params;
+    let RestoreParams { include_auth, control, stop, scan_batch_size, scan_pause_ms, .. } = *params;
 
     let mut outcome = RestoreOutcome::default();
     let now = now_secs();
@@ -915,8 +957,13 @@ async fn apply_lines(
     let mut rel_rows = RelRowBatch::default();
 
     let mut auth: Vec<AuthRecord> = Vec::new();
+    let mut line_count: usize = 0;
 
     while let Some(Line { t, value }) = lines.next().await? {
+        line_count += 1;
+        if line_count.is_multiple_of(scan_batch_size) {
+            stop.check("apply").await?;
+        }
         match t.as_str() {
             "kv" => {
                 let line: KvLine = match serde_json::from_value(value) {
@@ -933,11 +980,11 @@ async fn apply_lines(
                 }
                 let store = kv_stores.get(&target).unwrap();
                 apply_kv_line(store, &line, now, &mut outcome).await;
-                maybe_pause(kv_count, scan_batch_size, scan_pause_ms).await;
+                maybe_pause(stop, "apply", kv_count, scan_batch_size, scan_pause_ms).await?;
                 kv_count += 1;
             }
             "json-index" => {
-                flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
+                flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
                 let line: JsonIndexLine = match serde_json::from_value(value) {
                     Ok(l) => l,
                     Err(e) => {
@@ -960,37 +1007,37 @@ async fn apply_lines(
                 };
                 let target = remapped(remap, &line.domain).to_string();
                 if doc_domain.as_deref() != Some(target.as_str()) {
-                    flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
+                    flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
                     doc_domain = Some(target);
                 }
                 doc_batch.push((Some(line.key), line.content));
                 if doc_batch.len() >= scan_batch_size.max(1) {
-                    flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
+                    flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
                     compio::time::sleep(Duration::from_millis(scan_pause_ms)).await;
                 }
             }
             "rel-domain" | "rel-table" | "rel-view" | "rel-row" | "rel-seq" => {
-                flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
+                flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
                 if t == "rel-row" {
                     let line: RelRowLine = parse_line(value)?;
                     let target = (remapped(remap, &line.domain).to_string(), line.table);
                     if rel_rows.target.as_ref() != Some(&target) {
-                        rel_rows.flush(control, &mut outcome).await?;
+                        rel_rows.flush(params, &mut outcome).await?;
                         rel_rows.target = Some(target);
                     }
                     rel_rows.rows.push(line.row);
                     if rel_rows.rows.len() >= scan_batch_size.max(1) {
-                        rel_rows.flush(control, &mut outcome).await?;
+                        rel_rows.flush(params, &mut outcome).await?;
                         compio::time::sleep(Duration::from_millis(scan_pause_ms)).await;
                     }
                 } else {
-                    rel_rows.flush(control, &mut outcome).await?;
+                    rel_rows.flush(params, &mut outcome).await?;
                     apply_rel_schema_line(&t, value, remap, control).await?;
                 }
             }
             "auth-user" => {
-                flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
-                rel_rows.flush(control, &mut outcome).await?;
+                flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+                rel_rows.flush(params, &mut outcome).await?;
                 if include_auth {
                     match serde_json::from_value(value) {
                         Ok(record) => auth.push(AuthRecord::User(record)),
@@ -1007,8 +1054,8 @@ async fn apply_lines(
         }
     }
 
-    flush_doc_batch(&mut doc_domain, &mut doc_batch, control, &mut outcome).await?;
-    rel_rows.flush(control, &mut outcome).await?;
+    flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+    rel_rows.flush(params, &mut outcome).await?;
     for record in auth {
         match record {
             AuthRecord::User(record) => apply_auth_user(record, control, &mut outcome).await,
@@ -1035,13 +1082,14 @@ struct RelRowBatch {
 impl RelRowBatch {
     /// Inserts the buffered rows; a failure aborts the restore, since an
     /// archive of this engine must restore in full.
-    async fn flush(&mut self, control: &ControlPlane, outcome: &mut RestoreOutcome) -> anyhow::Result<()> {
+    async fn flush(&mut self, params: &RestoreParams<'_>, outcome: &mut RestoreOutcome) -> anyhow::Result<()> {
         let Some((domain, table)) = &self.target else { return Ok(()) };
         if self.rows.is_empty() {
             return Ok(());
         }
+        params.stop.check("apply").await?;
         let rows = std::mem::take(&mut self.rows);
-        let inserted = rel_of(control, domain)
+        let inserted = rel_of(params.control, domain)
             .map_err(|e| rel_failure(domain, "table", table, e))?
             .restore_rows(domain, table, rows)
             .await
@@ -1175,16 +1223,17 @@ async fn apply_kv_line(store: &DomainStore, line: &KvLine, now: u64, outcome: &m
 async fn flush_doc_batch(
     domain: &mut Option<String>,
     batch: &mut Vec<(Option<String>, Value)>,
-    control: &ControlPlane,
+    params: &RestoreParams<'_>,
     outcome: &mut RestoreOutcome,
 ) -> anyhow::Result<()> {
     if batch.is_empty() {
         *domain = None;
         return Ok(());
     }
+    params.stop.check("apply").await?;
     let dom = domain.take().expect("a non-empty batch always has its domain set");
     let items = std::mem::take(batch);
-    let result = json_of(control, &dom)?.bulk_load(&dom, items).await?;
+    let result = json_of(params.control, &dom)?.bulk_load(&dom, items).await?;
     outcome.imported += result.imported;
     outcome.failed += result.failed;
     let room = MAX_REPORTED_ERRORS.saturating_sub(outcome.errors.len());
@@ -1252,6 +1301,7 @@ mod tests {
         kv: Arc<DomainRegistry>,
         json: Option<Arc<JsonEngine>>,
         auth: Arc<AuthCache>,
+        stop: JobStop,
         _dir: tempfile::TempDir,
     }
 
@@ -1288,7 +1338,7 @@ mod tests {
         };
         let bus = Arc::new(crate::core::events::GlobalEventBus::new(16, 16));
         let (control, auth) = testing::start(dir.path(), Arc::clone(&kv), json.clone(), None, bus).await;
-        Instance { control, kv, json, auth, _dir: dir }
+        Instance { control, kv, json, auth, stop: JobStop::default(), _dir: dir }
     }
 
     impl Instance {
@@ -1316,6 +1366,7 @@ mod tests {
                 schedule: None,
                 resolved: &resolved,
                 control: &self.control,
+                stop: &self.stop,
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
             };
@@ -1358,6 +1409,7 @@ mod tests {
                 into_domain: None,
                 include_auth: false,
                 control: &self.control,
+                stop: &self.stop,
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
                 journal: None,
@@ -2496,10 +2548,10 @@ mod tests {
     #[test]
     fn test_purge_wait_is_bounded() {
         crate::core::engine_runtime::block_on(async {
-            let err = wait_for_purge("shop", Duration::from_millis(120), || false).await.unwrap_err();
+            let err = wait_for_purge("shop", Duration::from_millis(120), &JobStop::default(), || false).await.unwrap_err();
             assert!(err.to_string().contains("still being purged"), "{err}");
 
-            wait_for_purge("shop", Duration::from_millis(120), || true).await.unwrap();
+            wait_for_purge("shop", Duration::from_millis(120), &JobStop::default(), || true).await.unwrap();
         })
     }
 
@@ -2631,7 +2683,7 @@ mod tests {
 
             let dst = instance(false).await;
             dst.create("d").await;
-            let checks = check_targets(&scan, RestoreMode::Replace, &None, &dst.control);
+            let checks = check_targets(&scan, RestoreMode::Replace, &None, &dst.control, &dst.stop);
             // Upper bound against hanging only.
             let checked = compio::time::timeout(Duration::from_secs(10), checks).await;
             let to_empty = checked.expect("the checks wait for a purge").unwrap();

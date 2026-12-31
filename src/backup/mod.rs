@@ -21,13 +21,18 @@ use crate::config::BackupConfig;
 use crate::control::ControlPlane;
 use crate::core::engine_runtime::spawn_io;
 use crate::engines::lsm::domain::now_secs;
+#[cfg(test)]
+use crate::engines::lsm::engine::{TestHook, TestHookQueue};
 use anyhow::Context;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Notify;
 
 /// Upper bound for a single NDJSON line (one KV pair or one document) —
 /// keeps a newline-free file from being read into RAM whole.
@@ -150,8 +155,17 @@ pub enum BackupError {
     /// `backup.dir` took no new archive because its volume or quota is full.
     #[error(transparent)]
     NoSpace(anyhow::Error),
+    /// Ends a running job at its next checkpoint.
+    #[error("stopped because the server is shutting down; start it again after the restart")]
+    Stopping,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl BackupError {
+    fn is_stopping(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref(), Some(Self::Stopping))
+    }
 }
 
 /// Validates the client-facing backup id charset (`^bk_[A-Za-z0-9_-]+$`) —
@@ -182,14 +196,48 @@ pub struct RunningJobInfo {
     pub started_at: u64,
 }
 
+/// Ends the jobs at their next checkpoint once the server stops.
+#[derive(Default)]
+pub(crate) struct JobStop {
+    stopping: AtomicBool,
+    /// Parks jobs, one per hook, at the checkpoints they reach.
+    #[cfg(test)]
+    parked: TestHookQueue,
+    #[cfg(test)]
+    panic_at_check: AtomicBool,
+    /// How often each kind of checkpoint was reached.
+    #[cfg(test)]
+    reached: parking_lot::Mutex<BTreeMap<&'static str, usize>>,
+}
+
+impl JobStop {
+    /// A checkpoint of the kind `at`: fails once the server stops.
+    pub(crate) async fn check(&self, at: &'static str) -> Result<(), BackupError> {
+        #[cfg(test)]
+        {
+            *self.reached.lock().entry(at).or_default() += 1;
+            self.parked.pause().await;
+            assert!(!self.panic_at_check.load(Ordering::Relaxed), "a test makes the job panic");
+        }
+        #[cfg(not(test))]
+        let _ = at;
+        if self.stopping.load(Ordering::Relaxed) {
+            return Err(BackupError::Stopping);
+        }
+        Ok(())
+    }
+}
+
 /// Clears the global job slot when the spawned job task ends, on every exit
 /// path (success, error, or panic) — the busy check in `start_backup`/
-/// `start_restore` would otherwise wedge forever after a job panics.
+/// `start_restore` would otherwise wedge forever after a job panics, and
+/// [`BackupManager::stop`] would wait forever.
 struct SlotGuard(Arc<BackupManager>);
 
 impl Drop for SlotGuard {
     fn drop(&mut self) {
         *self.0.slot.lock() = None;
+        self.0.idle.notify_waiters();
     }
 }
 
@@ -298,6 +346,9 @@ pub struct BackupManager {
     /// Reaches the domains of every data shard.
     control: Arc<ControlPlane>,
     slot: parking_lot::Mutex<Option<RunningJobInfo>>,
+    stop: JobStop,
+    /// Notified whenever a job leaves the slot.
+    idle: Notify,
     restores: parking_lot::RwLock<HashMap<String, RestoreStatus>>,
     metrics: BackupMetrics,
     /// The second new backup ids are made of, instead of the clock's.
@@ -305,13 +356,13 @@ pub struct BackupManager {
     id_clock: parking_lot::Mutex<Option<u64>>,
     /// [`restore::RestoreParams::apply_parked`] of the restores started here.
     #[cfg(test)]
-    apply_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
+    apply_parked: Option<Arc<TestHook>>,
     /// Likewise, [`restore::RestoreParams::prepare_parked`].
     #[cfg(test)]
-    prepare_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
+    prepare_parked: Option<Arc<TestHook>>,
     /// Likewise, [`restore::RestoreParams::step_parked`].
     #[cfg(test)]
-    step_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
+    step_parked: Option<Arc<TestHook>>,
 }
 
 impl BackupManager {
@@ -329,6 +380,8 @@ impl BackupManager {
             scan_pause_ms: SCAN_PAUSE_MS,
             control,
             slot: parking_lot::Mutex::new(None),
+            stop: JobStop::default(),
+            idle: Notify::new(),
             restores: parking_lot::RwLock::new(restores),
             metrics: BackupMetrics::default(),
             #[cfg(test)]
@@ -343,17 +396,17 @@ impl BackupManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_prepare_parked(&mut self, hook: Arc<crate::engines::lsm::engine::TestHook>) {
+    pub(crate) fn set_prepare_parked(&mut self, hook: Arc<TestHook>) {
         self.prepare_parked = Some(hook);
     }
 
     #[cfg(test)]
-    pub(crate) fn set_step_parked(&mut self, hook: Arc<crate::engines::lsm::engine::TestHook>) {
+    pub(crate) fn set_step_parked(&mut self, hook: Arc<TestHook>) {
         self.step_parked = Some(hook);
     }
 
     #[cfg(test)]
-    pub(crate) fn set_apply_parked(&mut self, hook: Arc<crate::engines::lsm::engine::TestHook>) {
+    pub(crate) fn set_apply_parked(&mut self, hook: Arc<TestHook>) {
         self.apply_parked = Some(hook);
     }
 
@@ -362,6 +415,23 @@ impl BackupManager {
     pub(crate) fn set_scan_throttle(&mut self, batch_size: usize, pause_ms: u64) {
         self.scan_batch_size = batch_size;
         self.scan_pause_ms = pause_ms;
+    }
+
+    /// Parks a job at the next checkpoint no other hook takes.
+    #[cfg(test)]
+    pub(crate) fn park_stop_check_for_test(&self) -> Arc<TestHook> {
+        self.stop.parked.push()
+    }
+
+    /// The job panics at the next checkpoint it reaches or leaves.
+    #[cfg(test)]
+    pub(crate) fn panic_at_next_check_for_test(&self) {
+        self.stop.panic_at_check.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoints_reached_for_test(&self) -> BTreeMap<&'static str, usize> {
+        self.stop.reached.lock().clone()
     }
 
     #[cfg(test)]
@@ -399,6 +469,35 @@ impl BackupManager {
     /// the busy check share this).
     pub fn running_job(&self) -> Option<RunningJobInfo> {
         self.slot.lock().clone()
+    }
+
+    /// From now on every job ends at its next checkpoint and no schedule
+    /// starts one.
+    pub fn begin_stop(&self) {
+        self.stop.stopping.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.stop.stopping.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::begin_stop`], then waits until no job runs any more.
+    pub async fn stop(&self) {
+        self.begin_stop();
+        if let Some(RunningJobInfo { id, kind, .. }) = self.running_job() {
+            match kind {
+                JobKind::Backup => tracing::info!("[Backup] waiting for backup '{id}' to stop at its next checkpoint"),
+                JobKind::Restore => tracing::info!("[Restore] waiting for restore '{id}' to stop at its next checkpoint"),
+            }
+        }
+        loop {
+            let mut idle = std::pin::pin!(self.idle.notified());
+            idle.as_mut().enable();
+            if self.slot.lock().is_none() {
+                return;
+            }
+            idle.await;
+        }
     }
 
     /// Validates the scope, claims an id, marks the slot busy, and spawns
@@ -444,6 +543,7 @@ impl BackupManager {
                 schedule: schedule.as_deref(),
                 resolved: &resolved,
                 control: &manager.control,
+                stop: &manager.stop,
                 scan_batch_size: manager.scan_batch_size,
                 scan_pause_ms: manager.scan_pause_ms,
             };
@@ -566,6 +666,7 @@ impl BackupManager {
                 into_domain: into_domain.as_deref(),
                 include_auth,
                 control: &manager.control,
+                stop: &manager.stop,
                 scan_batch_size: manager.scan_batch_size,
                 scan_pause_ms: manager.scan_pause_ms,
                 journal: Some(journal.clone()),
@@ -580,9 +681,11 @@ impl BackupManager {
             };
             let result = restore::run_restore(params).await;
             // Before the end shows: a crash in between leaves no journal of a
-            // finished restore.
-            if let Err(e) = journal::remove(&journal).await {
-                tracing::warn!("[Restore] cannot remove restore journal '{}': {e}", journal.display());
+            // finished restore. That of a stopped one is for the next start.
+            if !result.as_ref().is_err_and(BackupError::is_stopping) {
+                if let Err(e) = journal::remove(&journal).await {
+                    tracing::warn!("[Restore] cannot remove restore journal '{}': {e}", journal.display());
+                }
             }
             let mut restores = manager.restores.write();
             if let Some(status) = restores.get_mut(&job_restore_id) {

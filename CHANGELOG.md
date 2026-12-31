@@ -15,6 +15,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** The shared-memory snapshot carries a truncated flag, set when the key-value data did not fit the data buffer.
 - `json.lsm.max_key_length` bounds document keys only; index entries are stored under keys of up to 696 bytes whatever its value.
 - **BREAKING** API: `GET /store-api/json/{domain}/count` returns the number of documents of a JSON domain, and `GET`, `PUT` and `DELETE /store-api/json/{domain}/documents/count` address the document with the key `count` like any other document, also through the MCP tools, so `GET …/documents/count` no longer counts and returns that document or 404.
+- The Docker compose file gives LuraDB 90 seconds to stop before Docker kills it.
 
 ### Fixed
 
@@ -76,6 +77,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: JSON number indexes keep the exact value of every number; until a JSON domain with a number index is re-indexed once after the update, `$eq` on a number field misses documents written before the update and `total` may count documents deleted since.
 - **BREAKING** API: PUT /store-api/json/{domain}/documents/{key} and POST /store-api/json/{domain}/documents answer 400 to a document nested deeper than 121 levels of arrays and objects, and POST /store-api/json/{domain}/bulk and a restore count such a document as failed.
 - **BREAKING** API: `CREATE TABLE` and `ALTER TABLE ... ADD COLUMN` answer 400 to REFERENCES on a KVREF or JSONREF column; existing tables and backups keep working.
+- Stopping the server cancels running backups, restores and re-indexes before it flushes the data; start them again after the restart.
 
 ### Security
 

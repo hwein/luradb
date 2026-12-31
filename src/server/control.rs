@@ -4,7 +4,8 @@
 //! shards and releases them once the control plane is attached to all of
 //! them. It then serves the requests without a domain and the shared-memory
 //! clients, drops the write-ahead log segments the SSTables hold and, at the
-//! end, stops shared memory, drains the shards, truncates each write-ahead
+//! end, stops the log janitor, the backup schedules and the running backup or
+//! restore, then shared memory, drains the shards, truncates each write-ahead
 //! log whose engine flushed on every shard to one empty segment, and stops
 //! the hub.
 
@@ -46,10 +47,7 @@ use crate::{
 };
 use anyhow::Context;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 /// Handed from the control-plane thread to the frontend once every shard
@@ -99,8 +97,9 @@ struct ShardThread {
 /// Everything [`Cluster::shutdown`] stops.
 struct Cluster {
     shards: Vec<ShardThread>,
-    /// Stops the control plane's own loops: metrics, log janitor, backups.
-    loops: Arc<AtomicBool>,
+    /// The control plane's own loops: log janitor and backup schedules.
+    loops: shard::Loops,
+    backup: Option<Arc<backup::BackupManager>>,
     /// Each enabled engine's write-ahead log.
     wals: Vec<(Engine, WriteAheadLog)>,
     system_store: Arc<LsmStorageEngine>,
@@ -117,18 +116,28 @@ struct Cluster {
 }
 
 impl Cluster {
-    /// Stops the log checkpoints, the system store's sweeper and shared
-    /// memory, then drains every shard — the shard's requests end first — and
-    /// truncates the write-ahead log of each engine whose final flush
-    /// succeeded on all shards; then shuts the system store down, stops the
-    /// storage hub, once, joins the shard threads and only then lets go of
-    /// the data directories.
+    /// Stops the log janitor and the backup schedules, then the running backup
+    /// or restore at its next checkpoint, while the shards still take its
+    /// writes. Stops the log checkpoints, the system store's sweeper and shared
+    /// memory, then drains every shard — the shard's requests and re-indexes
+    /// end first — and truncates the write-ahead log of each engine whose
+    /// final flush succeeded on all shards; then shuts the system store down,
+    /// stops the storage hub, once, joins the shard threads and only then lets
+    /// go of the data directories.
     async fn shutdown(self) {
         #[cfg(test)]
         let system_dir = self.system_dir.clone();
-        let Cluster { shards, loops, wals, system_store, system_loops, shm_manager, shm, mut storage_thread, lock, .. } =
-            self;
-        loops.store(true, Ordering::Relaxed);
+        let Cluster {
+            shards, loops, backup, wals, system_store, system_loops, shm_manager, shm, mut storage_thread, lock, ..
+        } = self;
+        loops.stop().await;
+        if let Some(backup) = backup {
+            #[cfg(test)]
+            super::test_hook::record(&system_dir, "stopping background jobs".to_string());
+            backup.stop().await;
+        }
+        #[cfg(test)]
+        super::test_hook::record(&system_dir, "background jobs stopped".to_string());
         // A checkpoint in progress ends here, before the shards drain.
         system_loops.stop().await;
         #[cfg(test)]
@@ -434,6 +443,7 @@ async fn bootstrap(
     let mut cluster = Cluster {
         shards: threads,
         loops,
+        backup: states[0].backup_manager.clone(),
         wals,
         system_store,
         system_loops,
@@ -467,7 +477,7 @@ async fn bootstrap(
 struct Prepared {
     states: Vec<AppState>,
     trusted_cidrs: Arc<Vec<ParsedCidr>>,
-    loops: Arc<AtomicBool>,
+    loops: shard::Loops,
     shm_manager: Option<Arc<ShmManager>>,
 }
 
@@ -520,22 +530,22 @@ async fn prepare_control(
     let owners_auth = Owners { shards, auth: Arc::clone(&auth_cache) };
     let control = ControlPlane::start(owners_auth, Arc::clone(system_store), event_bus, resources, rules).await?;
 
-    let loops = spawn_loops(config);
-    let backup_manager = init_backup(config, &control, &loops);
+    let mut loops = spawn_loops(config);
+    let backup_manager = init_backup(config, &control, &mut loops);
     let log_access = init_log_access(config);
     let trusted_cidrs = crate::api::middleware::parse_cidrs(&config.proxy.trusted_proxies)
         .map_err(|e| anyhow::anyhow!("Invalid trusted_proxies config: {}", e));
     let (backup_manager, trusted_cidrs) = match (backup_manager, trusted_cidrs) {
         (Ok(backup_manager), Ok(trusted_cidrs)) => (backup_manager, Arc::new(trusted_cidrs)),
         (Err(e), _) | (_, Err(e)) => {
-            loops.store(true, Ordering::Relaxed);
+            loops.stop().await;
             return Err(e);
         }
     };
     let shm_manager = match init_shm(config) {
         Ok(shm_manager) => shm_manager,
         Err(e) => {
-            loops.store(true, Ordering::Relaxed);
+            loops.stop().await;
             return Err(e);
         }
     };
@@ -645,23 +655,22 @@ pub(super) fn start_storage_thread(cfg: &LuraConfig, io: IoFailures) -> anyhow::
 }
 
 /// The control plane's own loops — the log janitor, and the backup scheduler
-/// once started; they stop once the returned flag is set.
-fn spawn_loops(cfg: &LuraConfig) -> Arc<AtomicBool> {
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
+/// once started.
+fn spawn_loops(cfg: &LuraConfig) -> shard::Loops {
+    let mut loops = shard::Loops::new();
     if !cfg.log.path.is_empty() && cfg.log.retention_days > 0 {
         let janitor = logging::LogJanitor::new(&cfg.log.path, cfg.log.retention_days);
-        let janitor_shutdown = Arc::clone(&shutdown_flag);
-        compio::runtime::spawn(async move { janitor.run(janitor_shutdown).await }).detach();
+        loops.spawn_task(|stop| janitor.run(stop));
     }
-    shutdown_flag
+    loops
 }
 
-/// The backup manager, with its scheduler on the control-plane thread.
+/// The backup manager, with its scheduler in `loops`.
 /// Backups and restores reach every data shard through the control plane.
 fn init_backup(
     cfg: &LuraConfig,
     control: &Arc<ControlPlane>,
-    shutdown_flag: &Arc<AtomicBool>,
+    loops: &mut shard::Loops,
 ) -> anyhow::Result<Option<Arc<backup::BackupManager>>> {
     if !cfg.backup.enabled {
         tracing::info!("Backup disabled by config.");
@@ -675,12 +684,10 @@ fn init_backup(
         );
     }
     let manager = backup::BackupManager::new(&cfg.backup, Arc::clone(control))?;
-    let scheduler = Arc::new(backup::scheduler::BackupScheduler::new(
-        Arc::clone(&manager),
-        &cfg.backup.schedule,
-        Arc::clone(shutdown_flag),
-    )?);
-    compio::runtime::spawn(async move { scheduler.run().await }).detach();
+    #[cfg(test)]
+    super::test_hook::register_backup(&cfg.storage.system_dir, &manager);
+    let scheduler = Arc::new(backup::scheduler::BackupScheduler::new(Arc::clone(&manager), &cfg.backup.schedule)?);
+    loops.spawn_task(|stop| scheduler.run(stop));
     tracing::info!("Backup manager ready ({} schedule(s)).", cfg.backup.schedule.len());
     Ok(Some(manager))
 }

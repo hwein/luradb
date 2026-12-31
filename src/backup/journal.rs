@@ -31,36 +31,46 @@ pub(super) enum Step {
     Delete { delete: String },
 }
 
-/// Creates the journal at `path`, durably; fails if there is one.
-pub(super) async fn create(path: &Path, header: &Header) -> anyhow::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    write_line(path, options, serde_json::to_vec(header)?).await?;
-    let synced = async { engine_runtime::sync(&open_dir_of(path).await?, false).await };
-    synced.await.map_err(|e| write_error(path, e))
+/// The journal of a running restore; the first step creates its file.
+pub(super) struct Journal<'a> {
+    path: &'a Path,
+    /// Taken by the first step.
+    header: Option<Header>,
 }
 
-/// Appends `step`, durably. Opens the file by its path each time, so a lost
-/// journal is an error.
-pub(super) async fn record(path: &Path, step: &Step) -> anyhow::Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).custom_flags(libc::O_APPEND);
-    // The line break goes first: a line after one cut short stands on its own.
-    let line = [b"\n".as_slice(), &serde_json::to_vec(step)?].concat();
-    write_line(path, options, line).await
-}
+impl<'a> Journal<'a> {
+    pub fn new(path: &'a Path, header: Header) -> Self {
+        Self { path, header: Some(header) }
+    }
 
-async fn write_line(path: &Path, options: OpenOptions, line: Vec<u8>) -> anyhow::Result<()> {
-    let written = async {
-        let file = Arc::new(engine_runtime::open(path.to_path_buf(), options).await?);
-        engine_runtime::write_all_at(&file, line, 0).await?;
-        engine_runtime::sync(&file, false).await
-    };
-    written.await.map_err(|e| write_error(path, e))
-}
-
-fn write_error(path: &Path, e: std::io::Error) -> anyhow::Error {
-    anyhow::anyhow!("cannot write restore journal '{}': {e}", path.display())
+    /// Writes `step`, durably. The first one creates the file and fails if
+    /// there is one; later ones open it by its path, so a lost journal is an
+    /// error.
+    pub async fn record(&mut self, step: &Step) -> anyhow::Result<()> {
+        let header = self.header.take();
+        let mut options = OpenOptions::new();
+        options.write(true);
+        match header {
+            Some(_) => options.create_new(true),
+            None => options.custom_flags(libc::O_APPEND),
+        };
+        let mut lines = header.as_ref().map(serde_json::to_vec).transpose()?.unwrap_or_default();
+        // The line break goes first: a line after one cut short stands on its own.
+        lines.push(b'\n');
+        serde_json::to_writer(&mut lines, step)?;
+        let written = async {
+            let file = Arc::new(engine_runtime::open(self.path.to_path_buf(), options).await?);
+            engine_runtime::write_all_at(&file, lines, 0).await?;
+            engine_runtime::sync(&file, false).await?;
+            if header.is_some() {
+                engine_runtime::sync(&open_dir_of(self.path).await?, false).await?;
+            }
+            Ok(())
+        };
+        written
+            .await
+            .map_err(|e: std::io::Error| anyhow::anyhow!("cannot write restore journal '{}': {e}", self.path.display()))
+    }
 }
 
 /// Removes the journal at `path`, durably, if there is one.

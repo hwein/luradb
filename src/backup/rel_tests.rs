@@ -5,7 +5,7 @@
 use super::journal::{next_steps, read_interrupted_restores, RestoreFailed};
 use super::restore::{run_restore, RestoreMode, RestoreOutcome, RestoreParams};
 use super::writer::{create_part, resolve_scope, run_backup, BackupParams};
-use super::{log_interrupted_restores, BackupError, BackupManager, BackupScope, RestoreState, RestoreStatus};
+use super::{log_interrupted_restores, BackupError, BackupManager, BackupScope, JobStop, RestoreState, RestoreStatus};
 use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelLsmConfig, RelStoreConfig};
 use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
 use crate::core::wal::WriteAheadLog;
@@ -26,6 +26,7 @@ use crate::storage::vlog::VLog;
 use futures::future::{select, Either};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -48,6 +49,7 @@ async fn lsm(dir: &Path, options: LsmEngineOptions) -> Arc<LsmStorageEngine> {
 struct Server {
     control: Arc<ControlPlane>,
     owners: Vec<ShardOwners>,
+    stop: JobStop,
     _dir: tempfile::TempDir,
 }
 
@@ -103,7 +105,7 @@ async fn server_limited(
     }
     let bus = Arc::new(crate::core::events::GlobalEventBus::new(64, 64));
     let (control, _) = testing::start_shards(dir.path(), owners.clone(), bus).await;
-    Server { control, owners, _dir: dir }
+    Server { control, owners, stop: JobStop::default(), _dir: dir }
 }
 
 impl Server {
@@ -168,6 +170,7 @@ impl Server {
             schedule: None,
             resolved: &resolved,
             control: &self.control,
+            stop: &self.stop,
             scan_batch_size: 7,
             scan_pause_ms: 0,
         };
@@ -193,6 +196,7 @@ impl Server {
             into_domain: None,
             include_auth: false,
             control: &self.control,
+            stop: &self.stop,
             scan_batch_size: 7,
             scan_pause_ms: 0,
             journal: None,
@@ -2112,28 +2116,37 @@ fn restore_abort_after_a_restart_reports_without_deleting() {
     })
 }
 
-/// A restart ahead of the first step names no domain; the job keeps its
-/// number, its start and the domain it was to restore into.
+/// A restart ahead of the first step finds no job. One at it finds the job
+/// with its number, its start and the domain it was to restore into.
 #[test]
-fn restore_abort_after_a_restart_before_the_first_step_names_no_domain() {
+fn restore_abort_after_a_restart_reports_a_job_from_its_first_step_on() {
     crate::core::engine_runtime::block_on(async {
         let (out, _) = archived_d(BackupScope::Domain("d".to_string())).await;
         let dst = server(1, true, true).await;
         let mut manager = manager_over(&dst, out.path());
-        let hook = Arc::new(TestHook::default());
-        Arc::get_mut(&mut manager).unwrap().set_prepare_parked(Arc::clone(&hook));
+        let [ready, step] = std::array::from_fn(|_| Arc::new(TestHook::default()));
+        let hooks = Arc::get_mut(&mut manager).unwrap();
+        hooks.set_prepare_parked(Arc::clone(&ready));
+        hooks.set_step_parked(Arc::clone(&step));
         let into = Some("t2".to_string());
         let (id, mut job) = manager.start_restore("bk_src", RestoreMode::FailIfExists, into, false).await.unwrap();
-        hook.reached_by(&mut job).await;
+        ready.reached_by(&mut job).await;
+        assert_eq!(log_interrupted_restores(out.path()), Vec::<String>::new());
+        assert_unknown_after_a_restart(&dst, out.path(), &id);
+
+        ready.release.notify_one();
+        step.reached_by(&mut job).await;
         drop(job);
 
         let messages = log_interrupted_restores(out.path());
-        let none = "may have been interrupted by a server stop; affected: none; fix the cause first;";
-        assert!(messages.len() == 1 && messages[0].contains(none), "{messages:?}");
+        let create = "may have been interrupted by a server stop; affected: domain 't2': create; fix the cause first;";
+        assert!(messages.len() == 1 && messages[0].contains(create), "{messages:?}");
 
         let status = manager_over(&dst, out.path()).get_restore_status(&id).unwrap();
         let next = next_steps("bk_src", Some("t2"));
-        assert_eq!(status.errors, entries(&[("_restore_", INTERRUPTED), ("_next_", &next)]));
+        let t2 = "domain 't2': may have been created by the restore and may hold only part of the archive; it was not \
+                  deleted";
+        assert_eq!(status.errors, entries(&[("_restore_", INTERRUPTED), ("_affected_", t2), ("_next_", &next)]));
         let started_at = manager.get_restore_status(&id).unwrap().started_at;
         assert!(status.started_at >= started_at && Some(status.started_at) <= status.finished_at, "{status:?}");
         assert_eq!((status.restore_id, status.backup_id), (id, "bk_src".to_string()));
@@ -2205,6 +2218,13 @@ fn restore_abort_start_reads_a_torn_journal_and_keeps_the_domains() {
         assert!(messages.len() == 1 && messages[0].starts_with(start), "{messages:?}");
         assert!(messages[0].ends_with(&next_steps("bk_a", None)), "{messages:?}");
         assert!(path.exists());
+
+        // Cut within its first step.
+        journal("{\"create\":\"y");
+        let messages = log_interrupted_restores(out.path());
+        let none = "may have been interrupted by a server stop; affected: none; fix the cause first;";
+        assert!(messages.len() == 1 && messages[0].contains(none), "{messages:?}");
+        assert_eq!(affected(), Vec::<String>::new());
 
         journal("{\"create\":\"y\"}\n{\"delete\":\"y\"}\n");
         let deleting = "domain 'y': created by the restore; deleting it had begun, so it may be in deletion or gone";
@@ -2557,6 +2577,281 @@ fn restore_abort_deletes_a_created_domain_only_after_its_journal_line() {
                 assert_eq!(dst.state("y"), Some(Lifecycle::Deleting));
             }
         }
+    })
+}
+
+const STOPPING: &str = "stopped because the server is shutting down; start it again after the restart";
+
+/// [`manager_over`] whose jobs reach a checkpoint at every entry.
+fn unbatched_manager_over(dst: &Server, dir: &Path) -> Arc<BackupManager> {
+    let mut manager = manager_over(dst, dir);
+    Arc::get_mut(&mut manager).unwrap().set_scan_throttle(1, 0);
+    manager
+}
+
+/// Two callers of [`BackupManager::stop`], both waiting for the running job.
+async fn waiting_stops(manager: &Arc<BackupManager>) -> [compio::runtime::JoinHandle<()>; 2] {
+    let stops = [(); 2].map(|()| {
+        let manager = Arc::clone(manager);
+        compio::runtime::spawn(async move { manager.stop().await })
+    });
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert!(stops.iter().all(|stop| !stop.is_finished()), "a stop did not wait for the job");
+    assert!(manager.running_job().is_some());
+    stops
+}
+
+/// Upper bound against hanging only.
+async fn all_end(manager: &BackupManager, stops: [compio::runtime::JoinHandle<()>; 2]) {
+    for stop in stops {
+        compio::time::timeout(Duration::from_secs(5), stop).await.expect("the stop never ends").unwrap();
+    }
+    assert!(manager.running_job().is_none());
+}
+
+/// Lets the job pass the checkpoint it parks at next.
+async fn passes(hook: &TestHook) {
+    hook.reached.notified().await;
+    hook.release.notify_one();
+}
+
+fn assert_stopped(manager: &BackupManager, id: &str) {
+    let status = manager.get_restore_status(id).unwrap();
+    assert_eq!(status.state, RestoreState::Failed);
+    assert_eq!(status.errors, entries(&[("_restore_", STOPPING)]));
+}
+
+/// Asserts that a restart over `out` finds nothing of the restore `id`.
+fn assert_unknown_after_a_restart(dst: &Server, out: &Path, id: &str) {
+    assert_eq!(journals_in(out), Vec::<String>::new());
+    assert!(manager_over(dst, out).get_restore_status(id).is_none());
+}
+
+#[test]
+fn shutdown_jobs_backup_stop_waits_and_removes_the_part_file() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        for key in ["k1", "k2", "k3"] {
+            src.put("default", key, "v").await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        let manager = unbatched_manager_over(&src, out.path());
+        let [job_start, domain, batch] = std::array::from_fn(|_| manager.park_stop_check_for_test());
+        let scope = BackupScope::KvDomain("default".to_string());
+        let (id, job) = manager.start_backup(scope, false, None).await.unwrap();
+        passes(&job_start).await;
+        passes(&domain).await;
+        batch.reached.notified().await;
+        assert_eq!(manager.checkpoints_reached_for_test(), BTreeMap::from([("batch", 1), ("domain", 1), ("job", 1)]));
+
+        let stops = waiting_stops(&manager).await;
+        batch.release.notify_one();
+        all_end(&manager, stops).await;
+        assert!(!job.await.unwrap());
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0, "a file of {id} stays");
+        assert!(manager.list_backups().unwrap().is_empty());
+        assert_eq!(manager.metrics_snapshot().failed_total, 1);
+    })
+}
+
+#[test]
+fn shutdown_jobs_restore_stopped_after_a_write_keeps_its_journal() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, path) = archived_d(BackupScope::All).await;
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let _purging = dst.purging();
+        let mut manager = unbatched_manager_over(&dst, out.path());
+        let hook = Arc::new(TestHook::default());
+        Arc::get_mut(&mut manager).unwrap().set_apply_parked(Arc::clone(&hook));
+        let (id, mut job) = manager.start_restore("bk_src", RestoreMode::Replace, None, false).await.unwrap();
+        hook.reached_by(&mut job).await;
+        // A stop does not read on to the end, where this change would show.
+        let original = std::fs::read(&path).unwrap();
+        edit_archive(&path, |lines| lines.push(json!({"t": "added"})));
+
+        let stops = waiting_stops(&manager).await;
+        hook.release.notify_one();
+        all_end(&manager, stops).await;
+        assert_stopped(&manager, &id);
+        assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+        let journal = std::fs::read_to_string(out.path().join(format!("{id}.restore"))).unwrap();
+        assert!(journal.lines().any(|line| line == r#"{"create":"y"}"#), "{journal}");
+        assert!(!journal.contains("delete"), "{journal}");
+        std::fs::write(&path, original).unwrap();
+
+        let restarted = manager_over(&dst, out.path());
+        let status = restarted.get_restore_status(&id).unwrap();
+        assert_eq!(status.state, RestoreState::Failed);
+        let may_be_emptied = |name: &str| {
+            format!("domain '{name}': engines kv, json, rel may have been emptied and may hold only part of the archive")
+        };
+        let y = "domain 'y': may have been created by the restore and may hold only part of the archive; it was not \
+                 deleted";
+        let expected = entries(&[
+            ("_restore_", INTERRUPTED),
+            ("_affected_", &may_be_emptied("d")),
+            ("_affected_", &may_be_emptied("default")),
+            ("_affected_", y),
+            ("_next_", &next_steps("bk_src", None)),
+        ]);
+        assert_eq!(status.errors, expected);
+
+        let status = restored_by(&restarted, "bk_src", RestoreMode::Replace).await;
+        assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
+        assert_d_restored(&dst).await;
+        assert_eq!(dst.value("y", "ky").await.as_deref(), Some("v"));
+    })
+}
+
+// Nothing purges the deleted target: only the stop ends the wait.
+#[test]
+fn shutdown_jobs_restore_waiting_for_a_purge_ends_at_the_stop() {
+    crate::core::engine_runtime::block_on(async {
+        let out = archived_a_and_b().await;
+        let dst = target_with_b_deleted(true).await;
+        let manager = manager_over(&dst, out.path());
+        let [job_start, first_poll, second_poll] = std::array::from_fn(|_| manager.park_stop_check_for_test());
+        let (id, _job) = manager.start_restore("bk_src", RestoreMode::Replace, None, false).await.unwrap();
+        passes(&job_start).await;
+        passes(&first_poll).await;
+        second_poll.reached.notified().await;
+        assert_eq!(manager.checkpoints_reached_for_test(), BTreeMap::from([("job", 1), ("purge", 2)]));
+
+        let stops = waiting_stops(&manager).await;
+        second_poll.release.notify_one();
+        all_end(&manager, stops).await;
+        assert_stopped(&manager, &id);
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("old"));
+        assert_unknown_after_a_restart(&dst, out.path(), &id);
+    })
+}
+
+#[test]
+fn shutdown_jobs_restore_stopped_in_the_archive_check_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        src.create("a").await;
+        for (key, value) in [("k", "new"), ("k2", "v"), ("k3", "v"), ("k4", "v")] {
+            src.put("a", key, value).await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::Domain("a".to_string())).await;
+
+        let dst = server(1, true, true).await;
+        dst.create("a").await;
+        dst.put("a", "k", "old").await;
+        let _purging = dst.purging();
+        let manager = unbatched_manager_over(&dst, out.path());
+        let [job_start, scan] = std::array::from_fn(|_| manager.park_stop_check_for_test());
+        let (id, _job) = manager.start_restore("bk_src", RestoreMode::Replace, None, false).await.unwrap();
+        passes(&job_start).await;
+        scan.reached.notified().await;
+        assert_eq!(manager.checkpoints_reached_for_test()["scan"], 1);
+
+        let stops = waiting_stops(&manager).await;
+        scan.release.notify_one();
+        all_end(&manager, stops).await;
+        assert_stopped(&manager, &id);
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("old"));
+        assert!(!manager.checkpoints_reached_for_test().contains_key("step"));
+        assert_unknown_after_a_restart(&dst, out.path(), &id);
+    })
+}
+
+#[test]
+fn shutdown_jobs_restore_stopped_before_its_first_write_leaves_no_journal() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::All).await;
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let _purging = dst.purging();
+        let mut manager = unbatched_manager_over(&dst, out.path());
+        let hook = Arc::new(TestHook::default());
+        Arc::get_mut(&mut manager).unwrap().set_prepare_parked(Arc::clone(&hook));
+        let (id, mut job) = manager.start_restore("bk_src", RestoreMode::Replace, None, false).await.unwrap();
+        hook.reached_by(&mut job).await;
+
+        let stops = waiting_stops(&manager).await;
+        hook.release.notify_one();
+        all_end(&manager, stops).await;
+        assert_stopped(&manager, &id);
+        assert_eq!(dst.value("d", "old").await.as_deref(), Some("v"));
+        assert_eq!(dst.state("y"), None);
+        assert_unknown_after_a_restart(&dst, out.path(), &id);
+    })
+}
+
+#[test]
+fn shutdown_jobs_every_checkpoint_kind_is_reached() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        src.create("a").await;
+        src.sql("a", "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+        for i in 1..=3 {
+            src.put("a", &format!("k{i}"), "v").await;
+            src.json("a").put_document("a", &format!("j{i}"), json!({"n": i})).await.unwrap();
+            src.sql("a", "INSERT INTO t VALUES (?)", &[json!(i)]).await;
+        }
+        let user = json!({"name": "u", "api_key_hash": "f00d", "role": "User", "created_at": 1});
+        let user = crate::control::AuthChange::UpsertUser(serde_json::from_value(user).unwrap());
+        src.control.change_auth(user).await.unwrap();
+        let permission = crate::control::AuthChange::SetPermission {
+            username: "u".to_string(),
+            domain: "a".to_string(),
+            engine: None,
+            access: crate::auth::AccessLevel::Read,
+        };
+        src.control.change_auth(permission).await.unwrap();
+
+        let out = tempfile::TempDir::new().unwrap();
+        let manager = unbatched_manager_over(&src, out.path());
+        let (backup, job) = manager.start_backup(BackupScope::All, true, None).await.unwrap();
+        // Upper bound against hanging only.
+        assert!(compio::time::timeout(Duration::from_secs(10), job).await.expect("the job never ends").unwrap());
+        let reached = manager.checkpoints_reached_for_test();
+        for (kind, least) in [("job", 1), ("domain", 3), ("table", 1), ("batch", 9), ("auth", 2)] {
+            assert!(reached.get(kind).is_some_and(|n| *n >= least), "{kind}: {reached:?}");
+        }
+        assert_eq!(reached["job"], 1);
+
+        let data = |line: &Value| ["kv", "doc", "rel-row"].contains(&line["t"].as_str().unwrap());
+        let n = archive_lines(&manager.ndjson_path(&backup)).iter().filter(|line| data(line)).count();
+        assert!(n >= 9, "{n}");
+
+        let dst = server(1, true, true).await;
+        dst.create("a").await;
+        dst.put("a", "old", "v").await;
+        let _purging = dst.purging();
+        let manager = unbatched_manager_over(&dst, out.path());
+        let status = restored_by(&manager, &backup, RestoreMode::Replace).await;
+        assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
+        let reached = manager.checkpoints_reached_for_test();
+        for (kind, least) in [("job", 1), ("scan", n), ("step", 3), ("apply", n)] {
+            assert!(reached.get(kind).is_some_and(|n| *n >= least), "{kind}: {reached:?}");
+        }
+        assert_eq!(reached["job"], 1);
+    })
+}
+
+#[test]
+fn shutdown_jobs_stop_ends_after_a_job_that_panicked() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        let out = tempfile::TempDir::new().unwrap();
+        let manager = manager_over(&src, out.path());
+        let hook = manager.park_stop_check_for_test();
+        let scope = BackupScope::KvDomain("default".to_string());
+        let (_, job) = manager.start_backup(scope, false, None).await.unwrap();
+        hook.reached.notified().await;
+        manager.panic_at_next_check_for_test();
+
+        let stops = waiting_stops(&manager).await;
+        hook.release.notify_one();
+        all_end(&manager, stops).await;
+        assert!(job.await.is_err(), "the job did not panic");
     })
 }
 

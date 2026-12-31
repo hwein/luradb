@@ -44,6 +44,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(test)]
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 /// Number of document-write lock shards. Not configurable —
@@ -75,6 +76,10 @@ pub struct JsonEngine {
     reindex_tasks: RwLock<reindex::ReindexTasks>,
     /// Domains with a currently running re-index (domain → task_id).
     reindex_running: SyncMutex<HashMap<String, String>>,
+    /// Ends every re-index at its next chunk.
+    reindex_stopping: AtomicBool,
+    /// Notified whenever a domain leaves `reindex_running`.
+    reindex_idle: tokio::sync::Notify,
     /// Serializes read→write in document writes so version checks (OCC)
     /// cannot race, and fences writers against the purger's
     /// finalize: domain state is checked under the shard guard.
@@ -110,6 +115,9 @@ pub struct JsonEngine {
     /// or entries takes its write shards.
     #[cfg(test)]
     reindex_step_parked: crate::engines::lsm::engine::TestHookQueue,
+    /// Test-only: the next re-index panics once it passed `reindex_step_parked`.
+    #[cfg(test)]
+    panic_next_reindex: AtomicBool,
     /// Test-only: parks searches, one per hook, right before their snapshot.
     #[cfg(test)]
     search_before_snapshot: crate::engines::lsm::engine::TestHookQueue,
@@ -200,6 +208,8 @@ impl JsonEngine {
             reindex_pause_ms: REINDEX_PAUSE_MS,
             reindex_tasks: RwLock::default(),
             reindex_running: SyncMutex::new(HashMap::new()),
+            reindex_stopping: AtomicBool::new(false),
+            reindex_idle: tokio::sync::Notify::new(),
             doc_write_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             control: OnceLock::new(),
             metrics,
@@ -215,6 +225,8 @@ impl JsonEngine {
             write_parked: Default::default(),
             #[cfg(test)]
             reindex_step_parked: Default::default(),
+            #[cfg(test)]
+            panic_next_reindex: AtomicBool::new(false),
             #[cfg(test)]
             search_before_snapshot: Default::default(),
             #[cfg(test)]
@@ -237,8 +249,10 @@ impl JsonEngine {
         self.bulk_body_limit_bytes
     }
 
-    /// Gracefully shuts down the underlying LSM instance.
+    /// Ends the running re-indexes, then gracefully shuts down the underlying
+    /// LSM instance.
     pub async fn shutdown(&self) {
+        self.stop_reindex().await;
         self.engine.shutdown().await;
     }
 

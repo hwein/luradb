@@ -26,6 +26,7 @@ pub use migrate::migrate_shards;
 use crate::{
     api::{self, middleware::ParsedCidr, ApiDoc},
     auth::AuthCache,
+    backup::BackupManager,
     bridge::{self, EngineDispatch, Job, Lane, ShardRouter},
     config::LuraConfig,
     core::{coop, engine_runtime},
@@ -71,6 +72,9 @@ pub struct ServerHandle {
     shards: Vec<Lane>,
     control: mpsc::UnboundedSender<Job>,
     control_thread: std::thread::JoinHandle<()>,
+    backup: Option<Arc<BackupManager>>,
+    #[cfg(test)]
+    system_dir: String,
 }
 
 /// Requests still running on the reader pool or the MCP runtime get this
@@ -137,6 +141,7 @@ impl Server {
         reader.spawn(bridge::serve_reader(reader_jobs, pool));
 
         let (shard_lanes, control) = (ready.shards.clone(), ready.control.clone());
+        let backup = ready.states[0].backup_manager.clone();
         let mcp_handle = mcp.as_ref().map(|mcp| mcp.handle().clone());
         match frontend.block_on(run_frontend(ready, reader_lane, &config, mcp_handle)) {
             Ok(listeners) => Ok(ServerHandle {
@@ -149,6 +154,9 @@ impl Server {
                 shards: shard_lanes,
                 control,
                 control_thread,
+                backup,
+                #[cfg(test)]
+                system_dir: config.storage.system_dir.clone(),
             }),
             Err(e) => {
                 // The failed start dropped the frontend's senders; the request
@@ -156,7 +164,7 @@ impl Server {
                 // runtime drops after the control-plane thread, whose shards
                 // run inside its handle.
                 reader.shutdown_timeout(RUNTIME_SHUTDOWN);
-                drop((shard_lanes, control));
+                drop((shard_lanes, control, backup));
                 let _ = control_thread.join();
                 Err(e)
             }
@@ -171,16 +179,24 @@ impl ServerHandle {
         self.shutdown()
     }
 
-    /// Stops and drains the listeners, ends the MCP runtime and the reader
+    /// Tells the backup schedules and the running backup or restore to stop,
+    /// stops and drains the listeners, ends the MCP runtime and the reader
     /// pool, and only then drops the pool's senders, the last ones: the
     /// request loops end after the reads, the shards' first. Then joins the
-    /// control-plane thread once it has drained the shards and shut the
-    /// engines down, and ends the frontend runtime last: the shard and
+    /// control-plane thread once it has seen the running jobs end, drained the
+    /// shards and shut the engines down, and ends the frontend runtime last: the shard and
     /// control-plane threads run inside its handle. Must not be called from
     /// within an async context.
     pub fn shutdown(self) -> anyhow::Result<()> {
-        let ServerHandle { listeners, frontend, mcp, reader, shards, control, control_thread, .. } = self;
+        let ServerHandle { listeners, frontend, mcp, reader, shards, control, control_thread, backup, .. } = self;
+        if let Some(backup) = backup {
+            backup.begin_stop();
+        }
+        #[cfg(test)]
+        test_hook::record(&self.system_dir, "background jobs told to stop".to_string());
         frontend.block_on(listeners.stop());
+        #[cfg(test)]
+        test_hook::record(&self.system_dir, "listeners stopped".to_string());
         if let Some(mcp) = mcp {
             mcp.shutdown_timeout(RUNTIME_SHUTDOWN);
         }
@@ -598,11 +614,12 @@ async fn serve_http(
 /// directory: tests share the process.
 #[cfg(test)]
 pub(crate) mod test_hook {
+    use crate::backup::BackupManager;
     use crate::control::resources::{tests::FakeProbe, Probe, ResourceWatch};
     use crate::control::ShardOwners;
     use crate::metrics::MetricsStore;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
     use std::time::Duration;
 
     fn probes() -> &'static Mutex<HashMap<String, Arc<FakeProbe>>> {
@@ -719,6 +736,20 @@ pub(crate) mod test_hook {
     /// The engines of data shard `shard` of the running server on `system_dir`.
     pub(crate) fn owners(system_dir: &str, shard: usize) -> ShardOwners {
         shard_owners().lock().unwrap().get(&(system_dir.to_string(), shard)).cloned().expect("a running data shard")
+    }
+
+    fn backups() -> &'static Mutex<HashMap<String, Weak<BackupManager>>> {
+        static BACKUPS: OnceLock<Mutex<HashMap<String, Weak<BackupManager>>>> = OnceLock::new();
+        BACKUPS.get_or_init(Default::default)
+    }
+
+    pub(crate) fn register_backup(system_dir: &str, manager: &Arc<BackupManager>) {
+        backups().lock().unwrap().insert(system_dir.to_string(), Arc::downgrade(manager));
+    }
+
+    /// The backup manager of the running server on `system_dir`.
+    pub(crate) fn backup(system_dir: &str) -> Arc<BackupManager> {
+        backups().lock().unwrap().get(system_dir).and_then(Weak::upgrade).expect("a running server with backups")
     }
 
     fn faults() -> &'static Mutex<Vec<(String, &'static str)>> {
@@ -3172,5 +3203,140 @@ mod tests {
         std::thread::spawn(move || done_tx.send(server.shutdown().is_ok()));
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(30)), Ok(true), "shutdown did not finish");
         assert_eq!(dropped_rx.try_recv(), Ok(true), "the engine shut down while a read was still running");
+    }
+
+    /// Asserts that the server on `system_dir` recorded `expected` in this order.
+    fn assert_recorded_in_order(system_dir: &str, expected: &[&str]) {
+        let events = test_hook::recorded(system_dir);
+        let positions = expected.iter().map(|event| {
+            events.iter().position(|e| e == event).unwrap_or_else(|| panic!("no '{event}' in {events:?}"))
+        });
+        assert!(positions.is_sorted(), "{expected:?} in {events:?}");
+    }
+
+    /// Shuts `server` down beside the test, which goes on once `event` is
+    /// recorded; the receiver gets whether the shutdown succeeded.
+    fn shut_down_until(server: ServerHandle, event: &str) -> std::sync::mpsc::Receiver<bool> {
+        let system_dir = server.system_dir.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(server.shutdown().is_ok()));
+        // Upper bound against hanging only.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !test_hook::recorded(&system_dir).iter().any(|e| e == event) {
+            assert!(Instant::now() < deadline, "no '{event}' in {:?}", test_hook::recorded(&system_dir));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done_rx
+    }
+
+    // A shutdown fails a running re-index ahead of its next chunk, and the
+    // engines flush only after that.
+    #[test]
+    fn shutdown_reindex_a_server_stop_ends_a_running_reindex_before_the_flush() {
+        use crate::engines::json::ReindexStatus;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.json.enabled = true;
+        cfg.multicore.shards = 1;
+        let system_dir = cfg.storage.system_dir.clone();
+        let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
+        let addr = server.http_addr.expect("HTTP listener enabled");
+        let client = tokio::runtime::Runtime::new().unwrap();
+        let json = test_hook::owners(&system_dir, 0).json.expect("the JSON engine runs");
+        let hook = json.park_reindex_step_for_test();
+        let task = client.block_on(async {
+            for key in ["a", "b"] {
+                let put = with_body("PUT", &format!("/store-api/json/default/documents/{key}"), r#"{"city": "Essen"}"#);
+                assert_eq!(request(addr, &put).await.0, 201);
+            }
+            let index = json!({ "field": "city", "type": "string" }).to_string();
+            assert_eq!(request(addr, &with_body("POST", "/store-api/json/default/indexes", &index)).await.0, 201);
+            let (status, body) = request(addr, &with_body("POST", "/store-api/json/default/reindex", "{}")).await;
+            assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+            hook.reached.notified().await;
+            serde_json::from_slice::<Value>(&body).unwrap()["task_id"].as_str().unwrap().to_string()
+        });
+
+        let done = shut_down_until(server, "shard 0 stopping re-index");
+        assert_eq!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        hook.release.notify_one();
+        // Upper bound against hanging only.
+        assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(true), "shutdown did not finish");
+        let status = json.get_reindex_status("default", &task);
+        let Some(ReindexStatus::Failed { error, processed: 0 }) = status else { panic!("got: {status:?}") };
+        assert_eq!(error, "the server is shutting down; start the re-index again after the restart");
+        assert_recorded_in_order(&system_dir, &["shard 0 draining", "shard 0 re-index stopped", "shard 0 flushed"]);
+    }
+
+    // Backups and restores end before the resource watch and before any shard
+    // drains, the re-indexes of a shard before its flush.
+    #[test]
+    fn shutdown_order_background_jobs_stop_before_the_shards_drain() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.json.enabled = true;
+        cfg.multicore.shards = 2;
+        let system_dir = cfg.storage.system_dir.clone();
+        Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap().shutdown().unwrap();
+
+        assert_recorded_in_order(&system_dir, &["background jobs stopped", "system loops stopped"]);
+        for shard in 0..2 {
+            let of_shard = ["draining", "re-index stopped", "flushed"].map(|event| format!("shard {shard} {event}"));
+            let [draining, stopped, flushed] = of_shard.each_ref().map(String::as_str);
+            assert_recorded_in_order(&system_dir, &["background jobs stopped", draining, stopped, flushed]);
+        }
+    }
+
+    // A shutdown cancels a running backup, waits for its end before any shard
+    // drains, and leaves no file of it.
+    #[test]
+    fn shutdown_order_a_server_stop_cancels_a_running_backup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.multicore.shards = 1;
+        let system_dir = cfg.storage.system_dir.clone();
+        let backups = PathBuf::from(&cfg.backup.dir);
+        let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
+        let addr = server.http_addr.expect("HTTP listener enabled");
+        let client = tokio::runtime::Runtime::new().unwrap();
+        let hook = test_hook::backup(&system_dir).park_stop_check_for_test();
+        let id = client.block_on(async {
+            for key in ["a", "b", "c"] {
+                let put = with_body("PUT", &format!("/store-api/kv/default/keys/{key}"), "v");
+                assert_eq!(request(addr, &put).await.0, 200);
+            }
+            let (status, body) = request(addr, &with_body("POST", "/store-api/backups", r#"{"scope": "all"}"#)).await;
+            assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+            hook.reached.notified().await;
+            serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string()
+        });
+        assert!(backups.join(format!("{id}.ndjson.part")).exists());
+
+        let done = shut_down_until(server, "stopping background jobs");
+        assert_eq!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        hook.release.notify_one();
+        // Upper bound against hanging only.
+        assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(true), "shutdown did not finish");
+        for file in [format!("{id}.ndjson"), format!("{id}.ndjson.part")] {
+            assert!(!backups.join(&file).exists(), "{file}");
+        }
+        assert_recorded_in_order(&system_dir, &["background jobs stopped", "shard 0 draining"]);
+    }
+
+    // The backup schedules start nothing while the listeners still drain.
+    #[test]
+    fn shutdown_order_jobs_are_told_to_stop_before_the_listeners_stop() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.multicore.shards = 1;
+        let system_dir = cfg.storage.system_dir.clone();
+        let server = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).unwrap();
+        let backup = test_hook::backup(&system_dir);
+        let stopping_before = backup.is_stopping();
+        server.shutdown().unwrap();
+
+        assert!(!stopping_before && backup.is_stopping());
+        let expected = ["background jobs told to stop", "listeners stopped", "stopping background jobs"];
+        assert_recorded_in_order(&system_dir, &expected);
     }
 }

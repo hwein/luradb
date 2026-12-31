@@ -3,13 +3,12 @@
 //! kv-pairs -> json-domains -> index-definitions -> docs -> rel-domains ->
 //! tables -> views -> rows -> auth -> checksum).
 
-use super::{BackupError, BackupScope};
+use super::{BackupError, BackupScope, JobStop};
 use crate::auth::{DomainPermission, UserRecord, PREFIX_PERM, PREFIX_USER};
 use crate::control::{ControlPlane, Cut, DomainEntry, Engine, Lifecycle};
 use crate::core::coop::YieldEvery;
 use crate::engines::json::IndexFieldType;
 use crate::engines::lsm::domain::now_secs;
-use crate::engines::lsm::engine::LsmStorageEngine;
 use crate::engines::lsm::{GetResult, Snapshot};
 use crate::engines::rel::{CatalogEntry, ColumnDef, DefaultValue, ScalarValue, TableSchema};
 use anyhow::Context;
@@ -353,6 +352,8 @@ pub(crate) struct BackupParams<'a> {
     /// Takes the cuts; each domain is read on the instance of its owner, the
     /// auth records on the system store.
     pub control: &'a ControlPlane,
+    /// Ends the export at its next checkpoint.
+    pub stop: &'a JobStop,
     pub scan_batch_size: usize,
     pub scan_pause_ms: u64,
 }
@@ -483,6 +484,7 @@ impl PartFile {
 }
 
 async fn write_backup_file(params: &BackupParams<'_>) -> anyhow::Result<()> {
+    params.stop.check("job").await?;
     // include_auth only ever applies to all/kv -- other scopes silently
     // ignore the flag.
     let export_auth = params.include_auth && matches!(params.scope, BackupScope::All | BackupScope::Kv);
@@ -549,8 +551,7 @@ async fn write_backup_file(params: &BackupParams<'_>) -> anyhow::Result<()> {
     }
 
     if let (true, Some(cut)) = (export_auth, &kv_cut) {
-        write_auth_section(&mut out, &mut hasher, &mut lines, params.control.system_store(), cut.system.snapshot())
-            .await?;
+        write_auth_section(&mut out, &mut hasher, &mut lines, params, cut.system.snapshot()).await?;
     }
 
     let sha256 = hex::encode(hasher.finalize());
@@ -571,6 +572,7 @@ async fn write_kv_section(
     cut: &Cut,
 ) -> anyhow::Result<()> {
     for domain in &params.resolved.kv_domains {
+        params.stop.check("domain").await?;
         write_line(
             out,
             hasher,
@@ -605,7 +607,7 @@ async fn write_kv_section(
                 &KvLine { t: "kv".to_string(), domain: domain.name.clone(), k: hex::encode(key), v, expires_at },
             )
             .await?;
-            maybe_pause(i, params.scan_batch_size, params.scan_pause_ms).await;
+            maybe_pause(params.stop, "batch", i, params.scan_batch_size, params.scan_pause_ms).await?;
         }
     }
     Ok(())
@@ -616,12 +618,16 @@ async fn write_auth_section(
     out: &mut PartFile,
     hasher: &mut Sha256,
     lines: &mut u64,
-    engine: &LsmStorageEngine,
+    params: &BackupParams<'_>,
     snapshot: &Snapshot,
 ) -> anyhow::Result<()> {
+    let engine = params.control.system_store();
     let mut coop = YieldEvery::new(EXPORT_KEY_YIELD_INTERVAL);
     let user_keys = engine.scan_keys_with_snapshot(PREFIX_USER.as_bytes(), snapshot).await?;
-    for key in &user_keys {
+    for (i, key) in user_keys.iter().enumerate() {
+        if i.is_multiple_of(params.scan_batch_size) {
+            params.stop.check("auth").await?;
+        }
         coop.tick().await;
         let (result, _) = engine.get_with_expiry(key, snapshot).await?;
         if let GetResult::Present(bytes) = result {
@@ -631,7 +637,10 @@ async fn write_auth_section(
     }
 
     let perm_keys = engine.scan_keys_with_snapshot(PREFIX_PERM.as_bytes(), snapshot).await?;
-    for key in &perm_keys {
+    for (i, key) in perm_keys.iter().enumerate() {
+        if i.is_multiple_of(params.scan_batch_size) {
+            params.stop.check("auth").await?;
+        }
         coop.tick().await;
         let (result, _) = engine.get_with_expiry(key, snapshot).await?;
         if let GetResult::Present(bytes) = result {
@@ -650,6 +659,7 @@ async fn write_json_section(
     cut: &Cut,
 ) -> anyhow::Result<()> {
     for domain in &params.resolved.json_domains {
+        params.stop.check("domain").await?;
         write_line(
             out,
             hasher,
@@ -699,7 +709,7 @@ async fn write_json_section(
                 )
                 .await?;
             }
-            maybe_pause(i, params.scan_batch_size, params.scan_pause_ms).await;
+            maybe_pause(params.stop, "batch", i, params.scan_batch_size, params.scan_pause_ms).await?;
         }
     }
     Ok(())
@@ -716,6 +726,7 @@ async fn write_rel_section(
     cut: &Cut,
 ) -> anyhow::Result<()> {
     for domain in &params.resolved.rel_domains {
+        params.stop.check("domain").await?;
         let name = &domain.name;
         write_line(
             out,
@@ -748,6 +759,7 @@ async fn write_rel_section(
 
         let mut coop = YieldEvery::new(EXPORT_KEY_YIELD_INTERVAL);
         for table in &tables {
+            params.stop.check("table").await?;
             let mut scan = rel.rows_at(name, table, snapshot).await?;
             let mut i = 0;
             loop {
@@ -761,7 +773,7 @@ async fn write_rel_section(
                     let line =
                         RelRowLine { t: "rel-row".to_string(), domain: name.clone(), table: table.name.clone(), row };
                     write_line(out, hasher, lines, &line).await?;
-                    maybe_pause(i, params.scan_batch_size, params.scan_pause_ms).await;
+                    maybe_pause(params.stop, "batch", i, params.scan_batch_size, params.scan_pause_ms).await?;
                     i += 1;
                 }
             }
@@ -791,10 +803,19 @@ async fn write_line(
     Ok(())
 }
 
-pub(crate) async fn maybe_pause(i: usize, batch_size: usize, pause_ms: u64) {
+/// After every `batch_size`-th entry, a checkpoint `at` and the pause.
+pub(crate) async fn maybe_pause(
+    stop: &JobStop,
+    at: &'static str,
+    i: usize,
+    batch_size: usize,
+    pause_ms: u64,
+) -> Result<(), BackupError> {
     if batch_size > 0 && (i + 1).is_multiple_of(batch_size) {
+        stop.check(at).await?;
         compio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -858,6 +879,7 @@ mod tests {
             schedule: None,
             resolved: &resolved,
             control,
+            stop: &JobStop::default(),
             scan_batch_size: 500,
             scan_pause_ms: 0,
         };
@@ -966,6 +988,7 @@ mod tests {
                     schedule: None,
                     resolved: &resolved,
                     control: &control,
+                    stop: &JobStop::default(),
                     scan_batch_size: 1,
                     scan_pause_ms: 1,
                 };
@@ -1128,6 +1151,7 @@ mod tests {
                     schedule: None,
                     resolved: &resolved,
                     control: &control,
+                    stop: &JobStop::default(),
                     scan_batch_size: 1,
                     scan_pause_ms: 300,
                 };
@@ -1350,6 +1374,7 @@ mod tests {
                 schedule: None,
                 resolved: &resolved,
                 control: &fx.control,
+                stop: &JobStop::default(),
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
             };

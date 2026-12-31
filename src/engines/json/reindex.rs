@@ -8,7 +8,8 @@
 //! deleted mid-run ends the task as `Failed`). It registers as a write, so an
 //! index change waits for it, and covers only the indexes the run started with
 //! that still exist: one deleted or created mid-run, even on the same field,
-//! gets no entries and loses none; the run goes on for the others.
+//! gets no entries and loses none; the run goes on for the others. A shutdown
+//! ends a run as `Failed` ahead of its next chunk and keeps what it wrote.
 
 use super::document::{doc_scan_prefix, generate_uuid_v4, parse_doc_key, DOC_KEY_OVERHEAD};
 use super::domain::JsonDomain;
@@ -20,6 +21,7 @@ use crate::engines::lsm::engine::BatchOp;
 use crate::engines::StorageEngine;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +110,21 @@ impl ReindexTasks {
     }
 }
 
+/// Takes the domain out of the running re-indexes when its task ends, on
+/// every exit path: otherwise a panic would refuse every later re-index of the
+/// domain and hold up the shutdown.
+struct ReindexGuard {
+    engine: Arc<JsonEngine>,
+    domain: String,
+}
+
+impl Drop for ReindexGuard {
+    fn drop(&mut self) {
+        self.engine.reindex_running.lock().remove(&self.domain);
+        self.engine.reindex_idle.notify_waiters();
+    }
+}
+
 impl JsonEngine {
     /// Starts a background re-index over ALL active indexes of the domain.
     pub fn reindex_domain(self: &Arc<Self>, domain: &str) -> Result<ReindexResult, JsonStoreError> {
@@ -140,6 +157,33 @@ impl JsonEngine {
         self.reindex_tasks.read().status(domain, task_id)
     }
 
+    /// Ends every re-index at its next chunk and returns once none runs.
+    pub async fn stop_reindex(&self) {
+        self.reindex_stopping.store(true, Ordering::Relaxed);
+        for (domain, id) in self.reindex_running.lock().iter() {
+            tracing::info!("[reindex] waiting for re-index {id} of domain '{domain}' to stop at its next checkpoint");
+        }
+        loop {
+            let mut idle = std::pin::pin!(self.reindex_idle.notified());
+            idle.as_mut().enable();
+            if self.reindex_running.lock().is_empty() {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    /// Parks a re-index ahead of the next chunk no other hook takes.
+    #[cfg(test)]
+    pub(crate) fn park_reindex_step_for_test(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
+        self.reindex_step_parked.push()
+    }
+
+    #[cfg(test)]
+    fn panic_next_reindex_for_test(&self) {
+        self.panic_next_reindex.store(true, Ordering::Relaxed);
+    }
+
     fn spawn_reindex(
         self: &Arc<Self>,
         dom: JsonDomain,
@@ -159,10 +203,10 @@ impl JsonEngine {
         let status = ReindexStatus::Running { processed: 0, total_estimated: 0 };
         self.reindex_tasks.write().start(&task_id, &dom.name, status.clone());
 
-        let engine = Arc::clone(self);
+        let running = ReindexGuard { engine: Arc::clone(self), domain: dom.name.clone() };
         let tid = task_id.clone();
-        let domain_name = dom.name.clone();
         compio::runtime::spawn(async move {
+            let ReindexGuard { engine, domain } = &running;
             let started = std::time::Instant::now();
             let mut visited = Visited::default();
             let result = engine.run_reindex(&tid, &dom, &defs, &mut visited).await;
@@ -174,12 +218,11 @@ impl JsonEngine {
                     duration_secs: started.elapsed().as_secs(),
                 },
                 Err(e) => {
-                    tracing::warn!("[reindex] task {tid} failed after {processed} docs: {e}");
+                    tracing::warn!("[reindex] task {tid} of domain '{domain}' failed after {processed} docs: {e}");
                     ReindexStatus::Failed { error: e.to_string(), processed }
                 }
             };
             engine.reindex_tasks.write().finish(&tid, final_status);
-            engine.reindex_running.lock().remove(&domain_name);
         })
         .detach();
         Ok(ReindexResult { task_id, status })
@@ -196,6 +239,7 @@ impl JsonEngine {
         let keys = self.engine.scan_keys(&doc_scan_prefix(&dom.system_prefix)).await?;
         let total = keys.len() as u64;
         self.set_running_status(task_id, 0, total);
+        self.check_reindex_stop()?;
 
         // One yield per chunk — the chunk itself is bounded.
         let mut coop = YieldEvery::new(1);
@@ -208,6 +252,7 @@ impl JsonEngine {
         drop(keys);
 
         for def in defs {
+            self.check_reindex_stop()?;
             let entries = self.engine.scan_keys(&index_field_prefix(&dom.system_prefix, &def.field)).await?;
             for chunk in entries.chunks(self.reindex_batch_size) {
                 coop.tick().await;
@@ -216,6 +261,23 @@ impl JsonEngine {
             }
         }
         Ok(())
+    }
+
+    fn check_reindex_stop(&self) -> Result<(), JsonStoreError> {
+        if self.reindex_stopping.load(Ordering::Relaxed) {
+            return Err(JsonStoreError::ShuttingDown);
+        }
+        Ok(())
+    }
+
+    /// Runs ahead of every chunk, before it takes the write shards.
+    async fn begin_reindex_step(&self) -> Result<(), JsonStoreError> {
+        #[cfg(test)]
+        {
+            self.reindex_step_parked.pause().await;
+            assert!(!self.panic_next_reindex.swap(false, Ordering::Relaxed), "a test makes the re-index panic");
+        }
+        self.check_reindex_stop()
     }
 
     fn set_running_status(&self, task_id: &str, processed: u64, total: u64) {
@@ -231,8 +293,7 @@ impl JsonEngine {
         chunk: &[Vec<u8>],
         visited: &mut Visited,
     ) -> Result<(), JsonStoreError> {
-        #[cfg(test)]
-        self.reindex_step_parked.pause().await;
+        self.begin_reindex_step().await?;
         // read → existence check → write of a chunk runs under every write
         // shard so concurrent updates/deletes cannot be overwritten with
         // stale index entries — the chunk's keys are not known upfront.
@@ -307,8 +368,7 @@ impl JsonEngine {
         def: &IndexDefinition,
         chunk: &[Vec<u8>],
     ) -> Result<(), JsonStoreError> {
-        #[cfg(test)]
-        self.reindex_step_parked.pause().await;
+        self.begin_reindex_step().await?;
         let _guards = self.lock_shards((0..DOC_WRITE_SHARDS).collect()).await;
         self.domains.require_active(&dom.name)?;
         let registration = self.indexes.begin_write(&dom.name);
@@ -1111,6 +1171,114 @@ mod tests {
             completes(&json, "default", &task, 1).await;
             assert_eq!(found(&json, "n", FilterCondition::Eq(json!(7))).await, ["a"]);
             assert!(json.engine().get(&seven).await.unwrap().is_some());
+        })
+    }
+
+    const SHUTTING_DOWN: &str = "the server is shutting down; start the re-index again after the restart";
+
+    fn assert_stopped(status: ReindexStatus, documents: u64) {
+        let ReindexStatus::Failed { error, processed } = status else { panic!("got: {status:?}") };
+        assert_eq!((error.as_str(), processed), (SHUTTING_DOWN, documents));
+    }
+
+    /// Two documents, not in the index on their field yet.
+    async fn two_unindexed_documents(json: &Arc<JsonEngine>, domain: &str) {
+        for key in ["a", "b"] {
+            json.put_document(domain, key, json!({"city": "Essen"})).await.unwrap();
+        }
+        json.create_index(domain, "city", IndexFieldType::String).await.unwrap();
+    }
+
+    fn two_stops(json: &Arc<JsonEngine>) -> [compio::runtime::JoinHandle<()>; 2] {
+        [(); 2].map(|()| {
+            let json = Arc::clone(json);
+            compio::runtime::spawn(async move { json.stop_reindex().await })
+        })
+    }
+
+    async fn still_wait(stops: &[compio::runtime::JoinHandle<()>]) {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(stops.iter().all(|stop| !stop.is_finished()), "a stop did not wait for the re-index");
+    }
+
+    /// Upper bound against hanging only.
+    async fn all_end(stops: impl IntoIterator<Item = compio::runtime::JoinHandle<()>>) {
+        for stop in stops {
+            compio::time::timeout(std::time::Duration::from_secs(5), stop).await.expect("the stop never ends").unwrap();
+        }
+    }
+
+    // 27. A stop waits for the running re-indexes of every domain, and each
+    //     ends as failed ahead of its next chunk.
+    #[test]
+    fn shutdown_reindex_waits_for_running_tasks_and_fails_them() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            json.create_domain("other").await.unwrap();
+            for domain in ["default", "other"] {
+                two_unindexed_documents(&json, domain).await;
+            }
+            let [first, second] = std::array::from_fn(|_| json.reindex_step_parked.push());
+            let default = park_reindex(&json, "default", &first).await;
+            let other = park_reindex(&json, "other", &second).await;
+            let stops = two_stops(&json);
+            still_wait(&stops).await;
+
+            second.release.notify_one();
+            assert_stopped(wait_done(&json, "other", &other).await, 0);
+            still_wait(&stops).await;
+
+            first.release.notify_one();
+            all_end(stops).await;
+            assert_stopped(json.get_reindex_status("default", &default).unwrap(), 0);
+            for domain in ["default", "other"] {
+                assert_eq!(json.search_documents(domain, city_query("Essen")).await.unwrap().total, 0, "{domain}");
+            }
+        })
+    }
+
+    // 28. The shutdown of the engine ends a re-index that goes through the
+    //     entries; those it wrote stay.
+    #[test]
+    fn shutdown_reindex_engine_shutdown_stops_in_the_reconciliation() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            json.put_document("default", "a", json!({"city": "Essen"})).await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let [documents, stale] = std::array::from_fn(|_| json.reindex_step_parked.push());
+            let task = park_reindex(&json, "default", &documents).await;
+            documents.release.notify_one();
+            parks_at(&json, "default", &task, &stale).await;
+            let engine = Arc::clone(&json);
+            let shutdown = [compio::runtime::spawn(async move { engine.shutdown().await })];
+            still_wait(&shutdown).await;
+
+            stale.release.notify_one();
+            all_end(shutdown).await;
+            assert_stopped(json.get_reindex_status("default", &task).unwrap(), 1);
+            assert_eq!(json.search_documents("default", city_query("Essen")).await.unwrap().total, 1);
+        })
+    }
+
+    // 29. A re-index that panics neither holds up a stop nor keeps its domain
+    //     taken.
+    #[test]
+    fn shutdown_reindex_ends_after_a_task_that_panicked() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            two_unindexed_documents(&json, "default").await;
+            let hook = json.reindex_step_parked.push();
+            json.panic_next_reindex_for_test();
+            park_reindex(&json, "default", &hook).await;
+            let stops = two_stops(&json);
+            still_wait(&stops).await;
+
+            hook.release.notify_one();
+            all_end(stops).await;
+            assert!(json.reindex_running.lock().is_empty());
+            json.reindex_domain("default").unwrap();
         })
     }
 }

@@ -10,9 +10,10 @@ use super::cron::CronSchedule;
 use super::{cron, BackupError, BackupManager, BackupScope, BackupState};
 use crate::config::BackupScheduleConfig;
 use crate::engines::lsm::domain::now_secs;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Steps back of the clock up to this size (time sync, early timer wake-up)
 /// are ignored; a larger one is treated as a clock correction.
@@ -48,32 +49,27 @@ impl SchedulerEntry {
 pub struct BackupScheduler {
     manager: Arc<BackupManager>,
     entries: Vec<SchedulerEntry>,
-    shutdown: Arc<AtomicBool>,
 }
 
 impl BackupScheduler {
-    pub fn new(
-        manager: Arc<BackupManager>,
-        schedules: &[BackupScheduleConfig],
-        shutdown: Arc<AtomicBool>,
-    ) -> anyhow::Result<Self> {
+    pub fn new(manager: Arc<BackupManager>, schedules: &[BackupScheduleConfig]) -> anyhow::Result<Self> {
         let entries = schedules.iter().map(SchedulerEntry::from_config).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok(Self { manager, entries, shutdown })
+        Ok(Self { manager, entries })
     }
 
-    /// Runs the tick loop until `shutdown` is set (fire-and-forget, matching
-    /// the purger tasks — not joined during graceful shutdown).
-    pub async fn run(self: Arc<Self>) {
-        while !self.shutdown.load(Ordering::Relaxed) {
+    /// Runs the tick loop until the sender of `stop` drops; the shutdown waits
+    /// for its end.
+    pub async fn run(self: Arc<Self>, mut stop: watch::Receiver<()>) {
+        loop {
             // Sleep to the next minute boundary before ticking, like classic
             // cron, so a start inside an already-matching minute does not
             // fire that slot (no catch-up). Sleeping to the boundary instead
             // of a flat 60s also avoids drifting by the tick's own duration
             // each round. A timer that wakes early is caught by `tick`.
             let sleep_secs = 60 - (now_secs() % 60);
-            compio::time::sleep(Duration::from_secs(sleep_secs)).await;
-            if self.shutdown.load(Ordering::Relaxed) {
-                break;
+            tokio::select! {
+                _ = compio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                _ = stop.changed() => break,
             }
             self.tick(now_secs()).await;
         }
@@ -84,11 +80,15 @@ impl BackupScheduler {
     /// computation; no catch-up of missed ticks). A schedule is attempted at
     /// most once per cron minute, whether or not the job starts, unless the
     /// clock was set back by more than `CLOCK_STEP_BACK_TOLERANCE_MINUTES`.
+    /// Starts nothing once the server stops.
     /// Callable directly so tests can drive it without a real 60s sleep loop.
     pub async fn tick(&self, now: u64) {
         let t = cron::civil_from_unix(now);
         let minute = now / 60;
         for entry in &self.entries {
+            if self.manager.is_stopping() {
+                return;
+            }
             let last = entry.last_minute.load(Ordering::Relaxed);
             if last > minute + CLOCK_STEP_BACK_TOLERANCE_MINUTES {
                 tracing::warn!(
@@ -247,7 +247,7 @@ mod tests {
             });
 
             let scheduler =
-                BackupScheduler::new(Arc::clone(&manager), &[always_matching_schedule("nightly")], Arc::new(AtomicBool::new(false)))
+                BackupScheduler::new(Arc::clone(&manager), &[always_matching_schedule("nightly")])
                     .unwrap();
             scheduler.tick(now_secs()).await;
 
@@ -265,7 +265,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (manager, _e, _b) = make_manager().await;
             let scheduler =
-                BackupScheduler::new(Arc::clone(&manager), &[always_matching_schedule("nightly")], Arc::new(AtomicBool::new(false)))
+                BackupScheduler::new(Arc::clone(&manager), &[always_matching_schedule("nightly")])
                     .unwrap();
             manager.control.resources().block_for_test(false, false);
             let now = now_secs();
@@ -285,7 +285,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (manager, _e, _b) = make_manager().await;
             let scheduler =
-                BackupScheduler::new(Arc::clone(&manager), &[always_matching_schedule("nightly")], Arc::new(AtomicBool::new(false)))
+                BackupScheduler::new(Arc::clone(&manager), &[always_matching_schedule("nightly")])
                     .unwrap();
 
             scheduler.tick(now_secs()).await;
@@ -304,7 +304,6 @@ mod tests {
             let scheduler = BackupScheduler::new(
                 Arc::clone(&manager),
                 &[never_matching_schedule("rare")],
-                Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
 
@@ -326,7 +325,6 @@ mod tests {
             let scheduler = BackupScheduler::new(
                 Arc::clone(&manager),
                 &[always_matching_schedule("first"), always_matching_schedule("second")],
-                Arc::new(AtomicBool::new(false)),
             )
             .unwrap();
 
@@ -351,7 +349,7 @@ mod tests {
     }
 
     fn scheduler_with_one_schedule(manager: &Arc<BackupManager>) -> BackupScheduler {
-        BackupScheduler::new(Arc::clone(manager), &[always_matching_schedule("nightly")], Arc::new(AtomicBool::new(false)))
+        BackupScheduler::new(Arc::clone(manager), &[always_matching_schedule("nightly")])
             .unwrap()
     }
 
@@ -399,7 +397,7 @@ mod tests {
     // Keeps more backups than any test here makes, so retention deletes none of them.
     fn scheduler_keeping_ten(manager: &Arc<BackupManager>) -> BackupScheduler {
         let schedule = BackupScheduleConfig { keep_last: 10, ..always_matching_schedule("nightly") };
-        BackupScheduler::new(Arc::clone(manager), &[schedule], Arc::new(AtomicBool::new(false))).unwrap()
+        BackupScheduler::new(Arc::clone(manager), &[schedule]).unwrap()
     }
 
     #[test]
@@ -501,18 +499,46 @@ mod tests {
     fn test_run_does_not_tick_when_shutdown_is_set() {
         crate::core::engine_runtime::block_on(async {
             let (manager, _e, _b) = make_manager().await;
-            let scheduler = Arc::new(
-                BackupScheduler::new(
-                    Arc::clone(&manager),
-                    &[always_matching_schedule("nightly")],
-                    Arc::new(AtomicBool::new(true)),
-                )
-                .unwrap(),
-            );
+            let scheduler = Arc::new(scheduler_with_one_schedule(&manager));
+            let (stop, stopped) = watch::channel(());
+            drop(stop);
 
-            scheduler.run().await;
+            scheduler.run(stopped).await;
 
             assert!(manager.running_job().is_none(), "a shutting-down scheduler must not start a backup");
+        })
+    }
+
+    #[test]
+    fn shutdown_jobs_scheduler_starts_no_backup_once_stopping() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            let scheduler = scheduler_with_one_schedule(&manager);
+            manager.begin_stop();
+            scheduler.tick(now_secs()).await;
+
+            assert!(manager.running_job().is_none());
+            assert!(manager.list_backups().unwrap().is_empty());
+            assert_eq!(std::fs::read_dir(backup_dir.path()).unwrap().count(), 0);
+        })
+    }
+
+    #[test]
+    fn shutdown_order_scheduler_ends_when_stopped() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, _b) = make_manager().await;
+            let scheduler = Arc::new(scheduler_with_one_schedule(&manager));
+            let (stop, stopped) = watch::channel(());
+            let running = compio::runtime::spawn(scheduler.run(stopped));
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!running.is_finished());
+
+            drop(stop);
+            // Upper bound against hanging only.
+            compio::time::timeout(Duration::from_secs(5), running).await.expect("the scheduler never ends").unwrap();
+            assert!(manager.running_job().is_none());
         })
     }
 
@@ -547,7 +573,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (manager, _e, backup_dir) = make_manager().await;
             let failed_after_tick = async |schedule: BackupScheduleConfig| {
-                BackupScheduler::new(Arc::clone(&manager), &[schedule], Arc::new(AtomicBool::new(false)))
+                BackupScheduler::new(Arc::clone(&manager), &[schedule])
                     .unwrap()
                     .tick(now_secs())
                     .await;

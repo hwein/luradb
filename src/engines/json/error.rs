@@ -45,6 +45,9 @@ pub enum JsonStoreError {
          raise json.lsm.max_key_length to at least {len} and re-index"
     )]
     IndexEntryTooLong { len: usize, max: usize },
+    /// Ends a running re-index at its next chunk.
+    #[error("the server is shutting down; start the re-index again after the restart")]
+    ShuttingDown,
     #[error("serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
     #[error("storage error: {0}")]

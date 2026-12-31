@@ -53,6 +53,7 @@ impl From<JsonStoreError> for ApiError {
             JsonStoreError::ReindexInProgress { .. } => StatusCode::CONFLICT,
             JsonStoreError::VersionConflict { .. } => StatusCode::PRECONDITION_FAILED,
             JsonStoreError::PreconditionRequired { .. } => StatusCode::PRECONDITION_REQUIRED,
+            JsonStoreError::ShuttingDown => StatusCode::SERVICE_UNAVAILABLE,
             JsonStoreError::SerializationError(_) => StatusCode::UNPROCESSABLE_ENTITY,
             JsonStoreError::IndexEntryTooLong { .. } | JsonStoreError::StorageError(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

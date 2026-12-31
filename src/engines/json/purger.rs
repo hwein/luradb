@@ -178,11 +178,14 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let json = seeded_engine(&dir).await;
+            let prefix = json.get_domain("doomed").unwrap().system_prefix;
             json.delete_domain("doomed").await.unwrap();
             let purger = purger(&json, 2);
             for _ in 0..12 {
                 purger.purge_tick().await.unwrap();
                 if json.domains.get_domain_any("doomed").is_none() {
+                    let entries = json.engine().scan_keys(&index_domain_prefix(&prefix)).await.unwrap();
+                    assert!(entries.is_empty(), "index entries outlive their domain");
                     return;
                 }
             }

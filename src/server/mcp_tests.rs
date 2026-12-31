@@ -480,6 +480,46 @@ fn doc_named_count_mcp_tools_reach_the_document() {
     );
 }
 
+#[test]
+fn deep_nesting_mcp_put_refuses_and_a_resolved_reference_stays_readable() {
+    with_mcp(
+        |cfg| {
+            cfg.json.enabled = true;
+            cfg.rel.enabled = true;
+            cfg.mcp.read_only = false;
+            cfg.mcp.allow_ddl = true;
+        },
+        |_, mcp| async move {
+            let nested_objects = |n: usize| (1..n).fold(json!({}), |inner, _| json!({"a": inner}));
+            let mut client = Client::new(mcp, None);
+            assert_eq!(client.initialize().await.status, 200);
+            let put = json!({"domain": "default", "key": "deep", "document": nested_objects(122)});
+            let refused = client.call("json_put", put).await;
+            assert!(refused.is_error(), "{}", refused.text());
+            assert_eq!(
+                refused.text(),
+                "HTTP 400 Bad Request: document is nested deeper than 121 levels of arrays and objects; \
+                 store it with fewer nested levels"
+            );
+
+            let calls = [
+                ("json_put", json!({"domain": "default", "key": "edge", "document": nested_objects(121)})),
+                ("sql_ddl", json!({"domain": "default", "sql": "CREATE TABLE t (id INTEGER PRIMARY KEY, doc JSONREF)"})),
+                ("sql_execute", json!({"domain": "default", "sql": "INSERT INTO t VALUES (1, 'edge')"})),
+            ];
+            for (tool, arguments) in calls {
+                let answer = client.call(tool, arguments).await;
+                assert!(!answer.is_error(), "{tool}: {}", answer.text());
+            }
+            let query = json!({"domain": "default", "sql": "SELECT id, doc FROM t", "expand": ["doc"]});
+            let rows = client.call("sql_query", query).await;
+            assert!(!rows.is_error(), "{}", rows.text());
+            let resolved = &rows.result()["structuredContent"]["expanded"]["doc"][0]["document"];
+            assert_eq!(*resolved, nested_objects(121));
+        },
+    );
+}
+
 // Read-only (the default): the write tools are not offered and a direct
 // call is an MCP error.
 #[test]

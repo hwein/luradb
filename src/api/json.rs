@@ -42,7 +42,7 @@ impl From<JsonStoreError> for ApiError {
             JsonStoreError::DomainDeleting(_) => StatusCode::GONE,
             JsonStoreError::DomainAlreadyExists(_) => StatusCode::CONFLICT,
             JsonStoreError::InvalidKey(_) => StatusCode::BAD_REQUEST,
-            JsonStoreError::ReservedField { .. } => StatusCode::BAD_REQUEST,
+            JsonStoreError::ReservedField { .. } | JsonStoreError::TooDeeplyNested { .. } => StatusCode::BAD_REQUEST,
             JsonStoreError::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             JsonStoreError::IndexAlreadyExists { .. } => StatusCode::CONFLICT,
             // Deleting a missing index is a 404; the search handler
@@ -240,7 +240,7 @@ fn parse_preconditions(headers: &HeaderMap) -> Result<Vec<Precondition>, ApiErro
     request_body = Object,
     responses(
         (status = 201, description = "Document created with generated UUIDv4 key", body = DocumentResponse),
-        (status = 400, description = "Reserved top-level field (_key, _version, _content)", body = String, content_type = "text/plain"),
+        (status = 400, description = "Reserved top-level field (_key, _version, _content), or a document nested deeper than 121 levels of arrays and objects", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 413, description = "The document exceeds json.lsm.max_value_size, or the request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
@@ -272,7 +272,7 @@ pub async fn create_document(
     responses(
         (status = 200, description = "Document updated", body = DocumentResponse),
         (status = 201, description = "Document created", body = DocumentResponse),
-        (status = 400, description = "Invalid key, reserved top-level field (_key, _version, _content), or invalid If-Match or If-None-Match header", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid key, reserved top-level field (_key, _version, _content), a document nested deeper than 121 levels of arrays and objects, or invalid If-Match or If-None-Match header", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 412, description = "If-Match or If-None-Match does not hold (version mismatch, missing document, or document already exists); nothing was written", body = String, content_type = "text/plain",
@@ -621,8 +621,9 @@ fn build_search_query(req: SearchRequest) -> Result<SearchQuery, ApiError> {
 /// Imports documents from an NDJSON body in one atomic write:
 /// the documents of a request are stored all together or not at all, never in part.
 /// Lines that fail validation are skipped and reported in errors;
-/// they do not fail the request. Bulk writes take
-/// no preconditions and are not subject to `require_conditional_writes`.
+/// they do not fail the request.
+/// A document nested deeper than 121 levels of arrays and objects fails validation.
+/// Bulk writes take no preconditions and are not subject to `require_conditional_writes`.
 pub async fn bulk_load(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -2036,6 +2037,86 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{body}");
             let doc: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(doc["a"], json!({"_key": 1}), "{body}");
+        })
+    }
+
+    const TOO_DEEP: &str =
+        "document is nested deeper than 121 levels of arrays and objects; store it with fewer nested levels";
+
+    /// `n` nested arrays, the innermost empty.
+    fn nested_arrays(n: usize) -> Value {
+        (1..n).fold(json!([]), |inner, _| json!([inner]))
+    }
+
+    /// `n` nested objects, the innermost empty.
+    fn nested_objects(n: usize) -> Value {
+        (1..n).fold(json!({}), |inner, _| json!({"a": inner}))
+    }
+
+    #[test]
+    fn deep_nesting_rest_put_and_post_answer_400() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            let deep = serde_json::to_string(&nested_arrays(122)).unwrap();
+            let refused = (StatusCode::BAD_REQUEST, TOO_DEEP.to_string());
+            let uri = "/store-api/json/default/documents/deep";
+            assert_eq!(request(&app, Method::PUT, uri, Some(&deep)).await, refused);
+            assert_eq!(request(&app, Method::GET, uri, None).await.0, StatusCode::NOT_FOUND);
+
+            let documents = "/store-api/json/default/documents";
+            assert_eq!(request(&app, Method::POST, documents, Some(&deep)).await, refused);
+            let keys = format!("{documents}?keys_only=true");
+            let (_, body) = request(&app, Method::GET, &keys, None).await;
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["total"], json!(0), "{body}");
+
+            let objects = serde_json::to_string(&nested_objects(122)).unwrap();
+            let missing = "/store-api/json/nope/documents";
+            assert_eq!(request(&app, Method::POST, missing, Some(&objects)).await, refused);
+            let missing = "/store-api/json/nope/documents/x";
+            assert_eq!(request(&app, Method::PUT, missing, Some(&objects)).await, refused);
+
+            let ok = serde_json::to_string(&nested_arrays(121)).unwrap();
+            let uri = "/store-api/json/default/documents/ok";
+            assert_eq!(request(&app, Method::PUT, uri, Some(&ok)).await.0, StatusCode::CREATED);
+            let (status, body) = request(&app, Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["_content"], nested_arrays(121));
+
+            let deeper = serde_json::to_string(&nested_arrays(128)).unwrap();
+            let uri = "/store-api/json/default/documents/deeper";
+            let (status, body) = request(&app, Method::PUT, uri, Some(&deeper)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.starts_with("Failed to parse the request body as JSON"), "{body}");
+        })
+    }
+
+    #[test]
+    fn deep_nesting_rest_bulk_counts_a_deep_document_as_failed() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_app(true).await;
+            let lines = [
+                json!({"_key": "deep", "a": nested_arrays(121)}),
+                json!({"_key": "flat", "a": nested_arrays(120)}),
+                json!({"_key": "wrapped", "_content": nested_arrays(121)}),
+                json!({"_key": "huge", "a": nested_arrays(127)}),
+            ]
+            .map(|line| line.to_string())
+            .join("\n");
+            let (status, body) = request(&app, Method::POST, "/store-api/json/default/bulk", Some(&lines)).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let result: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!((&result["imported"], &result["failed"]), (&json!(2), &json!(2)), "{body}");
+            let errors = result["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 2, "{body}");
+            assert_eq!(errors[0], json!({"key": "deep", "error": TOO_DEEP}));
+            assert_eq!(errors[1]["key"], json!("line 4"));
+            let unreadable = errors[1]["error"].as_str().unwrap();
+            assert!(unreadable.starts_with("invalid JSON: recursion limit exceeded"), "{unreadable}");
+
+            for (key, expected) in [("deep", StatusCode::NOT_FOUND), ("flat", StatusCode::OK), ("wrapped", StatusCode::OK)] {
+                let uri = format!("/store-api/json/default/documents/{key}");
+                assert_eq!(request(&app, Method::GET, &uri, None).await.0, expected, "{key}");
+            }
         })
     }
 

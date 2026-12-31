@@ -1633,6 +1633,40 @@ mod tests {
         })
     }
 
+    #[test]
+    fn deep_nesting_restore_counts_a_deep_document_as_failed() {
+        crate::core::engine_runtime::block_on(async {
+            let nested_arrays = |n: usize| (1..n).fold(json!([]), |inner, _| json!([inner]));
+            let src = instance(true).await;
+            src.create("legacy").await;
+            src.json().put_document("legacy", "ok", json!({"n": 1})).await.unwrap();
+
+            let out_dir = tempfile::TempDir::new().unwrap();
+            let path =
+                src.backup(out_dir.path(), "bk_deep", BackupScope::JsonDomain("legacy".to_string()), false).await;
+            let mut body = body_of(&path);
+            for (key, depth) in [("deep", 122), ("edge", 121)] {
+                let line = json!({
+                    "t": "doc", "domain": "legacy", "key": key, "version": 1, "content": nested_arrays(depth),
+                });
+                body.push(line.to_string());
+            }
+            reseal(&path, &body);
+
+            let dst = instance(true).await;
+            let outcome =
+                dst.restore(out_dir.path(), "bk_deep", RestoreMode::FailIfExists, None, false).await.unwrap();
+
+            assert_eq!((outcome.imported, outcome.failed), (2, 1), "{:?}", outcome.errors);
+            let refused =
+                "document is nested deeper than 121 levels of arrays and objects; store it with fewer nested levels";
+            assert!(outcome.errors.contains(&("deep".to_string(), refused.to_string())), "{:?}", outcome.errors);
+            assert!(dst.json().get_document("legacy", "deep").await.unwrap().is_none());
+            let edge = dst.json().get_document("legacy", "edge").await.unwrap().unwrap();
+            assert_eq!(edge.content, nested_arrays(121));
+        })
+    }
+
     // 3. Roundtrip: domain:<name> touches both engines.
     #[test]
     fn test_roundtrip_domain_scope_both_engines() {

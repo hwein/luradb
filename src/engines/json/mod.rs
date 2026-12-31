@@ -33,8 +33,8 @@ use crate::metrics::{EngineKind, MetricsStore};
 use crate::storage::{file_manager::FileManager, manifest::ManifestManager, vlog::VLog};
 use anyhow::Result;
 use document::{
-    doc_key, generate_uuid_v4, new_generation, reject_reserved_fields, validate_document_key,
-    StoredDocument, DOC_KEY_OVERHEAD,
+    doc_key, generate_uuid_v4, new_generation, reject_deep_nesting, reject_reserved_fields,
+    validate_document_key, StoredDocument, DOC_KEY_OVERHEAD,
 };
 use domain::JsonDomainRegistry;
 use index::IndexRegistry;
@@ -411,6 +411,7 @@ impl JsonEngine {
         content: Value,
     ) -> Result<Document, JsonStoreError> {
         reject_reserved_fields(&content)?;
+        reject_deep_nesting(&content)?;
         let key = generate_uuid_v4();
         let _guard = self.doc_write_locks[Self::shard(domain, &key)].lock().await;
         let dom = self.domains.require_active(domain)?;
@@ -452,6 +453,7 @@ impl JsonEngine {
     ) -> Result<Document, JsonStoreError> {
         validate_document_key(key, self.max_document_key_length)?;
         reject_reserved_fields(&content)?;
+        reject_deep_nesting(&content)?;
         let _guard = self.doc_write_locks[Self::shard(domain, key)].lock().await;
         let dom = self.domains.require_active(domain)?;
         require_preconditions(&dom, preconditions)?;
@@ -1864,6 +1866,102 @@ mod tests {
         let result = json.search_documents("default", query).await.unwrap();
         assert_eq!(result.total, result.documents.len() as u64);
         result.documents.into_iter().map(|d| d.key).collect()
+    }
+
+    const TOO_DEEP: &str =
+        "document is nested deeper than 121 levels of arrays and objects; store it with fewer nested levels";
+
+    /// `n` nested arrays, the innermost empty.
+    fn nested_arrays(n: usize) -> Value {
+        (1..n).fold(json!([]), |inner, _| json!([inner]))
+    }
+
+    /// `n` nested objects around `innermost`, which counts as the first.
+    fn nested_in_objects(n: usize, innermost: Value) -> Value {
+        (1..n).fold(innermost, |inner, _| json!({"a": inner}))
+    }
+
+    fn nested_objects(n: usize) -> Value {
+        nested_in_objects(n, json!({}))
+    }
+
+    fn nested_objects_leaf(n: usize) -> Value {
+        nested_in_objects(n, json!({"a": 1}))
+    }
+
+    #[test]
+    fn deep_nesting_engine_limit_matches_every_output() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let pairs = [
+                (nested_arrays(121), nested_arrays(122)),
+                (nested_objects(121), nested_objects(122)),
+                (nested_objects_leaf(121), nested_objects_leaf(122)),
+                (json!({"a": [nested_objects(119)]}), json!({"a": [nested_objects(120)]})),
+                (json!([nested_arrays(120), 1, "x"]), json!([nested_arrays(121), 1, "x"])),
+                (json!([1, "x", nested_arrays(120)]), json!([1, "x", nested_arrays(121)])),
+                (
+                    json!({"a": 1, "deep": nested_objects(120), "z": 2}),
+                    json!({"a": 1, "deep": nested_objects(121), "z": 2}),
+                ),
+            ];
+            for (i, (at_limit, above)) in pairs.into_iter().enumerate() {
+                let key = format!("at-{i}");
+                json.put_document("default", &key, at_limit.clone()).await.unwrap();
+                let doc = json.get_document("default", &key).await.unwrap().unwrap();
+                assert_eq!(doc.content, at_limit, "pair {i}");
+                let line = bulk::document_to_ndjson_line(&doc);
+                assert_eq!(bulk::parse_ndjson_line(&line).unwrap(), (Some(key), at_limit), "pair {i}");
+
+                let key = format!("above-{i}");
+                let err = json.put_document("default", &key, above).await.unwrap_err();
+                assert!(matches!(err, JsonStoreError::TooDeeplyNested { max: 121 }), "pair {i}: {err}");
+                assert_eq!(err.to_string(), TOO_DEEP);
+                assert!(json.get_document("default", &key).await.unwrap().is_none(), "pair {i}");
+            }
+            let wide = Value::Array(vec![json!([]); 10_000]);
+            json.put_document("default", "wide", wide).await.unwrap();
+            let err = json.create_document("default", nested_arrays(122)).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::TooDeeplyNested { .. }), "{err}");
+            assert_eq!(json.count_documents("default").await.unwrap(), 8);
+        })
+    }
+
+    #[test]
+    fn deep_nesting_engine_rejected_write_keeps_the_stored_document() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.put_document("default", "k", json!({"n": 1})).await.unwrap();
+            let err = json.put_document("default", "k", nested_arrays(122)).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::TooDeeplyNested { .. }), "{err}");
+            let doc = json.get_document("default", "k").await.unwrap().unwrap();
+            assert_eq!((doc.content, doc.version), (json!({"n": 1}), 1));
+
+            let err = json.put_document("nope", "x", nested_arrays(122)).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::TooDeeplyNested { .. }), "{err}");
+            let err = json.put_document("default", "a:b", nested_arrays(122)).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::InvalidKey(_)), "{err}");
+            let reserved = json!({"_key": 1, "a": nested_arrays(121)});
+            let err = json.put_document("default", "r", reserved).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::ReservedField { .. }), "{err}");
+        })
+    }
+
+    #[test]
+    fn deep_nesting_engine_rejects_without_waiting_for_the_write_lock() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let hook = json.write_parked.push();
+            let mut first = put(&json, "default", "k", json!({"n": 1}));
+            hook.reached_by(&mut first).await;
+            let err = ended(put(&json, "default", "k", nested_arrays(122))).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::TooDeeplyNested { .. }), "{err}");
+            assert!(!first.is_finished());
+            hook.release.notify_one();
+            ended(first).await.unwrap();
+            let doc = json.get_document("default", "k").await.unwrap().unwrap();
+            assert_eq!(doc.content, json!({"n": 1}));
+        })
     }
 
     // 45. A delete of an index waits for every write of its domain under way,

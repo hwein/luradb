@@ -3,7 +3,7 @@
 
 use super::document::{
     doc_key, doc_scan_prefix, generate_uuid_v4, new_generation, parse_doc_key,
-    reject_reserved_fields, validate_document_key, Document, StoredDocument,
+    reject_deep_nesting, reject_reserved_fields, validate_document_key, Document, StoredDocument,
 };
 use super::error::JsonStoreError;
 use super::{IndexDefinition, JsonDomain, JsonEngine};
@@ -183,7 +183,7 @@ impl JsonEngine {
                 errors.push((key, e.to_string()));
                 continue;
             }
-            if let Err(e) = reject_reserved_fields(&content) {
+            if let Err(e) = reject_reserved_fields(&content).and_then(|()| reject_deep_nesting(&content)) {
                 failed_lines.push((line, key, e.to_string()));
                 continue;
             }

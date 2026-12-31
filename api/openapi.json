@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.34.0",
+    "version": "0.35.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -1249,7 +1249,7 @@
         "tags": [
           "JSON Document Store"
         ],
-        "summary": "Imports documents from an NDJSON body in one atomic write:\nthe documents of a request are stored all together or not at all, never in part.\nLines that fail validation are skipped and reported in errors;\nthey do not fail the request. Bulk writes take\nno preconditions and are not subject to `require_conditional_writes`.",
+        "summary": "Imports documents from an NDJSON body in one atomic write:\nthe documents of a request are stored all together or not at all, never in part.\nLines that fail validation are skipped and reported in errors;\nthey do not fail the request.\nA document nested deeper than 121 levels of arrays and objects fails validation.\nBulk writes take no preconditions and are not subject to `require_conditional_writes`.",
         "operationId": "bulk_load",
         "parameters": [
           {
@@ -1537,7 +1537,7 @@
             }
           },
           "400": {
-            "description": "Reserved top-level field (_key, _version, _content)",
+            "description": "Reserved top-level field (_key, _version, _content), or a document nested deeper than 121 levels of arrays and objects",
             "content": {
               "text/plain": {
                 "schema": {
@@ -1766,7 +1766,7 @@
             }
           },
           "400": {
-            "description": "Invalid key, reserved top-level field (_key, _version, _content), or invalid If-Match or If-None-Match header",
+            "description": "Invalid key, reserved top-level field (_key, _version, _content), a document nested deeper than 121 levels of arrays and objects, or invalid If-Match or If-None-Match header",
             "content": {
               "text/plain": {
                 "schema": {

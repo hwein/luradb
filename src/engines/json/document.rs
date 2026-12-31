@@ -139,6 +139,28 @@ pub(crate) fn reject_reserved_fields(content: &Value) -> Result<(), JsonStoreErr
     Ok(())
 }
 
+/// `serde_json` reads at most 127 nested arrays and objects, and the deepest
+/// response wraps six levels around a document: a document reference resolved
+/// over MCP.
+pub(crate) const MAX_DOCUMENT_DEPTH: usize = 121;
+
+/// Rejects a document whose deepest path has more than [`MAX_DOCUMENT_DEPTH`]
+/// arrays and objects.
+pub(crate) fn reject_deep_nesting(content: &Value) -> Result<(), JsonStoreError> {
+    fn fits(value: &Value, remaining: usize) -> bool {
+        match value {
+            Value::Array(items) => remaining.checked_sub(1).is_some_and(|rest| items.iter().all(|v| fits(v, rest))),
+            Value::Object(map) => remaining.checked_sub(1).is_some_and(|rest| map.values().all(|v| fits(v, rest))),
+            _ => true,
+        }
+    }
+    if fits(content, MAX_DOCUMENT_DEPTH) {
+        Ok(())
+    } else {
+        Err(JsonStoreError::TooDeeplyNested { max: MAX_DOCUMENT_DEPTH })
+    }
+}
+
 /// Generates a random UUIDv4 string using the existing `rand` + `hex` crates.
 pub(crate) fn generate_uuid_v4() -> String {
     use rand::RngCore;

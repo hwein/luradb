@@ -74,6 +74,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: backups and uploads each get an id of their own and clean up after a failed finish, and POST /store-api/backups answers 507 or 500 when backup.dir accepts no new file.
 - **BREAKING** API: SQL compares INTEGER and REAL values by their exact value in every WHERE, IN and JOIN ON comparison, so an integer beyond 2^53 stored in a REAL column is found only by the value it was stored as; a REAL value against an INTEGER column or primary key and a REAL column joined to an INTEGER column no longer answer 400.
 - **BREAKING** API: JSON number indexes keep the exact value of every number; until a JSON domain with a number index is re-indexed once after the update, `$eq` on a number field misses documents written before the update and `total` may count documents deleted since.
+- **BREAKING** API: PUT /store-api/json/{domain}/documents/{key} and POST /store-api/json/{domain}/documents answer 400 to a document nested deeper than 121 levels of arrays and objects, and POST /store-api/json/{domain}/bulk and a restore count such a document as failed.
 
 ### Security
 

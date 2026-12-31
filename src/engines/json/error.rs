@@ -35,6 +35,8 @@ pub enum JsonStoreError {
     InvalidKey(String),
     #[error("field '{field}' is reserved (_key, _version, _content are store metadata)")]
     ReservedField { field: String },
+    #[error("document is nested deeper than {max} levels of arrays and objects; store it with fewer nested levels")]
+    TooDeeplyNested { max: usize },
     #[error("payload of {size} bytes exceeds maximum of {max} bytes")]
     PayloadTooLarge { size: usize, max: usize },
     /// A re-index cannot remove the entry: the storage refuses its key.

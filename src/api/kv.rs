@@ -1641,6 +1641,7 @@ mod tests {
             let resp = send(&app, Method::DELETE, "/store-api/kv/testdom/keys?prefix=w:", Body::empty()).await;
             assert_eq!(resp.status(), StatusCode::OK);
             assert_eq!(body_json(resp.into_body()).await["deleted"].as_u64().unwrap(), 2);
+            assert_eq!(status_of(&app, "w:1").await, StatusCode::NOT_FOUND);
 
             // 2 delete events x 3 SSE fields each (id/event/data).
             let fields = read_sse_fields(watch_resp.into_body(), 6, std::time::Duration::from_secs(5)).await;
@@ -1896,6 +1897,12 @@ mod tests {
         Some((field, rest.strip_prefix(' ').unwrap_or(rest)))
     }
 
+    /// The status of a GET of `key`: shows that a write is in before a test
+    /// waits for its event.
+    async fn status_of(app: &axum::Router, key: &str) -> StatusCode {
+        send(app, Method::GET, &format!("/store-api/kv/testdom/keys/{key}"), Body::empty()).await.status()
+    }
+
     /// Reads SSE lines (as parsed (field, value) pairs) from a streaming
     /// response body, waiting up to `timeout` per chunk -- avoids hanging on
     /// a stream that (by design) never completes on its own. Blank
@@ -1946,6 +1953,7 @@ mod tests {
             assert_eq!(watch_resp.status(), StatusCode::OK);
 
             send(&app, Method::PUT, "/store-api/kv/testdom/keys/watched", Body::from("v")).await;
+            assert_eq!(status_of(&app, "watched").await, StatusCode::OK);
 
             let fields = read_sse_fields(watch_resp.into_body(), 3, std::time::Duration::from_secs(5)).await;
             assert!(
@@ -1990,6 +1998,7 @@ mod tests {
             // A live write outside the prefix must also stay invisible.
             send(&app, Method::PUT, "/store-api/kv/testdom/keys/item:2", Body::from("v")).await;
             send(&app, Method::PUT, "/store-api/kv/testdom/keys/user:2", Body::from("v")).await;
+            assert_eq!(status_of(&app, "user:2").await, StatusCode::OK);
 
             // 2 full events (user:1 replayed, user:2 live) x 3 fields each
             // (id/event/data) -- read enough to capture both completely.

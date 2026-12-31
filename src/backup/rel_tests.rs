@@ -215,6 +215,13 @@ pub(super) const ARCHIVE_CHANGED: &str = "invalid_backup_file: the archive file 
 
 /// Runs a restore, bounded against hanging only: a stalled purge holds one for minutes.
 pub(super) async fn run_bounded(params: RestoreParams<'_>) -> anyhow::Result<RestoreOutcome> {
+    if params.mode == RestoreMode::Replace {
+        // It waits for a purge, which never ends when deletes are lost.
+        let engine = params.control.owners_of("default").kv.engine();
+        engine.put(b"probe", b"v").await.unwrap();
+        engine.delete(b"probe").await.unwrap();
+        assert_eq!(engine.get(b"probe").await.unwrap(), None, "a delete is lost");
+    }
     compio::time::timeout(Duration::from_secs(10), run_restore(params)).await.expect("the restore never ends")
 }
 

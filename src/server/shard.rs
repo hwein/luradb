@@ -372,17 +372,21 @@ mod tests {
             let (kv, wal) = instance(dir.path(), hooks).await;
             let mut loops = Loops::new();
             let writer = Arc::clone(&kv);
+            let tick_ended = Arc::new(tokio::sync::Notify::new());
+            let ended = Arc::clone(&tick_ended);
             loops.spawn("writer", Duration::from_secs(3600), move || {
-                let kv = Arc::clone(&writer);
+                let (kv, ended) = (Arc::clone(&writer), Arc::clone(&ended));
                 async move {
                     kv.put(b"held", b"v").await?;
                     for _ in 0..50 {
                         tokio::task::yield_now().await;
                     }
-                    kv.put(b"later", b"v").await
+                    let written = kv.put(b"later", b"v").await;
+                    ended.notify_one();
+                    written
                 }
             });
-            hook.reached.notified().await;
+            hook.reached_by(&mut std::pin::pin!(tick_ended.notified())).await;
 
             let storage = Storage { instances: vec![(Engine::Kv, Arc::clone(&kv))], io_engine: None };
             let shutdown = compio::runtime::spawn(async move {

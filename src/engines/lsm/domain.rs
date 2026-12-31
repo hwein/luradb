@@ -1148,6 +1148,13 @@ mod tests {
         next.await.expect("no watch message arrives").unwrap()
     }
 
+    /// Puts `key`; panics if it is not there afterwards, as the test would
+    /// then wait for its event in vain.
+    async fn put_watched(store: &DomainStore, key: &[u8]) {
+        store.put(key, b"v").await.unwrap();
+        assert_eq!(store.get(key).await.unwrap(), GetResult::Present(b"v".to_vec()), "the put is lost");
+    }
+
     // 1. Create domain → get_domain returns it.
     #[test]
     fn test_create_and_get_domain() {
@@ -1414,11 +1421,11 @@ mod tests {
             registry.create_domain("doomed").await.unwrap();
             registry.delete_domain("doomed").await.unwrap();
 
-            let writer = compio::runtime::spawn({
+            let mut writer = compio::runtime::spawn({
                 let (engine, key) = (Arc::clone(&engine), key.clone());
                 async move { engine.write_kv_pair(&key, b"v", None).await }
             });
-            hook.reached.notified().await;
+            hook.reached_by(&mut writer).await;
             let purger = DomainPurger::new(Arc::clone(&engine), Arc::clone(&registry), 100);
             let tick = compio::runtime::spawn(async move { purger.purge_tick().await });
             for _ in 0..20 {
@@ -1623,7 +1630,7 @@ mod tests {
             let mut rx = started.rx;
 
             for i in 0..10 {
-                store.put(format!("k{i}").as_bytes(), b"v").await.unwrap();
+                put_watched(&store, format!("k{i}").as_bytes()).await;
             }
 
             let mut last_id = String::new();
@@ -1667,7 +1674,7 @@ mod tests {
                 _ => panic!("expected window_exceeded"),
             }
 
-            store.put(b"after", b"v").await.unwrap();
+            put_watched(&store, b"after").await;
             match next_message(&mut resumed.rx).await {
                 WatchMessage::Event(e) => assert_eq!(e.key, b"after"),
                 WatchMessage::Gap => panic!("unexpected gap"),
@@ -1714,7 +1721,7 @@ mod tests {
             let mut rx = started.rx;
 
             for i in 0..10 {
-                store.put(format!("k{i}").as_bytes(), b"v").await.unwrap();
+                put_watched(&store, format!("k{i}").as_bytes()).await;
             }
 
             let lagged = async {
@@ -1747,7 +1754,7 @@ mod tests {
             assert!(matches!(started.resume, Resume::Live));
             let mut rx = started.rx;
 
-            store.put(b"only", b"v").await.unwrap();
+            put_watched(&store, b"only").await;
             match next_message(&mut rx).await {
                 WatchMessage::Event(e) => {
                     assert_eq!(e.key, b"only");
@@ -1771,7 +1778,7 @@ mod tests {
 
             let started = store.watch_from(None);
             let mut rx = started.rx;
-            store.put(b"k", b"v").await.unwrap();
+            put_watched(&store, b"k").await;
             let last_id = match next_message(&mut rx).await {
                 WatchMessage::Event(e) => {
                     assert!(e.seq > 0, "id must be assigned even with the ring disabled");
@@ -1823,7 +1830,7 @@ mod tests {
             let mut rx = started.rx;
 
             store_b.put(b"other-domain-key", b"v").await.unwrap();
-            store_a.put(b"mine", b"v").await.unwrap();
+            put_watched(&store_a, b"mine").await;
             match next_message(&mut rx).await {
                 WatchMessage::Event(e) => {
                     assert_eq!(e.key, b"mine", "domain B's key must never reach domain A's live stream");

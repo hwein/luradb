@@ -52,8 +52,9 @@ fn a_client_sees_the_domains_of_both_shards_and_writes_through_their_owner() {
     for name in &domains {
         let create = format!(r#"{{"name":"{name}"}}"#);
         assert_eq!(request(addr, "POST", "/store-api/domains", create.as_bytes()).0, 201);
-        let value = format!("value of {name}");
-        assert_eq!(request(addr, "PUT", &format!("/store-api/kv/{name}/keys/k"), value.as_bytes()).0, 200);
+        let (key, value) = (format!("/store-api/kv/{name}/keys/k"), format!("value of {name}"));
+        assert_eq!(request(addr, "PUT", &key, value.as_bytes()).0, 200);
+        assert_eq!(request(addr, "GET", &key, b""), (200, value.into_bytes()));
     }
 
     let mut child = ChildGuard(spawn_child(&sock, &instance_id, &domains));

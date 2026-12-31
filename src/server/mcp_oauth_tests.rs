@@ -3,7 +3,7 @@
 //! client and a browser send them.
 
 use super::mcp_tests::{create_user, http, mcp_config, rest_call, rest_ok, with_admin, with_mcp, Client};
-use super::tests::{exchange, request};
+use super::tests::{exchange, request, then_shutdown};
 use super::*;
 
 const PUBLIC_URL: &str = "http://localhost:3100";
@@ -598,12 +598,13 @@ fn tokens_survive_a_restart() {
 
     let server = start();
     let mcp = server.mcp_addr.unwrap();
-    client.block_on(async {
-        assert_eq!(whoami(mcp, tokens["access_token"].as_str().unwrap()).await, (200, Some(ADMIN_NAME.to_string())));
-        let (status, _) = refresh(mcp, &client_id, tokens["refresh_token"].as_str().unwrap()).await;
-        assert_eq!(status, 200);
+    then_shutdown(server, || {
+        client.block_on(async {
+            assert_eq!(whoami(mcp, tokens["access_token"].as_str().unwrap()).await, (200, Some(ADMIN_NAME.to_string())));
+            let (status, _) = refresh(mcp, &client_id, tokens["refresh_token"].as_str().unwrap()).await;
+            assert_eq!(status, 200);
+        })
     });
-    server.shutdown().unwrap();
 }
 
 // Tokens are bound to the public URL: after a restart under another one

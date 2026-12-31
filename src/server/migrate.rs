@@ -825,9 +825,10 @@ mod tests {
         let names = two_domains();
         let server = Server::start(Arc::new(config(dir.path(), 1)), Path::new("luradb.toml")).unwrap();
         let addr = server.http_addr.unwrap();
-        tokio::runtime::Runtime::new().unwrap().block_on(fill(addr, &names));
-        let err = migrate_shards(&config(dir.path(), 0), 2).unwrap_err();
-        server.shutdown().unwrap();
+        let err = then_shutdown(server, || {
+            tokio::runtime::Runtime::new().unwrap().block_on(fill(addr, &names));
+            migrate_shards(&config(dir.path(), 0), 2).unwrap_err()
+        });
         assert!(format!("{err:#}").contains("stop the server before changing the shard count"), "{err:#}");
         assert!(format!("{err:#}").contains("is in use by another LuraDB process"), "{err:#}");
 

@@ -1344,7 +1344,7 @@ mod tests {
                 let id = format!("bk_cut_{i}");
                 let (a_done, a_confirmed) = tokio::sync::oneshot::channel();
                 let (go, gate) = tokio::sync::oneshot::channel::<()>();
-                let writer = compio::runtime::spawn({
+                let mut writer = compio::runtime::spawn({
                     let stores = Arc::clone(&stores);
                     async move {
                         stores[0].put(format!("a-{i}").as_bytes(), b"v").await.unwrap();
@@ -1359,9 +1359,7 @@ mod tests {
                     go.send(()).unwrap();
                 } else if i == 1 {
                     go.send(()).unwrap();
-                    // Upper bound against hanging only.
-                    let reached = compio::time::timeout(std::time::Duration::from_secs(10), hook.reached.notified());
-                    reached.await.expect("the held write never reaches its apply");
+                    hook.reached_by(&mut writer).await;
                     let job = compio::runtime::spawn({
                         let (control, out, id) = (Arc::clone(&control), out_dir.path().to_path_buf(), id.clone());
                         async move { backup(&control, &out, &id, BackupScope::Kv, false).await }

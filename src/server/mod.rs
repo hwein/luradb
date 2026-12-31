@@ -1776,22 +1776,23 @@ mod tests {
             let wals = [cfg.storage.wal_path.clone(), cfg.json.wal_path.clone(), cfg.rel.wal_path.clone()];
             let server = Server::start(Arc::new(tuned()), &dir.path().join("luradb.toml")).unwrap();
             let addr = server.http_addr.expect("HTTP listener enabled");
-            tokio::runtime::Runtime::new().unwrap().block_on(async {
-                let writes = [
-                    with_body("PUT", "/store-api/kv/default/keys/hub-probe", "clé"),
-                    with_body("PUT", "/store-api/json/default/documents/hub-probe", r#"{"n": 1}"#),
-                    with_body("POST", "/store-api/rel/default/sql", r#"{"sql": "CREATE TABLE probe (id INTEGER PRIMARY KEY)"}"#),
-                ];
-                for write in writes {
-                    let (status, body) = request(addr, &write).await;
-                    assert!(status < 300, "{status}: {}", String::from_utf8_lossy(&body));
+            then_shutdown(server, || {
+                tokio::runtime::Runtime::new().unwrap().block_on(async {
+                    let writes = [
+                        with_body("PUT", "/store-api/kv/default/keys/hub-probe", "clé"),
+                        with_body("PUT", "/store-api/json/default/documents/hub-probe", r#"{"n": 1}"#),
+                        with_body("POST", "/store-api/rel/default/sql", r#"{"sql": "CREATE TABLE probe (id INTEGER PRIMARY KEY)"}"#),
+                    ];
+                    for write in writes {
+                        let (status, body) = request(addr, &write).await;
+                        assert!(status < 300, "{status}: {}", String::from_utf8_lossy(&body));
+                    }
+                });
+                for wal in &wals {
+                    let len = log_bytes(wal).len() as u64;
+                    assert!(len > crate::core::wal::WAL_HEADER_LEN, "io_engine {io_engine}: {wal} holds no write");
                 }
             });
-            for wal in &wals {
-                let len = log_bytes(wal).len() as u64;
-                assert!(len > crate::core::wal::WAL_HEADER_LEN, "io_engine {io_engine}: {wal} holds no write");
-            }
-            server.shutdown().unwrap();
             for wal in &wals {
                 assert!(holds_only_its_header(wal), "io_engine {io_engine}: {wal}");
             }
@@ -1989,28 +1990,18 @@ mod tests {
     // yet runs on a reader thread, which caches the block; the same read then
     // stays on the frontend, as does one of a key still in the MemTable.
     #[test]
-    #[allow(clippy::disallowed_methods, reason = "the client runs on its own tokio runtime")]
     fn a_point_read_of_an_uncached_sstable_block_runs_on_the_pool_then_inline() {
-        with_tuned_server(
+        with_owner_of(
+            "default",
             // One flush: 300 inline values of 512 bytes outgrow 128 KiB once.
             |cfg| cfg.lsm.memtable_size_threshold = 128 * 1024,
-            |addr| async move {
+            |addr, owners| async move {
                 let value = |i: usize| format!("{i:0>512}");
                 for i in 0..300 {
                     let put = with_body("PUT", &format!("/store-api/kv/default/keys/cold-{i}"), &value(i));
                     assert_eq!(request(addr, &put).await.0, 200);
                 }
-                let mut flushed = false;
-                for _ in 0..500 {
-                    let (status, body) = request(addr, &get("/health")).await;
-                    assert_eq!(status, 200);
-                    if serde_json::from_slice::<Value>(&body).unwrap()["l0_sstable_count"].as_u64().unwrap() >= 1 {
-                        flushed = true;
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                assert!(flushed, "no SSTable was flushed within the poll budget");
+                until_flushed(owners.kv.engine()).await;
 
                 let cold = get("/store-api/kv/default/keys/cold-7");
                 let (status, head, body) = exchange(addr, &cold).await;
@@ -2050,6 +2041,7 @@ mod tests {
     /// Waits until `engine` has an SSTable on level 0.
     #[allow(clippy::disallowed_methods, reason = "the client runs on its own tokio runtime")]
     async fn until_flushed(engine: &crate::engines::lsm::engine::LsmStorageEngine) {
+        assert!(engine.last_applied_lsn() > 0, "there is no write to flush");
         // Upper bound against hanging only.
         for _ in 0..1500 {
             if engine.heartbeat_data().l0_sstable_count >= 1 {
@@ -2630,7 +2622,6 @@ mod tests {
     }
 
     /// Runs `client` against a server on `cfg`, then shuts it down.
-    #[allow(clippy::disallowed_methods, reason = "the client runs on its own tokio runtime")]
     fn serve_on<F, Fut, T>(cfg: LuraConfig, dir: &Path, client: F) -> T
     where
         F: FnOnce(SocketAddr) -> Fut,
@@ -2638,9 +2629,7 @@ mod tests {
     {
         let server = Server::start(Arc::new(cfg), &dir.join("luradb.toml")).unwrap();
         let addr = server.http_addr.expect("HTTP listener enabled");
-        let out = tokio::runtime::Runtime::new().unwrap().block_on(client(addr));
-        server.shutdown().unwrap();
-        out
+        then_shutdown(server, || tokio::runtime::Runtime::new().unwrap().block_on(client(addr)))
     }
 
     fn delete_request(path: &str) -> String {
@@ -2666,6 +2655,7 @@ mod tests {
                 assert_eq!(request(addr, &with_body("POST", "/store-api/domains", &create)).await.0, 201, "{name}");
             }
             assert_eq!(request(addr, &with_body("PUT", "/store-api/json/gone/documents/d", "{}")).await.0, 201);
+            assert_eq!(request(addr, &get("/store-api/json/gone/documents/d")).await.0, 200);
         });
         serve_on(config(true, true), dir.path(), |addr| async move {
             let create = with_body("POST", "/store-api/rel/made/sql", &sql_body("CREATE TABLE t (id INTEGER PRIMARY KEY)"));
@@ -3067,6 +3057,7 @@ mod tests {
             let (mut watch, mut seen) = open("/store-api/kv/default/watch").await;
             let (status, _) = request(addr, &with_body("PUT", "/store-api/kv/default/keys/watched", "v")).await;
             assert_eq!(status, 200);
+            assert_eq!(request(addr, &get("/store-api/kv/default/keys/watched")).await.0, 200);
             read_until(&mut watch, &mut seen, b"data: watched").await;
             assert!(find(&seen, b"event: set").is_some(), "{}", String::from_utf8_lossy(&seen));
 

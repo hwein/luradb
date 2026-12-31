@@ -421,6 +421,7 @@ mod tests {
                     if segment_files(&files.wal).len() >= 4 {
                         break;
                     }
+                    assert!(i < 100, "the log does not grow: {:?}", segment_files(&files.wal));
                     for (shard, domain) in domains.iter().enumerate() {
                         let key = data_key(domain, &format!("k{i}"));
                         shards[shard].put(&key, "clé ✓".repeat(10).as_bytes()).await.unwrap();

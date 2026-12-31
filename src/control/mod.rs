@@ -2331,7 +2331,7 @@ mod tests {
             for (k, engine) in s.engines.iter().enumerate() {
                 engine.put(format!("before-{k}").as_bytes(), b"v").await.unwrap();
             }
-            let writers: Vec<_> = s
+            let mut writers: Vec<_> = s
                 .engines
                 .iter()
                 .enumerate()
@@ -2340,8 +2340,8 @@ mod tests {
                     compio::runtime::spawn(async move { engine.put(format!("held-{k}").as_bytes(), b"v").await })
                 })
                 .collect();
-            for hook in &hooks {
-                hook.reached.notified().await;
+            for (hook, writer) in hooks.iter().zip(&mut writers) {
+                hook.reached_by(writer).await;
             }
 
             let cut = compio::runtime::spawn({
@@ -2392,7 +2392,7 @@ mod tests {
             for i in 0..ROUNDS {
                 let (a_done, a_confirmed) = tokio::sync::oneshot::channel();
                 let (go, gate) = tokio::sync::oneshot::channel::<()>();
-                let writer = compio::runtime::spawn({
+                let mut writer = compio::runtime::spawn({
                     let engines = s.engines.clone();
                     async move {
                         engines[0].put(format!("a-{i}").as_bytes(), b"v").await.unwrap();
@@ -2408,7 +2408,7 @@ mod tests {
                     cut
                 } else if i == 1 {
                     go.send(()).unwrap();
-                    hook.reached.notified().await;
+                    hook.reached_by(&mut writer).await;
                     let cut = compio::runtime::spawn({
                         let control = Arc::clone(&s.control);
                         async move { control.consistent_cut(Engine::Kv).await }
@@ -2507,8 +2507,8 @@ mod tests {
             assert_eq!(s.control.sample_metrics().await.unwrap().total_writes, 2);
 
             let store = s.registries[1].store(&b).await.unwrap();
-            let writer = compio::runtime::spawn(async move { store.put(b"held", b"v").await });
-            hook.reached.notified().await;
+            let mut writer = compio::runtime::spawn(async move { store.put(b"held", b"v").await });
+            hook.reached_by(&mut writer).await;
             let sample = compio::runtime::spawn({
                 let control = Arc::clone(&s.control);
                 async move { control.sample_metrics().await }
@@ -2874,6 +2874,7 @@ mod tests {
             {
                 break;
             }
+            assert!(i < 100, "the log does not grow: {:?}", s.segment_files());
             for (k, domain) in domains.iter().enumerate() {
                 let key = data_key(domain, &format!("k{i}"));
                 s.engines[k].put(&key, LARGE.repeat(8).as_bytes()).await.unwrap();

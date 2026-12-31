@@ -647,7 +647,7 @@ mod tests {
             let mut status = None;
             for _ in 0..500 {
                 status = json.get_reindex_status("default", &result.task_id);
-                if matches!(status, Some(ReindexStatus::Running { total_estimated: 2, .. })) {
+                if !matches!(status, Some(ReindexStatus::Running { total_estimated: 0, .. })) {
                     break;
                 }
                 compio::time::sleep(std::time::Duration::from_millis(5)).await;

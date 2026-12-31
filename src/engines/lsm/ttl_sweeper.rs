@@ -629,8 +629,8 @@ mod tests {
             engine.put_expired_for_test(b"k", b"old").await.unwrap();
             let mut rx = engine.watch_subscribe();
             let sweeper = Arc::new(sweeper(&engine, 1));
-            let sweep = spawn_tick(&sweeper);
-            hook.reached.notified().await;
+            let mut sweep = spawn_tick(&sweeper);
+            hook.reached_by(&mut sweep).await;
 
             engine.put(b"k", b"fresh").await.unwrap();
             engine.flush_all_memtables().await.unwrap();
@@ -660,8 +660,8 @@ mod tests {
             let (engine, _hub) = parking_sweeps(dir.path(), &hook).await;
             engine.put_expired_for_test(b"k", b"old").await.unwrap();
             let mut rx = engine.watch_subscribe();
-            let sweep = spawn_sweep(&engine);
-            hook.reached.notified().await;
+            let mut sweep = spawn_sweep(&engine);
+            hook.reached_by(&mut sweep).await;
 
             engine.freeze_active_memtable();
             let log = log_in(dir.path());
@@ -685,16 +685,16 @@ mod tests {
             engine.put_expired_for_test(b"k", b"old").await.unwrap();
             let mut rx = engine.watch_subscribe();
             let sweeper = Arc::new(sweeper(&engine, 1));
-            let sweep = spawn_tick(&sweeper);
-            hook.reached.notified().await;
+            let mut sweep = spawn_tick(&sweeper);
+            hook.reached_by(&mut sweep).await;
             engine.freeze_active_memtable();
             hook.release.notify_one();
             sweep.await.unwrap().unwrap();
             assert!(drained_deletes(&mut rx).is_empty());
             assert!(sweeper.cursor.lock().is_empty(), "the next tick starts before the key");
 
-            let sweep = spawn_tick(&sweeper);
-            hook.reached.notified().await;
+            let mut sweep = spawn_tick(&sweeper);
+            hook.reached_by(&mut sweep).await;
             hook.release.notify_one();
             sweep.await.unwrap().unwrap();
 
@@ -713,8 +713,8 @@ mod tests {
             let hook = Arc::new(TestHook::default());
             let (engine, hub) = parking_sweeps(dir.path(), &hook).await;
             engine.put_expired_for_test(b"k", b"old").await.unwrap();
-            let sweep = spawn_sweep(&engine);
-            hook.reached.notified().await;
+            let mut sweep = spawn_sweep(&engine);
+            hook.reached_by(&mut sweep).await;
             engine.put(b"k", b"fresh").await.unwrap();
             hook.release.notify_one();
             sweep.await.unwrap().unwrap();
@@ -754,8 +754,8 @@ mod tests {
             let hook = Arc::new(TestHook::default());
             let (engine, hub) = parking_sweeps(dir.path(), &hook).await;
             engine.put_expired_for_test(b"k", b"old").await.unwrap();
-            let sweep = spawn_sweep(&engine);
-            hook.reached.notified().await;
+            let mut sweep = spawn_sweep(&engine);
+            hook.reached_by(&mut sweep).await;
             engine.put(b"k", b"fresh").await.unwrap();
             hook.release.notify_one();
             sweep.await.unwrap().unwrap();

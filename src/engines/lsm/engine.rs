@@ -5671,6 +5671,7 @@ mod tests {
     // not exercised here.
     #[test]
     fn test_watch_event_is_never_seen_before_its_own_apply() {
+        use futures::FutureExt;
         crate::core::engine_runtime::block_on(async {
             let (engine, _dir) = make_engine().await;
             let engine = Arc::new(engine);
@@ -5687,10 +5688,18 @@ mod tests {
                 let e2 = Arc::clone(&engine);
                 let k2 = key.clone();
                 let del_handle = compio::runtime::spawn(async move { e2.delete(k2.as_bytes()).await.unwrap() });
+                let written = futures::future::join(set_handle, del_handle).map(|(set, del)| set.and(del).unwrap()).shared();
 
                 for _ in 0..2 {
-                    let event =
-                        compio::time::timeout(HANG_LIMIT, rx.recv()).await.expect("a write sent no event").unwrap();
+                    let next = async {
+                        tokio::select! {
+                            biased;
+                            event = rx.recv() => event.unwrap(),
+                            // Both writes have ended, and with them their sends.
+                            _ = written.clone() => rx.try_recv().expect("a write sent no event"),
+                        }
+                    };
+                    let event = compio::time::timeout(HANG_LIMIT, next).await.expect("a write never ends");
                     assert_eq!(event.key, key.as_bytes());
                     let (seen_ts, _) = engine.newest_version(key.as_bytes()).await.unwrap().unwrap();
                     assert!(
@@ -5700,8 +5709,7 @@ mod tests {
                     );
                 }
 
-                set_handle.await.unwrap();
-                del_handle.await.unwrap();
+                written.await;
             }
         })
     }
@@ -6660,6 +6668,7 @@ mod tests {
             for i in 0..100u32 {
                 engine.put(format!("k{i:03}").as_bytes(), b"v").await.unwrap();
             }
+            assert_eq!(engine.get(b"k000").await.unwrap(), Some(b"v".to_vec()));
             engine.freeze_active_memtable();
             let before = engine.version();
             assert_eq!((before.immutables.len(), before.flushing.len()), (1, 0));
@@ -7735,6 +7744,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (engine, (reached, release), _dir) = engine_with_batch_hook().await;
             engine.put(b"a", b"old").await.unwrap();
+            assert_eq!(engine.get(b"a").await.unwrap(), Some(b"old".to_vec()));
             async fn read(engine: Arc<LsmStorageEngine>) -> ([Option<Vec<u8>>; 3], Vec<Vec<u8>>) {
                 let mut values = [const { None }; 3];
                 for (value, key) in values.iter_mut().zip([b"n", b"a", b"c"]) {
@@ -8665,11 +8675,11 @@ mod tests {
             let hook = Arc::new(TestHook::default());
             engine.hooks = TestHooks { before_kv_pair_apply: Some((b"held".to_vec(), Arc::clone(&hook))), ..Default::default() };
             let engine = Arc::new(engine);
-            let writer = {
+            let mut writer = {
                 let engine = Arc::clone(&engine);
                 compio::runtime::spawn(async move { engine.put(b"held", b"v").await })
             };
-            hook.reached.notified().await;
+            hook.reached_by(&mut writer).await;
             resources.block_for_test(false, false);
             hook.release.notify_one();
             writer.await.unwrap().unwrap();

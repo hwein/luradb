@@ -1000,6 +1000,24 @@ mod tests {
         })
     }
 
+    // The row routes count like the SQL statements they stand for.
+    #[test]
+    fn test_engine_metrics_count_row_route_writes() {
+        crate::core::engine_runtime::block_on(async {
+            let e = env().await;
+            ok(&e.rel, "default", "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").await;
+            let body = json!({"id": 1, "v": "a"});
+            e.rel.insert_row("default", "t", body.as_object().unwrap(), LinkAuth::full()).await.unwrap();
+            let body = json!({"v": "b"});
+            e.rel.update_row("default", "t", "1", body.as_object().unwrap(), LinkAuth::full()).await.unwrap();
+            e.metrics.tick_all();
+            assert_eq!(e.metrics.engine_metrics()[2].write_ops, 2);
+            e.rel.delete_row("default", "t", "1").await.unwrap();
+            e.metrics.tick_all();
+            assert_eq!(e.metrics.engine_metrics()[2].write_ops, 3);
+        })
+    }
+
     // JSONREF: masked while JSON is disabled, the stored cell is untouched,
     // and the reference is back once JSON is re-enabled. A non-NULL JSONREF
     // write still 409s while JSON stays disabled.

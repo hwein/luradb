@@ -1491,7 +1491,7 @@ mod tests {
 
     // Test 7: unknown table -> 404; a view -> 404, not 400 (proof that
     // count_rows resolves the schema via browse_table, the read-side
-    // resolver, not the write path's require_table); unknown/deleting domain
+    // resolver, not the write path's lock_table); unknown/deleting domain
     // -> 404/410; disabled engine -> 503.
     #[test]
     fn test_count_rows_not_found_view_and_domain_errors() {

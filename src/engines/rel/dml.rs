@@ -254,8 +254,8 @@ impl RelEngine {
 
     /// One INSERT row's checks and batch ops: NOT NULL/text size
     /// → PK dup → row size → UNIQUE → REFERENCES → cross-engine links → index
-    /// entries → row `Put`; `checks` may skip the two link checks, the only
-    /// ones that need `links`, the targets read with `schema`. Returns
+    /// entries → row `Put`; `checks` may skip the two link checks. `links`,
+    /// the targets read with `schema`, serve the REFERENCES check. Returns
     /// the row's PK, for `exec_insert`'s single-row `last_pk`. On an error
     /// `seen_pk`, `seen_unique` and `ops` are as before the call.
     pub(super) async fn stage_insert_row(

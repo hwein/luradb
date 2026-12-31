@@ -102,6 +102,20 @@ pub struct JsonEngine {
     /// changed, before it plans its documents again.
     #[cfg(test)]
     replan_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+    /// Test-only: parks registered writes, one per hook, between computing
+    /// their index keys and writing, also when there is nothing to write.
+    #[cfg(test)]
+    write_parked: crate::engines::lsm::engine::TestHookQueue,
+    /// Test-only: parks a re-index, once per hook, before a chunk of documents
+    /// or entries takes its write shards.
+    #[cfg(test)]
+    reindex_step_parked: crate::engines::lsm::engine::TestHookQueue,
+    /// Test-only: parks searches, one per hook, right before their snapshot.
+    #[cfg(test)]
+    search_before_snapshot: crate::engines::lsm::engine::TestHookQueue,
+    /// Test-only: parks searches, one per hook, right after their snapshot.
+    #[cfg(test)]
+    search_after_snapshot: crate::engines::lsm::engine::TestHookQueue,
 }
 
 impl JsonEngine {
@@ -197,6 +211,14 @@ impl JsonEngine {
             import_parked: SyncMutex::new(None),
             #[cfg(test)]
             replan_parked: SyncMutex::new(None),
+            #[cfg(test)]
+            write_parked: Default::default(),
+            #[cfg(test)]
+            reindex_step_parked: Default::default(),
+            #[cfg(test)]
+            search_before_snapshot: Default::default(),
+            #[cfg(test)]
+            search_after_snapshot: Default::default(),
         }))
     }
 
@@ -285,10 +307,28 @@ impl JsonEngine {
         self.doc_write_locks[Self::shard(domain, key)].lock().await
     }
 
+    /// Registered writes of `domain`.
+    #[cfg(test)]
+    fn running_writes_for_test(&self, domain: &str) -> usize {
+        self.indexes.running_writes_for_test(domain)
+    }
+
+    /// Registered writes an index change of `domain` waits for right now.
+    #[cfg(test)]
+    fn ddl_waits_for_test(&self, domain: &str) -> usize {
+        self.indexes.ddl_waits_for_test(domain)
+    }
+
+    /// Whether the index registry holds an entry for the name `domain`.
+    #[cfg(test)]
+    fn index_register_has_for_test(&self, domain: &str) -> bool {
+        self.indexes.has_domain_for_test(domain)
+    }
+
     /// Creates an index definition on `field` for an existing domain.
     ///
     /// Existing documents are NOT back-indexed here (that is re-indexing);
-    /// new writes pick the index up immediately.
+    /// every write that ends after this returned maintains the index.
     pub async fn create_index(
         &self,
         domain: &str,
@@ -495,12 +535,14 @@ impl JsonEngine {
         let Some(old) = old else {
             return Ok(false);
         };
-        let mut ops: Vec<BatchOp> = self
-            .index_entry_keys(&dom, key, &old.content)
+        let registration = self.indexes.begin_write(&dom.name);
+        let mut ops: Vec<BatchOp> = Self::index_entry_keys(&registration.defs, &dom, key, &old.content)
             .into_iter()
             .map(|key| BatchOp::Delete { key })
             .collect();
         ops.push(BatchOp::Delete { key: doc_key(&dom.system_prefix, key) });
+        #[cfg(test)]
+        self.write_parked.pause().await;
         self.engine.write_batch(ops).await?;
         self.metrics.record_engine_write(EngineKind::Json, start.elapsed().as_micros() as u64);
         Ok(true)
@@ -558,9 +600,10 @@ impl JsonEngine {
                 max: self.max_value_size,
             });
         }
-        let new_keys = self.index_entry_keys(dom, key, &stored.content);
+        let registration = self.indexes.begin_write(&dom.name);
+        let new_keys = Self::index_entry_keys(&registration.defs, dom, key, &stored.content);
         let old_keys = old_content
-            .map(|c| self.index_entry_keys(dom, key, c))
+            .map(|c| Self::index_entry_keys(&registration.defs, dom, key, c))
             .unwrap_or_default();
         let mut ops: Vec<BatchOp> = old_keys
             .difference(&new_keys)
@@ -574,6 +617,8 @@ impl JsonEngine {
         for idx_key in new_keys {
             ops.push(BatchOp::Put { key: idx_key, value: Vec::new() });
         }
+        #[cfg(test)]
+        self.write_parked.pause().await;
         self.engine.write_batch(ops).await?;
         self.metrics.record_engine_write(EngineKind::Json, start.elapsed().as_micros() as u64);
         Ok(Document {
@@ -585,14 +630,10 @@ impl JsonEngine {
         })
     }
 
-    /// All index-entry keys for `content` under the domain's active index
-    /// definitions. Non-indexable values produce no entry.
-    fn index_entry_keys(&self, dom: &JsonDomain, key: &str, content: &Value) -> HashSet<Vec<u8>> {
-        Self::index_entry_keys_by(&self.indexes.get_indexes(&dom.name), dom, key, content)
-    }
-
-    /// [`Self::index_entry_keys`] under the index definitions `defs`.
-    fn index_entry_keys_by(
+    /// All index-entry keys for `content` under the index definitions `defs`;
+    /// a write takes them from its registration. Non-indexable values produce
+    /// no entry.
+    fn index_entry_keys(
         defs: &[IndexDefinition],
         dom: &JsonDomain,
         key: &str,
@@ -1729,6 +1770,456 @@ mod tests {
             json.metrics.tick_all();
             let after_delete = json.metrics.engine_metrics();
             assert_eq!(after_delete[EngineKind::Json as usize].write_ops, 3);
+        })
+    }
+
+    pub(super) type Task<T> = compio::runtime::JoinHandle<T>;
+
+    /// Upper bound against hanging only.
+    const HANG_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// The result of `task`; fails instead of waiting forever.
+    pub(super) async fn ended<T>(task: Task<T>) -> T {
+        compio::time::timeout(HANG_LIMIT, task).await.expect("the task never ends").unwrap()
+    }
+
+    async fn yield_to_tasks() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Waits until an index change of `default` waits for exactly `writes`
+    /// writes; fails once `change` ended instead.
+    pub(super) async fn waits_for<T>(json: &JsonEngine, change: &Task<T>, writes: usize) {
+        let waiting = async {
+            while json.ddl_waits_for_test("default") != writes {
+                assert!(!change.is_finished(), "the index change ended instead of waiting for {writes} writes");
+                tokio::task::yield_now().await;
+            }
+        };
+        compio::time::timeout(HANG_LIMIT, waiting).await.expect("the index change waits for other writes");
+    }
+
+    fn put(
+        json: &Arc<JsonEngine>,
+        domain: &'static str,
+        key: &str,
+        content: Value,
+    ) -> Task<Result<Document, JsonStoreError>> {
+        let (json, key) = (Arc::clone(json), key.to_string());
+        compio::runtime::spawn(async move { json.put_document(domain, &key, content).await })
+    }
+
+    pub(super) fn create_index(
+        json: &Arc<JsonEngine>,
+        domain: &'static str,
+        field: &'static str,
+        field_type: IndexFieldType,
+    ) -> Task<Result<IndexDefinition, JsonStoreError>> {
+        let json = Arc::clone(json);
+        compio::runtime::spawn(async move { json.create_index(domain, field, field_type).await })
+    }
+
+    pub(super) fn delete_index(
+        json: &Arc<JsonEngine>,
+        domain: &'static str,
+        field: &'static str,
+    ) -> Task<Result<(), JsonStoreError>> {
+        let json = Arc::clone(json);
+        compio::runtime::spawn(async move { json.delete_index(domain, field).await })
+    }
+
+    /// A key that starts with `name` and whose write shard in `domain` meets
+    /// `fits`.
+    fn key_on(domain: &str, name: &str, fits: impl Fn(usize) -> bool) -> String {
+        (0..10_000).map(|i| format!("{name}-{i}")).find(|key| fits(JsonEngine::shard(domain, key))).unwrap()
+    }
+
+    /// Keys on `N` different write shards of `default`.
+    fn keys_apart<const N: usize>() -> [String; N] {
+        std::array::from_fn(|n| key_on("default", &format!("k{n}"), |shard| shard % N == n))
+    }
+
+    fn fields(json: &JsonEngine, domain: &str) -> Vec<String> {
+        json.get_indexes(domain).unwrap().into_iter().map(|def| def.field).collect()
+    }
+
+    /// The index entries of `field` in `domain`.
+    pub(super) async fn entries_in(json: &JsonEngine, domain: &str, field: &str) -> Vec<Vec<u8>> {
+        scan_field(json, &json.get_domain(domain).unwrap().system_prefix, field).await
+    }
+
+    /// Key of the entry a write of `key` with `value` makes in an index of
+    /// the type of `value`.
+    pub(super) fn entry_in(json: &JsonEngine, domain: &str, field: &str, value: Value, key: &str) -> Vec<u8> {
+        let field_type = if value.is_number() { IndexFieldType::Number } else { IndexFieldType::String };
+        let encoded = index::encode_index_value(&value, field_type).unwrap();
+        index::index_key(&json.get_domain(domain).unwrap().system_prefix, field, &encoded, key)
+    }
+
+    /// The keys of the documents in `default` whose `field` meets `condition`.
+    pub(super) async fn found(json: &JsonEngine, field: &str, condition: FilterCondition) -> Vec<String> {
+        let query = SearchQuery { filters: HashMap::from([(field.to_string(), condition)]), ..SearchQuery::default() };
+        let result = json.search_documents("default", query).await.unwrap();
+        assert_eq!(result.total, result.documents.len() as u64);
+        result.documents.into_iter().map(|d| d.key).collect()
+    }
+
+    // 45. A delete of an index waits for every write of its domain under way,
+    //     deletes of documents included, and for none of another domain; it
+    //     removes their entries too.
+    #[test]
+    fn json_index_race_delete_waits_only_for_writes_of_its_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            for domain in ["other", "third"] {
+                json.create_domain(domain).await.unwrap();
+            }
+            for domain in ["default", "other"] {
+                json.create_index(domain, "city", IndexFieldType::String).await.unwrap();
+            }
+            let [k1, k2] = keys_apart();
+            let taken = [&k1, &k2].map(|key| JsonEngine::shard("default", key));
+            let kb = key_on("other", "kb", |shard| !taken.contains(&shard));
+            json.put_document("default", &k2, json!({"city": "Bonn"})).await.unwrap();
+
+            let [h2, h1, hb] = std::array::from_fn(|_| json.write_parked.push());
+            let mut w2 = compio::runtime::spawn({
+                let (json, k2) = (Arc::clone(&json), k2.clone());
+                async move { json.delete_document("default", &k2).await }
+            });
+            h2.reached_by(&mut w2).await;
+            let mut w1 = put(&json, "default", &k1, json!({"city": "Essen"}));
+            h1.reached_by(&mut w1).await;
+            let mut wb = put(&json, "other", &kb, json!({"city": "Lyon"}));
+            hb.reached_by(&mut wb).await;
+
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 2).await;
+            assert!(fields(&json, "default").is_empty());
+            ended(create_index(&json, "third", "city", IndexFieldType::String)).await.unwrap();
+            h1.release.notify_one();
+            ended(w1).await.unwrap();
+            waits_for(&json, &delete, 1).await;
+            h2.release.notify_one();
+            assert!(ended(w2).await.unwrap());
+            ended(delete).await.unwrap();
+            assert!(!wb.is_finished());
+            assert!(entries_in(&json, "default", "city").await.is_empty());
+
+            hb.release.notify_one();
+            ended(wb).await.unwrap();
+            assert_eq!(entries_in(&json, "other", "city").await, [entry_in(&json, "other", "city", json!("Lyon"), &kb)]);
+        })
+    }
+
+    // 46. A write that starts while an index is being deleted neither waits
+    //     nor keeps the delete waiting, also one queued behind an earlier
+    //     write of its shard.
+    #[test]
+    fn json_index_race_writes_never_wait_for_index_changes() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let k1 = key_on("default", "k1", |shard| shard > DOC_WRITE_SHARDS / 2);
+            let held = JsonEngine::shard("default", &k1);
+            let k2 = key_on("default", "k2", |shard| shard == held);
+            let k3 = key_on("default", "k3", |shard| shard < held);
+
+            let h1 = json.write_parked.push();
+            let mut w1 = put(&json, "default", &k1, json!({"city": "Essen"}));
+            h1.reached_by(&mut w1).await;
+            let mut w2 = put(&json, "default", &k2, json!({"city": "Bonn"}));
+            yield_to_tasks().await;
+            assert!(!w2.is_finished(), "a key of the held shard must wait");
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 1).await;
+            ended(put(&json, "default", &k3, json!({"city": "Lyon"}))).await.unwrap();
+            let lyon = entry_in(&json, "default", "city", json!("Lyon"), &k3);
+            assert_eq!(json.engine().get(&lyon).await.unwrap(), None);
+
+            let h2 = json.write_parked.push();
+            h1.release.notify_one();
+            ended(w1).await.unwrap();
+            h2.reached_by(&mut w2).await;
+            ended(delete).await.unwrap();
+            assert!(!w2.is_finished());
+            h2.release.notify_one();
+            ended(w2).await.unwrap();
+            assert!(entries_in(&json, "default", "city").await.is_empty());
+        })
+    }
+
+    // 47. Entries of an index whose delete a crash cut short stay until an
+    //     index on the field is created.
+    #[test]
+    fn json_index_race_create_removes_entries_left_by_an_interrupted_delete() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = config_in(dir.path());
+            let (json, _) = bootstrap_on(&config, false).await;
+            json.create_index("default", "a", IndexFieldType::Number).await.unwrap();
+            json.put_document("default", "d", json!({"a": 1})).await.unwrap();
+            json.engine().delete(b"__sys:index:default:a").await.unwrap();
+            json.shutdown().await;
+            drop(json);
+
+            let (json, _) = bootstrap_on(&config, false).await;
+            assert_eq!(entries_in(&json, "default", "a").await, [entry_in(&json, "default", "a", json!(1), "d")]);
+            json.put_document("default", "d", json!({"a": 2})).await.unwrap();
+            json.create_index("default", "a", IndexFieldType::Number).await.unwrap();
+            assert!(entries_in(&json, "default", "a").await.is_empty());
+            assert!(found(&json, "a", FilterCondition::Eq(json!(1))).await.is_empty());
+            json.shutdown().await;
+        })
+    }
+
+    // 48. A create answers once the writes under way have ended: those that
+    //     began before it, and those that began before its definition counts.
+    #[test]
+    fn json_index_race_create_waits_for_writes_under_way() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let [k1, k2, k3] = keys_apart();
+            let [h2, h1] = std::array::from_fn(|_| json.write_parked.push());
+            let mut w2 = put(&json, "default", &k2, json!({"city": "Bonn"}));
+            h2.reached_by(&mut w2).await;
+            let mut w1 = put(&json, "default", &k1, json!({"city": "Essen"}));
+            h1.reached_by(&mut w1).await;
+            let create = create_index(&json, "default", "city", IndexFieldType::String);
+            waits_for(&json, &create, 2).await;
+            assert!(fields(&json, "default").is_empty());
+            ended(put(&json, "default", &k3, json!({"city": "Lyon"}))).await.unwrap();
+            h1.release.notify_one();
+            ended(w1).await.unwrap();
+            waits_for(&json, &create, 1).await;
+            h2.release.notify_one();
+            ended(create).await.unwrap();
+            ended(w2).await.unwrap();
+
+            let (ddl, h4) = (json.indexes.ddl_parked.push(), json.write_parked.push());
+            let mut create = create_index(&json, "default", "n", IndexFieldType::Number);
+            ddl.reached_by(&mut create).await;
+            let mut w4 = put(&json, "default", "k4", json!({"n": 1}));
+            h4.reached_by(&mut w4).await;
+            ddl.release.notify_one();
+            waits_for(&json, &create, 1).await;
+            assert_eq!(fields(&json, "default"), ["city", "n"]);
+            h4.release.notify_one();
+            ended(w4).await.unwrap();
+            ended(create).await.unwrap();
+            json.put_document("default", "k5", json!({"n": 2})).await.unwrap();
+            assert_eq!(entries_in(&json, "default", "n").await, [entry_in(&json, "default", "n", json!(2), "k5")]);
+        })
+    }
+
+    // 49. A write whose future is dropped no longer keeps an index change
+    //     waiting.
+    #[test]
+    fn json_index_race_a_dropped_write_releases_its_registration() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let hook = json.write_parked.push();
+            let mut write = put(&json, "default", "k1", json!({"city": "Essen"}));
+            hook.reached_by(&mut write).await;
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 1).await;
+            assert_eq!(json.running_writes_for_test("default"), 1);
+            drop(write);
+            ended(delete).await.unwrap();
+            assert_eq!(json.running_writes_for_test("default"), 0);
+            assert!(entries_in(&json, "default", "city").await.is_empty());
+            assert!(json.get_document("default", "k1").await.unwrap().is_none());
+        })
+    }
+
+    // 50. An abandoned delete leaves no entry to an index of another type
+    //     created next, not even from a write still under way then; an
+    //     abandoned create leaves neither a definition nor its lock.
+    #[test]
+    fn json_index_race_no_stale_entry_after_an_abandoned_delete() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let [k1, k2] = keys_apart();
+            let hook = json.write_parked.push();
+            let mut write = put(&json, "default", &k1, json!({"city": "Essen"}));
+            hook.reached_by(&mut write).await;
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 1).await;
+            drop(delete);
+            let abandoned = async {
+                while json.ddl_waits_for_test("default") != 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            compio::time::timeout(HANG_LIMIT, abandoned).await.expect("the dropped delete still waits");
+            let create = create_index(&json, "default", "city", IndexFieldType::Number);
+            waits_for(&json, &create, 1).await;
+            ended(put(&json, "default", &k2, json!({"city": 7}))).await.unwrap();
+            hook.release.notify_one();
+            ended(write).await.unwrap();
+            ended(create).await.unwrap();
+            assert!(entries_in(&json, "default", "city").await.is_empty());
+            json.put_document("default", "k3", json!({"city": 5})).await.unwrap();
+            assert_eq!(entries_in(&json, "default", "city").await, [entry_in(&json, "default", "city", json!(5), "k3")]);
+            assert!(found(&json, "city", FilterCondition::Lt(json!(0))).await.is_empty());
+
+            let ddl = json.indexes.ddl_parked.push();
+            let mut create = create_index(&json, "default", "m", IndexFieldType::String);
+            ddl.reached_by(&mut create).await;
+            drop(create);
+            assert_eq!(fields(&json, "default"), ["city"]);
+            assert_eq!(json.engine().get(b"__sys:index:default:m").await.unwrap(), None);
+            ended(create_index(&json, "default", "m", IndexFieldType::String)).await.unwrap();
+        })
+    }
+
+    // 51. A delete of an index waits for the write step of an import and
+    //     removes its entries.
+    #[test]
+    fn json_index_race_delete_waits_for_an_import_step() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let [k1, k2, k3] = keys_apart();
+            let hook = json.write_parked.push();
+            let mut import = compio::runtime::spawn({
+                let json = Arc::clone(&json);
+                let docs = vec![(Some(k1), json!({"city": "Essen"})), (Some(k2), json!({"city": "Bonn"}))];
+                async move { json.bulk_load("default", docs).await }
+            });
+            hook.reached_by(&mut import).await;
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 1).await;
+            ended(put(&json, "default", &k3, json!({"city": "Lyon"}))).await.unwrap();
+            hook.release.notify_one();
+            assert_eq!(ended(import).await.unwrap().imported, 2);
+            ended(delete).await.unwrap();
+            assert!(entries_in(&json, "default", "city").await.is_empty());
+        })
+    }
+
+    // 52. Index changes wait for each other within a domain only; the purger
+    //     waits for one of its domain without keeping writes waiting.
+    #[test]
+    fn json_index_race_index_changes_hold_no_other_domain() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_domain("other").await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let ddl = json.indexes.ddl_parked.push();
+            let mut delete = delete_index(&json, "default", "city");
+            ddl.reached_by(&mut delete).await;
+            ended(create_index(&json, "other", "m", IndexFieldType::String)).await.unwrap();
+            let create = create_index(&json, "default", "m", IndexFieldType::String);
+            yield_to_tasks().await;
+            assert!(!create.is_finished(), "index changes of a domain run one at a time");
+            ddl.release.notify_one();
+            ended(delete).await.unwrap();
+            ended(create).await.unwrap();
+
+            json.create_domain("doomed").await.unwrap();
+            for field in ["x", "y"] {
+                json.create_index("doomed", field, IndexFieldType::String).await.unwrap();
+            }
+            let ddl = json.indexes.ddl_parked.push();
+            let mut delete = delete_index(&json, "doomed", "x");
+            ddl.reached_by(&mut delete).await;
+            json.delete_domain("doomed").await.unwrap();
+            let purger = JsonDomainPurger::new(Arc::clone(&json), 100);
+            let purge = compio::runtime::spawn(async move { purger.purge_tick().await });
+            yield_to_tasks().await;
+            assert!(!purge.is_finished(), "the purger waits for the index change");
+            assert!(json.get_domain_any("doomed").is_some());
+            ended(put(&json, "default", "k", json!({"n": 1}))).await.unwrap();
+            ddl.release.notify_one();
+            ended(delete).await.unwrap();
+            ended(purge).await.unwrap();
+            assert!(json.get_domain_any("doomed").is_none());
+            json.create_domain("doomed").await.unwrap();
+            assert!(fields(&json, "doomed").is_empty(), "a new domain of the name has no index");
+        })
+    }
+
+    // 52b. Indexes loaded at a start and those created after it have
+    //      different ids.
+    #[test]
+    fn json_index_race_ids_stay_unique_after_a_restart() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = config_in(dir.path());
+            let (json, _) = bootstrap_on(&config, false).await;
+            for field in ["a", "b"] {
+                json.create_index("default", field, IndexFieldType::String).await.unwrap();
+            }
+            json.shutdown().await;
+            drop(json);
+
+            let (json, _) = bootstrap_on(&config, false).await;
+            json.create_index("default", "c", IndexFieldType::String).await.unwrap();
+            let ids: HashSet<u64> = json.get_indexes("default").unwrap().iter().map(|def| def.id).collect();
+            assert_eq!(ids.len(), 3);
+            json.shutdown().await;
+        })
+    }
+
+    // 53. An entry too long to delete fails create and delete of its index;
+    //     neither leaves a definition.
+    #[test]
+    fn json_index_race_leftovers_beyond_the_key_limit_fail_create_and_delete() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = |max_key_length| JsonStoreConfig {
+                lsm: crate::config::JsonLsmConfig { max_key_length, ..Default::default() },
+                ..config_in(dir.path())
+            };
+            let (json, _) = bootstrap_on(&config(1000), false).await;
+            json.create_index("default", "tag", IndexFieldType::String).await.unwrap();
+            let prefix = default_prefix(&json).await;
+            for field in ["city", "tag"] {
+                json.engine().put(&index::index_key(&prefix, field, &[b'x'; 700], "a"), b"").await.unwrap();
+            }
+            json.shutdown().await;
+            drop(json);
+
+            let (json, _) = bootstrap_on(&config(700), false).await;
+            let err = json.create_index("default", "city", IndexFieldType::String).await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::StorageError(_)), "got: {err}");
+            assert_eq!(fields(&json, "default"), ["tag"]);
+            assert_eq!(json.engine().get(b"__sys:index:default:city").await.unwrap(), None);
+            let err = json.delete_index("default", "tag").await.unwrap_err();
+            assert!(matches!(err, JsonStoreError::StorageError(_)), "got: {err}");
+            assert!(fields(&json, "default").is_empty());
+            assert_eq!(json.engine().get(b"__sys:index:default:tag").await.unwrap(), None);
+            json.shutdown().await;
+        })
+    }
+
+    // 54. Requests to a domain that does not exist leave nothing in the
+    //     index registry.
+    #[test]
+    fn json_index_race_unknown_domains_leave_no_register_entry() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            let content = json!({"f": "x"});
+            let docs = vec![(Some("k".to_string()), content.clone())];
+            let errors = [
+                json.create_index("nope", "f", IndexFieldType::String).await.unwrap_err(),
+                json.delete_index("nope", "f").await.unwrap_err(),
+                json.put_document("nope", "k", content.clone()).await.unwrap_err(),
+                json.delete_document("nope", "k").await.unwrap_err(),
+                json.bulk_load("nope", docs).await.unwrap_err(),
+            ];
+            for err in errors {
+                assert!(matches!(err, JsonStoreError::DomainNotFound(_)), "got: {err}");
+            }
+            assert!(!json.index_register_has_for_test("nope"));
+            json.create_domain("nope").await.unwrap();
+            json.put_document("nope", "k", content).await.unwrap();
+            assert!(json.index_register_has_for_test("nope"));
         })
     }
 }

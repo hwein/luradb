@@ -151,37 +151,15 @@ pub struct RelEngine {
     /// Test-only: parks row statements, one per hook, between resolving their
     /// table name and waiting for the table lock.
     #[cfg(test)]
-    table_lock_parked: TestHookQueue,
+    table_lock_parked: crate::engines::lsm::engine::TestHookQueue,
     /// Test-only: parks row statements, one per hook, once they read their
     /// table under its lock.
     #[cfg(test)]
-    table_read_parked: TestHookQueue,
+    table_read_parked: crate::engines::lsm::engine::TestHookQueue,
     /// Test-only: parks the next `CREATE INDEX` between writing its entries
     /// and making the index visible.
     #[cfg(test)]
     index_commit_parked: parking_lot::Mutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
-}
-
-/// Test-only: hooks taken front to back.
-#[cfg(test)]
-#[derive(Default)]
-struct TestHookQueue(parking_lot::Mutex<std::collections::VecDeque<Arc<crate::engines::lsm::engine::TestHook>>>);
-
-#[cfg(test)]
-impl TestHookQueue {
-    fn push(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
-        let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
-        self.0.lock().push_back(Arc::clone(&hook));
-        hook
-    }
-
-    /// Parks at the front hook; passes without one.
-    async fn pause(&self) {
-        let hook = self.0.lock().pop_front();
-        if let Some(hook) = hook {
-            hook.pause().await;
-        }
-    }
 }
 
 impl RelEngine {
@@ -288,9 +266,9 @@ impl RelEngine {
             #[cfg(test)]
             sweep_parked: parking_lot::Mutex::new(None),
             #[cfg(test)]
-            table_lock_parked: TestHookQueue::default(),
+            table_lock_parked: Default::default(),
             #[cfg(test)]
-            table_read_parked: TestHookQueue::default(),
+            table_read_parked: Default::default(),
             #[cfg(test)]
             index_commit_parked: parking_lot::Mutex::new(None),
         }))
@@ -389,7 +367,7 @@ impl RelEngine {
     /// The hooks of [`Self::park_next_table_read`] no statement took yet.
     #[cfg(test)]
     pub(crate) fn free_table_read_hooks(&self) -> usize {
-        self.table_read_parked.0.lock().len()
+        self.table_read_parked.len()
     }
 
     /// The hook at which the next `CREATE INDEX` parks.

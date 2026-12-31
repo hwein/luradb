@@ -330,18 +330,25 @@ async fn scan_sstable_for_prefix(
 
 /// Test-only: awaits `wait`, but panics with `never` once it takes too long,
 /// so broken code fails a test instead of hanging it. A thread keeps the
-/// time, as the caller may run on any runtime.
+/// time, as the caller may run on any runtime. Once a wait took too long, the
+/// run has failed and later ones get less time: broken code that hangs many
+/// tests still fails soon.
 #[cfg(test)]
 pub(crate) async fn within_hang_limit(wait: impl std::future::Future<Output = ()>, never: &str) {
+    static EXPIRED: AtomicBool = AtomicBool::new(false);
+    let limit = Duration::from_millis(if EXPIRED.load(Ordering::Relaxed) { 500 } else { 10_000 });
     let (expire, expired) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(10));
+        std::thread::sleep(limit);
         let _ = expire.send(());
     });
     tokio::select! {
         biased;
         _ = wait => {}
-        _ = expired => panic!("{never}"),
+        _ = expired => {
+            EXPIRED.store(true, Ordering::Relaxed);
+            panic!("{never}")
+        }
     }
 }
 
@@ -384,6 +391,33 @@ impl TestHook {
             _ = self.reached.notified() => {}
             ended = task => panic!("the task ended before it parked: {ended:?}"),
         }
+    }
+}
+
+/// Test-only: hooks taken front to back.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestHookQueue(Mutex<std::collections::VecDeque<Arc<TestHook>>>);
+
+#[cfg(test)]
+impl TestHookQueue {
+    pub fn push(&self) -> Arc<TestHook> {
+        let hook = Arc::new(TestHook::default());
+        self.0.lock().push_back(Arc::clone(&hook));
+        hook
+    }
+
+    /// Parks at the front hook; passes without one.
+    pub async fn pause(&self) {
+        let hook = self.0.lock().pop_front();
+        if let Some(hook) = hook {
+            hook.pause().await;
+        }
+    }
+
+    /// The hooks no path took yet.
+    pub fn len(&self) -> usize {
+        self.0.lock().len()
     }
 }
 

@@ -57,6 +57,11 @@ All notable changes to LuraDB are documented in this file.
 - On the MCP listener, an OAuth authorization code or refresh token stays usable after a server error while redeeming it, and a revoked grant leaves no valid token behind.
 - **BREAKING** API: `GET /store-api/json/{domain}/documents` returns keys, documents and total from one state of the domain, taken when the request starts.
 - **BREAKING** API: `GET /store-api/json/{domain}/export` streams the documents as they were when the export started.
+- **BREAKING** API: deleting a JSON index removes all its entries, also those of writes and re-index runs under way.
+- **BREAKING** API: creating a JSON index removes entries left by an earlier index on the same field and answers once every write under way in the domain has ended.
+- **BREAKING** API: a JSON search reads its index definitions from the same state as the entries and answers 400 for an index deleted before that state.
+- **BREAKING** API: a JSON re-index writes no entries for an index deleted or created while it runs.
+- **BREAKING** API: creating or deleting a JSON index no longer waits for index changes in other domains.
 
 ### Security
 

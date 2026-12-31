@@ -28,8 +28,9 @@ impl JsonDomainPurger {
     /// domain; finalizes the domain once no data keys remain. The scans run
     /// under every document-write shard: a writer still in flight lands its
     /// keys before the final empty scan, every later one sees the domain
-    /// `Deleting` and writes nothing — so the finalize needs no shard. No
-    /// cycle runs while writes are refused for want of disk space or memory.
+    /// `Deleting` and writes nothing — so removing the index definitions and
+    /// the finalize need no shard. No cycle runs while writes are refused for
+    /// want of disk space or memory.
     pub async fn purge_tick(&self) -> anyhow::Result<()> {
         if self.engine.engine().writes_refused() {
             return Ok(());
@@ -48,7 +49,6 @@ impl JsonDomainPurger {
                     .scan_keys_limited(&index_domain_prefix(&domain.system_prefix), self.batch_size)
                     .await?;
                 if doc_keys.is_empty() && idx_keys.is_empty() {
-                    self.engine.indexes.purge_domain_definitions(&domain.name).await?;
                     true
                 } else {
                     let ops: Vec<BatchOp> = doc_keys
@@ -61,9 +61,11 @@ impl JsonDomainPurger {
                     false
                 }
             };
-            // Without the shards: a domain delete waits for them, and the
-            // finalize may queue behind one.
+            // Without the shards: the definitions wait for an index change of
+            // the domain under way, a domain delete waits for the shards, and
+            // the finalize may queue behind one.
             if emptied {
+                self.engine.indexes.purge_domain_definitions(&domain.name).await?;
                 self.engine.finish_purge(&domain.name).await?;
                 tracing::info!("[JsonDomainPurger] domain '{}' fully purged", domain.name);
             }

@@ -146,9 +146,9 @@ impl JsonEngine {
             doc.plan.errors.push((*line, error.to_string()));
         }
         let Some((content, payload)) = last else { return };
-        let new_keys = Self::index_entry_keys_by(defs, dom, &doc.key, content);
+        let new_keys = Self::index_entry_keys(defs, dom, &doc.key, content);
         let old_keys = stored
-            .map(|o| Self::index_entry_keys_by(defs, dom, &doc.key, &o.content))
+            .map(|o| Self::index_entry_keys(defs, dom, &doc.key, &o.content))
             .unwrap_or_default();
         let ops = &mut doc.plan.ops;
         ops.extend(old_keys.difference(&new_keys).cloned().map(|key| BatchOp::Delete { key }));
@@ -240,10 +240,20 @@ impl JsonEngine {
                 self.plan_import(&dom, &defs, doc, stored);
             }
         }
-        // Index definitions change without the shards, also while this reads.
-        let mut changed = self.indexes.get_indexes(&dom.name) != defs;
-        while changed {
-            defs = self.indexes.get_indexes(&dom.name);
+        // Index definitions change without the shards until the write is
+        // registered, also while this reads.
+        #[cfg(test)]
+        let mut replans = 0..10;
+        let _registration = loop {
+            let registration = self.indexes.begin_write(&dom.name);
+            if registration.defs == defs {
+                break registration;
+            }
+            defs = registration.defs.clone();
+            // Planning again reads every document: an index change does not wait for that.
+            drop(registration);
+            #[cfg(test)]
+            replans.next().expect("the import never settles on its index definitions");
             #[cfg(test)]
             {
                 let hook = self.replan_parked.lock().take();
@@ -256,8 +266,7 @@ impl JsonEngine {
                 let stored = self.read_stored(&dom, &doc.key).await?;
                 self.plan_import(&dom, &defs, doc, stored);
             }
-            changed = self.indexes.get_indexes(&dom.name) != defs;
-        }
+        };
 
         let mut imported = 0;
         let mut ops: Vec<BatchOp> = Vec::new();
@@ -266,6 +275,8 @@ impl JsonEngine {
             ops.extend(plan.ops);
             failed.extend(plan.errors.into_iter().map(|(line, message)| (line, key.clone(), message)));
         }
+        #[cfg(test)]
+        self.write_parked.pause().await;
         self.engine.write_batch(ops).await?;
         Ok(imported)
     }

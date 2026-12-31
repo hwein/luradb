@@ -5,7 +5,10 @@
 //! of each index the same way and removes those that match no document.
 //! Each chunk runs under all document-write shards (concurrent updates cannot
 //! be clobbered with stale entries) and re-checks the domain state (a domain
-//! deleted mid-run ends the task as `Failed`).
+//! deleted mid-run ends the task as `Failed`). It registers as a write, so an
+//! index change waits for it, and covers only the indexes the run started with
+//! that still exist: one deleted or created mid-run, even on the same field,
+//! gets no entries and loses none; the run goes on for the others.
 
 use super::document::{doc_scan_prefix, generate_uuid_v4, parse_doc_key, DOC_KEY_OVERHEAD};
 use super::domain::JsonDomain;
@@ -228,6 +231,8 @@ impl JsonEngine {
         chunk: &[Vec<u8>],
         visited: &mut Visited,
     ) -> Result<(), JsonStoreError> {
+        #[cfg(test)]
+        self.reindex_step_parked.pause().await;
         // read → existence check → write of a chunk runs under every write
         // shard so concurrent updates/deletes cannot be overwritten with
         // stale index entries — the chunk's keys are not known upfront.
@@ -235,14 +240,18 @@ impl JsonEngine {
         // Domain deleted mid-run? Stop instead of racing the purger
         // (checked under the shards, which the purger holds to finalize).
         self.domains.require_active(&dom.name)?;
+        let mut registration = self.indexes.begin_write(&dom.name);
+        registration.defs.retain(|current| defs.iter().any(|def| def.id == current.id));
         let mut ops = Vec::new();
         for lsm_key in chunk {
-            let indexed = self.index_ops_for_doc(dom, defs, lsm_key, &mut ops).await?;
+            let indexed = self.index_ops_for_doc(dom, &registration.defs, lsm_key, &mut ops).await?;
             visited.processed += 1;
             if !indexed {
                 visited.skipped += 1;
             }
         }
+        #[cfg(test)]
+        self.write_parked.pause().await;
         Ok(self.engine.write_batch(ops).await?)
     }
 
@@ -289,16 +298,22 @@ impl JsonEngine {
     }
 
     /// Removes the entries of `chunk`, all of the index `def`, that match no
-    /// document. Runs under every write shard like [`Self::reindex_chunk`],
-    /// so no document changes between the comparison and the removal.
+    /// document; none once that index is gone. Runs under every write shard
+    /// like [`Self::reindex_chunk`], so no document changes between the
+    /// comparison and the removal.
     async fn reconcile_chunk(
         &self,
         dom: &JsonDomain,
         def: &IndexDefinition,
         chunk: &[Vec<u8>],
     ) -> Result<(), JsonStoreError> {
+        #[cfg(test)]
+        self.reindex_step_parked.pause().await;
         let _guards = self.lock_shards((0..DOC_WRITE_SHARDS).collect()).await;
         self.domains.require_active(&dom.name)?;
+        let registration = self.indexes.begin_write(&dom.name);
+        let exists = registration.defs.iter().any(|current| current.id == def.id);
+        let chunk = if exists { chunk } else { &[] };
         let mut ops = Vec::new();
         for entry in chunk {
             if self.entry_matches(dom, def, entry).await {
@@ -309,6 +324,8 @@ impl JsonEngine {
             }
             ops.push(BatchOp::Delete { key: entry.clone() });
         }
+        #[cfg(test)]
+        self.write_parked.pause().await;
         Ok(self.engine.write_batch(ops).await?)
     }
 
@@ -333,8 +350,10 @@ mod tests {
     use super::super::{FilterCondition, IndexFieldType, JsonDomainPurger, JsonEngine, SearchQuery};
     use super::super::document::{doc_key, StoredDocument};
     use super::super::index::{encode_index_value, index_key};
+    use super::super::tests::{create_index, delete_index, ended, entries_in, entry_in, found, waits_for};
     use super::*;
     use crate::config::{JsonLsmConfig, JsonStoreConfig};
+    use crate::engines::lsm::engine::TestHook;
     use serde_json::{json, Value};
     use std::collections::HashMap;
 
@@ -897,6 +916,164 @@ mod tests {
             let status = reindex(&json).await;
             assert!(matches!(status, ReindexStatus::Completed { processed: 1, skipped: 0, .. }), "got: {status:?}");
             assert_eq!(entries(&json, &field).await, [written]);
+        })
+    }
+
+    /// Starts a re-index of `domain` and returns its task id once it parks at
+    /// `hook`.
+    async fn park_reindex(json: &Arc<JsonEngine>, domain: &str, hook: &TestHook) -> String {
+        let task_id = json.reindex_domain(domain).unwrap().task_id;
+        parks_at(json, domain, &task_id, hook).await;
+        task_id
+    }
+
+    /// Waits until the re-index parks at `hook`; fails if it ends instead.
+    async fn parks_at(json: &Arc<JsonEngine>, domain: &str, task_id: &str, hook: &TestHook) {
+        tokio::select! {
+            _ = hook.reached.notified() => {}
+            status = wait_done(json, domain, task_id) => panic!("the task ended before it parked: {status:?}"),
+        }
+    }
+
+    async fn completes(json: &Arc<JsonEngine>, domain: &str, task_id: &str, documents: u64) {
+        let status = wait_done(json, domain, task_id).await;
+        assert!(
+            matches!(status, ReindexStatus::Completed { processed, skipped: 0, .. } if processed == documents),
+            "got: {status:?}"
+        );
+    }
+
+    // 23. A delete of an index waits for the step of a re-index under way,
+    //     over documents or over entries, and no later step writes for it.
+    #[test]
+    fn json_reindex_race_delete_waits_for_a_running_step() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            json.create_domain("other").await.unwrap();
+            json.put_document("default", "a", json!({"city": "Essen"})).await.unwrap();
+            json.put_document("default", "b", json!({"city": "Bonn"})).await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            let hook = json.write_parked.push();
+            let task = park_reindex(&json, "default", &hook).await;
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 1).await;
+            ended(create_index(&json, "other", "city", IndexFieldType::String)).await.unwrap();
+            hook.release.notify_one();
+            ended(delete).await.unwrap();
+            completes(&json, "default", &task, 2).await;
+            assert!(entries(&json, "city").await.is_empty());
+
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.put_document("default", "a", json!({"city": "Essen"})).await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            put_raw(&json, &whole_entry(&json, "Lyon", "a")).await;
+            let [documents, stale] = std::array::from_fn(|_| json.write_parked.push());
+            let task = park_reindex(&json, "default", &documents).await;
+            documents.release.notify_one();
+            parks_at(&json, "default", &task, &stale).await;
+            let delete = delete_index(&json, "default", "city");
+            waits_for(&json, &delete, 1).await;
+            stale.release.notify_one();
+            ended(delete).await.unwrap();
+            completes(&json, "default", &task, 1).await;
+            assert!(entries(&json, "city").await.is_empty());
+        })
+    }
+
+    // 24. An index deleted during a re-index gets no entries from it; the
+    //     others get theirs.
+    #[test]
+    fn json_reindex_race_writes_no_entries_for_an_index_deleted_mid_run() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            json.put_document("default", "a", json!({"city": "Essen", "n": 1})).await.unwrap();
+            json.put_document("default", "b", json!({"city": "Essen", "n": 2})).await.unwrap();
+            json.create_index("default", "city", IndexFieldType::String).await.unwrap();
+            json.create_index("default", "n", IndexFieldType::Number).await.unwrap();
+            let [first, second] = std::array::from_fn(|_| json.reindex_step_parked.push());
+            let task = park_reindex(&json, "default", &first).await;
+            first.release.notify_one();
+            parks_at(&json, "default", &task, &second).await;
+            let ddl = json.indexes.ddl_parked.push();
+            let mut delete = delete_index(&json, "default", "city");
+            ddl.reached_by(&mut delete).await;
+            ddl.release.notify_one();
+            ended(delete).await.unwrap();
+            second.release.notify_one();
+            completes(&json, "default", &task, 2).await;
+            assert!(entries(&json, "city").await.is_empty());
+            assert_eq!(found(&json, "n", FilterCondition::Eq(json!(2))).await, ["b"]);
+            assert_eq!(found(&json, "n", FilterCondition::Eq(json!(1))).await, ["a"]);
+        })
+    }
+
+    // 25. An index deleted and created again during a re-index, of the same
+    //     type and in the same second too, gets no entries from it; a run in
+    //     another domain is not affected.
+    #[test]
+    fn json_reindex_race_skips_an_index_recreated_meanwhile() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(1, 0).await;
+            *json.indexes.created_at_for_test.lock() = Some(1000);
+            json.put_document("default", "a", json!({"f": "x", "g": "x"})).await.unwrap();
+            json.put_document("default", "b", json!({"f": "y", "g": "y"})).await.unwrap();
+            for field in ["f", "g"] {
+                json.create_index("default", field, IndexFieldType::String).await.unwrap();
+            }
+            json.create_domain("other").await.unwrap();
+            json.put_document("other", "c", json!({"f": "z"})).await.unwrap();
+            json.create_index("other", "f", IndexFieldType::String).await.unwrap();
+
+            let [first, second] = std::array::from_fn(|_| json.reindex_step_parked.push());
+            let task = park_reindex(&json, "default", &first).await;
+            first.release.notify_one();
+            parks_at(&json, "default", &task, &second).await;
+            let third = json.reindex_step_parked.push();
+            let other = park_reindex(&json, "other", &third).await;
+            for (field, field_type) in [("f", IndexFieldType::Number), ("g", IndexFieldType::String)] {
+                json.delete_index("default", field).await.unwrap();
+                json.create_index("default", field, field_type).await.unwrap();
+            }
+            let defs = json.get_indexes("default").unwrap();
+            let created: Vec<_> = defs.iter().map(|d| (d.field.as_str(), d.created_at)).collect();
+            assert_eq!(created, [("f", 1000), ("g", 1000)]);
+
+            third.release.notify_one();
+            completes(&json, "other", &other, 1).await;
+            assert_eq!(entries_in(&json, "other", "f").await, [entry_in(&json, "other", "f", json!("z"), "c")]);
+            second.release.notify_one();
+            completes(&json, "default", &task, 2).await;
+            assert!(entries(&json, "f").await.is_empty());
+            assert!(entries(&json, "g").await.is_empty());
+            assert!(found(&json, "g", FilterCondition::Eq(json!("y"))).await.is_empty());
+        })
+    }
+
+    // 26. The removal of stale entries leaves those of an index created
+    //     meanwhile alone.
+    #[test]
+    fn json_reindex_race_reconcile_skips_a_replaced_index() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.create_index("default", "n", IndexFieldType::String).await.unwrap();
+            json.put_document("default", "a", json!({"n": 7})).await.unwrap();
+            let seven = entry_in(&json, "default", "n", json!(7), "a");
+            put_raw(&json, &seven).await;
+            let [documents, stale] = std::array::from_fn(|_| json.reindex_step_parked.push());
+            let task = park_reindex(&json, "default", &documents).await;
+            documents.release.notify_one();
+            parks_at(&json, "default", &task, &stale).await;
+            json.delete_index("default", "n").await.unwrap();
+            let ddl = json.indexes.ddl_parked.push();
+            let mut create = create_index(&json, "default", "n", IndexFieldType::Number);
+            ddl.reached_by(&mut create).await;
+            ddl.release.notify_one();
+            ended(create).await.unwrap();
+            json.put_document("default", "a", json!({"n": 7})).await.unwrap();
+            stale.release.notify_one();
+            completes(&json, "default", &task, 1).await;
+            assert_eq!(found(&json, "n", FilterCondition::Eq(json!(7))).await, ["a"]);
+            assert!(json.engine().get(&seven).await.unwrap().is_some());
         })
     }
 }

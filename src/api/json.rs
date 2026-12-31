@@ -456,6 +456,8 @@ pub async fn count_documents(
 /// trigger a re-index for that.
 /// A string value over 256 bytes is indexed by its first 256 bytes and a SHA-256 digest;
 /// filters compare the whole value.
+/// Entries left by an earlier index on the same field are removed first;
+/// every write that ends after the response maintains the new index.
 pub async fn create_index(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -514,7 +516,8 @@ pub async fn list_indexes(
     ),
     tag = "JSON Indexes"
 )]
-/// Removes an index definition.
+/// Removes an index definition and all its entries, also those of writes
+/// and re-index runs under way.
 pub async fn delete_index(
     State(state): State<AppState>,
     Path((domain, field)): Path<(String, String)>,
@@ -692,6 +695,7 @@ pub async fn export_documents(
 )]
 /// Starts a background re-index of the domain (all indexes, or one field).
 /// It adds missing index entries and removes entries that match no document.
+/// It covers the indexes that exist when it starts; an index created meanwhile needs another re-index.
 pub async fn trigger_reindex(
     State(state): State<AppState>,
     Path(domain): Path<String>,

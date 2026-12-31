@@ -108,22 +108,33 @@ impl JsonEngine {
             ));
         }
         let limit = query.limit.min(MAX_LIMIT);
-        let defs = self.indexes.get_indexes(&dom.name);
         // Every index scan and document read of this search runs against one
         // snapshot: hits, their content and `total` share one state, and
         // writes after it stay invisible to this search.
+        #[cfg(test)]
+        self.search_before_snapshot.pause().await;
         let snapshot_guard = self.engine.snapshot().await;
+        #[cfg(test)]
+        self.search_after_snapshot.pause().await;
         let snapshot = snapshot_guard.snapshot();
 
-        // Intersect per-filter matches; BTreeSet keeps pagination deterministic.
-        let mut matched: Option<BTreeSet<String>> = None;
+        // A create stores the definition after it removed the entries of an
+        // earlier index, a delete removes it before the entries: a definition
+        // in the snapshot fits the entries there.
+        let mut filters = Vec::with_capacity(query.filters.len());
         for (field, condition) in &query.filters {
-            let def = defs.iter().find(|d| &d.field == field).ok_or_else(|| {
+            let def = self.indexes.definition_at(&dom.name, field, snapshot).await?.ok_or_else(|| {
                 JsonStoreError::IndexNotFound {
                     domain: dom.name.clone(),
                     field: field.clone(),
                 }
             })?;
+            filters.push((def, condition));
+        }
+
+        // Intersect per-filter matches; BTreeSet keeps pagination deterministic.
+        let mut matched: Option<BTreeSet<String>> = None;
+        for (def, condition) in &filters {
             let keys = self.eval_filter(&dom, def, condition, snapshot).await?;
             matched = Some(match matched {
                 None => keys,
@@ -340,6 +351,7 @@ fn range_matches(condition: &FilterCondition, value: &[u8], bound: &[u8]) -> boo
 #[cfg(test)]
 mod tests {
     use super::super::document::doc_key;
+    use super::super::tests::{ended, Task};
     use super::super::JsonEngine;
     use super::*;
     use crate::config::{JsonLsmConfig, JsonStoreConfig};
@@ -884,6 +896,77 @@ mod tests {
             assert_eq!(json.count_documents("default").await.unwrap(), 3);
             json.delete_document("default", "l01").await.unwrap();
             assert_eq!(json.count_documents("default").await.unwrap(), 2);
+        })
+    }
+
+    fn start_search(json: &Arc<JsonEngine>, condition: FilterCondition) -> Task<Result<SearchResult, JsonStoreError>> {
+        let json = Arc::clone(json);
+        let query = SearchQuery { filters: HashMap::from([("city".to_string(), condition)]), ..Default::default() };
+        compio::runtime::spawn(async move { json.search_documents("default", query).await })
+    }
+
+    // 17. An index deleted before the snapshot of a search counts as missing,
+    //     and so does one whose definition is unreadable.
+    #[test]
+    fn json_search_race_answers_400_for_an_index_deleted_before_its_snapshot() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", super::super::IndexFieldType::String).await.unwrap();
+            json.put_document("default", "d", json!({"city": "Essen"})).await.unwrap();
+            json.engine().put(b"__sys:index:default:bad", b"{").await.unwrap();
+            let [h1, h2] = std::array::from_fn(|_| json.search_before_snapshot.push());
+            let mut s1 = start_search(&json, FilterCondition::Eq(json!("Essen")));
+            h1.reached_by(&mut s1).await;
+            let mut s2 = start_search(&json, FilterCondition::Eq(json!("Essen")));
+            h2.reached_by(&mut s2).await;
+            json.delete_index("default", "city").await.unwrap();
+            for (hook, search) in [(h2, s2), (h1, s1)] {
+                hook.release.notify_one();
+                let result = ended(search).await;
+                assert!(matches!(result, Err(JsonStoreError::IndexNotFound { .. })), "got: {result:?}");
+            }
+            let result = json.search_documents("default", eq_query(&[("bad", json!("x"))])).await;
+            assert!(matches!(result, Err(JsonStoreError::IndexNotFound { .. })), "got: {result:?}");
+        })
+    }
+
+    // 18. A search reads the index type from the snapshot it reads the
+    //     entries from, whether the index was replaced before or after it.
+    #[test]
+    fn json_search_race_reads_the_definitions_of_its_snapshot() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", super::super::IndexFieldType::String).await.unwrap();
+            json.put_document("default", "d1", json!({"city": "Essen"})).await.unwrap();
+            let before = json.search_before_snapshot.push();
+            let mut s1 = start_search(&json, FilterCondition::Gte(json!("")));
+            before.reached_by(&mut s1).await;
+            let after = json.search_after_snapshot.push();
+            let mut s2 = start_search(&json, FilterCondition::Lt(json!(0)));
+            after.reached_by(&mut s2).await;
+            json.delete_index("default", "city").await.unwrap();
+            json.create_index("default", "city", super::super::IndexFieldType::Number).await.unwrap();
+            json.put_document("default", "d2", json!({"city": -5})).await.unwrap();
+            for (hook, search) in [(after, s2), (before, s1)] {
+                hook.release.notify_one();
+                let result = ended(search).await;
+                assert!(matches!(result, Err(JsonStoreError::InvalidFilter(_))), "got: {result:?}");
+            }
+        })
+    }
+
+    // 19. A field without an index fails the search also when another filter
+    //     matches nothing; the order of the filters is random.
+    #[test]
+    fn json_search_race_answers_400_whatever_the_other_filters_match() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "city", super::super::IndexFieldType::String).await.unwrap();
+            for _ in 0..32 {
+                let query = eq_query(&[("city", json!("Essen")), ("role", json!("admin"))]);
+                let result = json.search_documents("default", query).await;
+                assert!(matches!(result, Err(JsonStoreError::IndexNotFound { .. })), "got: {result:?}");
+            }
         })
     }
 }

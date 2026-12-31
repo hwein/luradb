@@ -3,19 +3,22 @@
 //! An index definition declares *which* field of a domain gets indexed;
 //! writing the actual `IDX:` entries happens on the write path.
 
-use super::domain::JsonDomainRegistry;
+use super::domain::{JsonDomain, JsonDomainRegistry};
 use super::error::JsonStoreError;
 use super::MAX_DOCUMENT_KEY_LENGTH;
 use crate::engines::lsm::domain::now_secs;
 use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
+use crate::engines::lsm::reader::Snapshot;
 use crate::engines::StorageEngine;
-use parking_lot::RwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 const SYS_INDEX_PREFIX: &[u8] = b"__sys:index:";
 const MAX_FIELD_PATH_LEN: usize = 128;
@@ -29,7 +32,7 @@ const DIGEST_MARK: u8 = 0xFF;
 /// document key, separated by three colons.
 pub(crate) const MAX_INDEX_KEY_LEN: usize =
     IDX_PREFIX.len() + 16 + 3 + MAX_FIELD_PATH_LEN + SHORTENED_VALUE_LEN + MAX_DOCUMENT_KEY_LENGTH;
-/// Tombstones per `write_batch` when delete_index purges `IDX:` entries.
+/// Tombstones per `write_batch` when the `IDX:` entries of a field are removed.
 const DELETE_INDEX_BATCH: usize = 500;
 
 fn sys_index_key(domain: &str, field: &str) -> Vec<u8> {
@@ -85,6 +88,10 @@ pub struct IndexDefinition {
     pub field_type: IndexFieldType,
     pub domain: String,
     pub created_at: u64,
+    /// Tells an index from an earlier one on the same field; unique while the
+    /// engine runs, neither stored nor returned to clients.
+    #[serde(skip)]
+    pub(super) id: u64,
 }
 
 /// Resolves `path` (dot notation) against `doc`. `None` if any segment is
@@ -219,25 +226,125 @@ pub fn parse_index_key(lsm_key: &[u8]) -> Option<(String, String, Vec<u8>, Strin
     ))
 }
 
-/// Manages index definitions per domain (in-memory cache + LSM persistence).
-pub struct IndexRegistry {
-    /// Domain name → definitions. Read on every document write.
-    indexes: RwLock<HashMap<String, Vec<IndexDefinition>>>,
-    engine: Arc<LsmStorageEngine>,
-    /// Serializes index DDL (create/delete/purge) — check-then-act spans an
-    /// await.
+/// The indexes of one domain and the writes that maintain them.
+#[derive(Default)]
+struct DomainIndexes {
+    state: SyncMutex<IndexState>,
+    /// Notified whenever a write leaves `state`.
+    write_ended: Notify,
+    /// Serializes index DDL (create/delete/purge) of the domain —
+    /// check-then-act spans an await. Never taken while holding document-write
+    /// shards: its holder waits for writes that hold some.
     ddl_lock: Mutex<()>,
 }
 
+#[derive(Default)]
+struct IndexState {
+    defs: Vec<IndexDefinition>,
+    /// Raised by every change of `defs`.
+    generation: u64,
+    /// Registered writes per generation whose definitions they use.
+    writes: BTreeMap<u64, usize>,
+}
+
+impl DomainIndexes {
+    fn has(&self, field: &str) -> bool {
+        self.state.lock().defs.iter().any(|d| d.field == field)
+    }
+
+    /// Changes the definitions for every write that registers from now on.
+    /// Callers hold `ddl_lock`.
+    fn update(&self, change: impl FnOnce(&mut Vec<IndexDefinition>)) {
+        let mut state = self.state.lock();
+        change(&mut state.defs);
+        state.generation += 1;
+    }
+
+    /// Registered writes that use definitions from before the last update.
+    fn older_writes(&self) -> usize {
+        let state = self.state.lock();
+        state.writes.range(..state.generation).map(|(_, writes)| writes).sum()
+    }
+
+    /// Returns once no write uses definitions from before the last update.
+    /// Callers hold `ddl_lock`.
+    async fn older_writes_ended(&self) {
+        loop {
+            // Enabled before the check: a write that ends in between still wakes it.
+            let mut ended = std::pin::pin!(self.write_ended.notified());
+            ended.as_mut().enable();
+            if self.older_writes() == 0 {
+                return;
+            }
+            #[cfg(test)]
+            let ended = crate::engines::lsm::engine::within_hang_limit(ended, "a registered write never ends");
+            ended.await;
+        }
+    }
+}
+
+/// RAII guard of a write registered with [`IndexRegistry::begin_write`]. Held
+/// until the write is applied; its index keys follow from `defs` alone.
+pub(super) struct WriteRegistration {
+    indexes: Arc<DomainIndexes>,
+    generation: u64,
+    pub(super) defs: Vec<IndexDefinition>,
+}
+
+impl Drop for WriteRegistration {
+    fn drop(&mut self) {
+        {
+            let mut state = self.indexes.state.lock();
+            if let Entry::Occupied(mut writes) = state.writes.entry(self.generation) {
+                *writes.get_mut() -= 1;
+                if *writes.get() == 0 {
+                    writes.remove();
+                }
+            }
+        }
+        self.indexes.write_ended.notify_waiters();
+    }
+}
+
+/// Manages index definitions per domain (in memory + LSM persistence) and
+/// fences their changes against the document writes of the domain.
+pub struct IndexRegistry {
+    /// By domain name, from the first write or index change of an active
+    /// domain until the restart: an index change may still wait for the lock
+    /// of a domain when a new one takes the name.
+    domains: RwLock<HashMap<String, Arc<DomainIndexes>>>,
+    engine: Arc<LsmStorageEngine>,
+    /// The next [`IndexDefinition::id`].
+    next_id: AtomicU64,
+    /// Test-only: parks an index change, one per hook: a delete before it
+    /// reads the entries of the field, a create before it stores the
+    /// definition, a purge once it holds the DDL lock.
+    #[cfg(test)]
+    pub(super) ddl_parked: crate::engines::lsm::engine::TestHookQueue,
+    /// Test-only: `created_at` of new definitions instead of the clock.
+    #[cfg(test)]
+    pub(super) created_at_for_test: SyncMutex<Option<u64>>,
+}
+
 impl IndexRegistry {
-    /// Loads all persisted index definitions into the cache.
+    /// Loads all persisted index definitions.
     pub async fn recover(engine: Arc<LsmStorageEngine>) -> anyhow::Result<Self> {
-        let keys = engine.scan_keys(SYS_INDEX_PREFIX).await?;
-        let mut cache: HashMap<String, Vec<IndexDefinition>> = HashMap::new();
-        for key in keys {
-            if let Some(bytes) = engine.get(&key).await? {
+        let registry = Self {
+            domains: RwLock::default(),
+            engine,
+            next_id: AtomicU64::new(0),
+            #[cfg(test)]
+            ddl_parked: Default::default(),
+            #[cfg(test)]
+            created_at_for_test: Default::default(),
+        };
+        for key in registry.engine.scan_keys(SYS_INDEX_PREFIX).await? {
+            if let Some(bytes) = registry.engine.get(&key).await? {
                 match serde_json::from_slice::<IndexDefinition>(&bytes) {
-                    Ok(def) => cache.entry(def.domain.clone()).or_default().push(def),
+                    Ok(mut def) => {
+                        def.id = registry.new_id();
+                        registry.indexes_of(&def.domain).state.lock().defs.push(def);
+                    }
                     Err(e) => tracing::warn!(
                         "[IndexRegistry] cannot deserialize index at key {:?}: {e}",
                         key
@@ -245,101 +352,50 @@ impl IndexRegistry {
                 }
             }
         }
-        Ok(Self {
-            indexes: RwLock::new(cache),
-            engine,
-            ddl_lock: Mutex::new(()),
-        })
+        Ok(registry)
     }
 
-    /// Creates an index definition. The domain state is checked under the DDL
-    /// lock so a concurrent delete_domain+purge cannot leave a ghost definition.
-    pub async fn create_index(
-        &self,
-        domains: &JsonDomainRegistry,
-        domain: &str,
-        field: &str,
-        field_type: IndexFieldType,
-    ) -> Result<IndexDefinition, JsonStoreError> {
-        validate_field_path(field)?;
-        let _guard = self.ddl_lock.lock().await;
-        domains.require_active(domain)?;
-        if self
-            .indexes
-            .read()
-            .get(domain)
-            .is_some_and(|defs| defs.iter().any(|d| d.field == field))
-        {
-            return Err(JsonStoreError::IndexAlreadyExists {
-                domain: domain.to_string(),
-                field: field.to_string(),
-            });
+    fn new_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The indexes of `domain`, which callers have found active.
+    fn indexes_of(&self, domain: &str) -> Arc<DomainIndexes> {
+        if let Some(indexes) = self.domains.read().get(domain) {
+            return Arc::clone(indexes);
         }
-        let def = IndexDefinition {
-            field: field.to_string(),
-            field_type,
-            domain: domain.to_string(),
-            created_at: now_secs(),
+        Arc::clone(self.domains.write().entry(domain.to_string()).or_default())
+    }
+
+    /// Registers a write of `domain` with the current definitions; never
+    /// waits. Callers hold their document-write shards and have found the
+    /// domain active under them.
+    pub(super) fn begin_write(&self, domain: &str) -> WriteRegistration {
+        let indexes = self.indexes_of(domain);
+        let (generation, defs) = {
+            let mut state = indexes.state.lock();
+            let generation = state.generation;
+            *state.writes.entry(generation).or_default() += 1;
+            (generation, state.defs.clone())
         };
-        let data = serde_json::to_vec(&def)?;
-        self.engine.put(&sys_index_key(domain, field), &data).await?;
-        self.indexes
-            .write()
-            .entry(domain.to_string())
-            .or_default()
-            .push(def.clone());
-        Ok(def)
+        WriteRegistration { indexes, generation, defs }
     }
 
-    /// All index definitions of a domain (fast in-memory lookup).
-    pub fn get_indexes(&self, domain: &str) -> Vec<IndexDefinition> {
-        self.indexes.read().get(domain).cloned().unwrap_or_default()
-    }
-
-    /// Removes ALL index definitions of a domain — persistence and cache.
-    /// Used by the domain purger.
-    pub(crate) async fn purge_domain_definitions(&self, domain: &str) -> Result<(), JsonStoreError> {
-        let _guard = self.ddl_lock.lock().await;
-        let mut prefix = SYS_INDEX_PREFIX.to_vec();
-        prefix.extend_from_slice(domain.as_bytes());
-        prefix.push(b':');
-        for key in self.engine.scan_keys(&prefix).await? {
-            self.engine.delete(&key).await?;
-        }
-        self.indexes.write().remove(domain);
-        Ok(())
-    }
-
-    /// Removes an index definition and tombstones all `IDX:` entries of the
-    /// field — otherwise a re-created index would serve stale values.
-    pub async fn delete_index(
+    /// The definition of the index on `field` as of `snapshot`; `None` also
+    /// for an unreadable one, as at startup.
+    pub(super) async fn definition_at(
         &self,
-        domains: &JsonDomainRegistry,
         domain: &str,
         field: &str,
-    ) -> Result<(), JsonStoreError> {
-        let _guard = self.ddl_lock.lock().await;
-        let dom = domains.require_active(domain)?;
-        if !self
-            .indexes
-            .read()
-            .get(domain)
-            .is_some_and(|defs| defs.iter().any(|d| d.field == field))
-        {
-            return Err(JsonStoreError::IndexNotFound {
-                domain: domain.to_string(),
-                field: field.to_string(),
-            });
-        }
-        // Definition first, so writers stop maintaining the index immediately.
-        self.engine.delete(&sys_index_key(domain, field)).await?;
-        if let Some(defs) = self.indexes.write().get_mut(domain) {
-            defs.retain(|d| d.field != field);
-        }
-        let entries = self
-            .engine
-            .scan_keys(&index_field_prefix(&dom.system_prefix, field))
-            .await?;
+        snapshot: &Snapshot,
+    ) -> Result<Option<IndexDefinition>, JsonStoreError> {
+        let stored = self.engine.get_with_snapshot(&sys_index_key(domain, field), snapshot).await?.into_option();
+        Ok(stored.and_then(|bytes| serde_json::from_slice(&bytes).ok()))
+    }
+
+    /// Tombstones all `IDX:` entries of `field`.
+    async fn remove_entries(&self, dom: &JsonDomain, field: &str) -> Result<(), JsonStoreError> {
+        let entries = self.engine.scan_keys(&index_field_prefix(&dom.system_prefix, field)).await?;
         for chunk in entries.chunks(DELETE_INDEX_BATCH) {
             let ops: Vec<BatchOp> = chunk
                 .iter()
@@ -348,6 +404,131 @@ impl IndexRegistry {
             self.engine.write_batch(ops).await?;
         }
         Ok(())
+    }
+
+    /// Creates an index definition. The domain state is checked under the DDL
+    /// lock so a concurrent delete_domain+purge cannot leave a ghost definition.
+    ///
+    /// The definition is stored only once no entry of an earlier index on the
+    /// field is left and no write under way can add one. Returns once every
+    /// write under way maintains the index.
+    pub async fn create_index(
+        &self,
+        domains: &JsonDomainRegistry,
+        domain: &str,
+        field: &str,
+        field_type: IndexFieldType,
+    ) -> Result<IndexDefinition, JsonStoreError> {
+        validate_field_path(field)?;
+        domains.require_active(domain)?;
+        let indexes = self.indexes_of(domain);
+        let _guard = indexes.ddl_lock.lock().await;
+        let dom = domains.require_active(domain)?;
+        if indexes.has(field) {
+            return Err(JsonStoreError::IndexAlreadyExists {
+                domain: domain.to_string(),
+                field: field.to_string(),
+            });
+        }
+        // A write may still use an earlier definition of the field, whose
+        // delete was abandoned.
+        indexes.update(|_| {});
+        indexes.older_writes_ended().await;
+        self.remove_entries(&dom, field).await?;
+        #[cfg(test)]
+        self.ddl_parked.pause().await;
+        let created_at = now_secs();
+        #[cfg(test)]
+        let created_at = self.created_at_for_test.lock().unwrap_or(created_at);
+        let def = IndexDefinition {
+            field: field.to_string(),
+            field_type,
+            domain: domain.to_string(),
+            created_at,
+            id: self.new_id(),
+        };
+        let data = serde_json::to_vec(&def)?;
+        self.engine.put(&sys_index_key(domain, field), &data).await?;
+        indexes.update(|defs| defs.push(def.clone()));
+        indexes.older_writes_ended().await;
+        Ok(def)
+    }
+
+    /// All index definitions of a domain (fast in-memory lookup).
+    pub fn get_indexes(&self, domain: &str) -> Vec<IndexDefinition> {
+        self.domains.read().get(domain).map(|indexes| indexes.state.lock().defs.clone()).unwrap_or_default()
+    }
+
+    /// Removes ALL index definitions of a domain, stored and in memory. Used
+    /// by the domain purger, without the document-write shards.
+    pub(crate) async fn purge_domain_definitions(&self, domain: &str) -> Result<(), JsonStoreError> {
+        let indexes = self.domains.read().get(domain).cloned();
+        let _guard = match &indexes {
+            Some(indexes) => Some(indexes.ddl_lock.lock().await),
+            None => None,
+        };
+        #[cfg(test)]
+        self.ddl_parked.pause().await;
+        let mut prefix = SYS_INDEX_PREFIX.to_vec();
+        prefix.extend_from_slice(domain.as_bytes());
+        prefix.push(b':');
+        for key in self.engine.scan_keys(&prefix).await? {
+            self.engine.delete(&key).await?;
+        }
+        if let Some(indexes) = &indexes {
+            indexes.update(Vec::clear);
+        }
+        Ok(())
+    }
+
+    /// Removes an index definition and tombstones all `IDX:` entries of the
+    /// field, also those of the writes under way.
+    pub async fn delete_index(
+        &self,
+        domains: &JsonDomainRegistry,
+        domain: &str,
+        field: &str,
+    ) -> Result<(), JsonStoreError> {
+        domains.require_active(domain)?;
+        let indexes = self.indexes_of(domain);
+        let _guard = indexes.ddl_lock.lock().await;
+        let dom = domains.require_active(domain)?;
+        if !indexes.has(field) {
+            return Err(JsonStoreError::IndexNotFound {
+                domain: domain.to_string(),
+                field: field.to_string(),
+            });
+        }
+        // Definition first: later writes leave the index alone, and once the
+        // earlier ones have ended, no entry can follow the removal.
+        self.engine.delete(&sys_index_key(domain, field)).await?;
+        indexes.update(|defs| defs.retain(|d| d.field != field));
+        indexes.older_writes_ended().await;
+        #[cfg(test)]
+        self.ddl_parked.pause().await;
+        self.remove_entries(&dom, field).await
+    }
+
+    /// Registered writes of `domain`.
+    #[cfg(test)]
+    pub(super) fn running_writes_for_test(&self, domain: &str) -> usize {
+        self.domains.read().get(domain).map_or(0, |indexes| indexes.state.lock().writes.values().sum())
+    }
+
+    /// Registered writes a create or delete of an index of `domain` waits for
+    /// right now.
+    #[cfg(test)]
+    pub(super) fn ddl_waits_for_test(&self, domain: &str) -> usize {
+        match self.domains.read().get(domain) {
+            Some(indexes) if indexes.ddl_lock.try_lock().is_err() => indexes.older_writes(),
+            _ => 0,
+        }
+    }
+
+    /// Whether there is an entry for the name `domain`.
+    #[cfg(test)]
+    pub(super) fn has_domain_for_test(&self, domain: &str) -> bool {
+        self.domains.read().contains_key(domain)
     }
 }
 

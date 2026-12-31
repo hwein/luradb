@@ -2,8 +2,8 @@
 //!
 //! A `CAT:` entry describes a table **or** a view (shared per-domain namespace).
 //! This is a purely programmatic Rust API — no SQL; the DDL frontend
-//! and the write path call into it. Pattern: `IndexRegistry` (JSON engine)
-//! — in-memory cache + LSM persistence + `ddl_lock`. Table/index ids come from a
+//! and the write path call into it: in-memory cache + LSM persistence + one
+//! `ddl_lock` for the engine. Table/index ids come from a
 //! persistent, strictly monotonic per-domain counter whose bump is committed in
 //! the **same** `WriteBatch` as the consuming catalog mutation (crash-safe,
 //! never reused — a fresh id after `DROP`+re-`CREATE` avoids colliding with

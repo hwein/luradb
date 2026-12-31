@@ -309,9 +309,10 @@ impl Drop for WriteRegistration {
 /// Manages index definitions per domain (in memory + LSM persistence) and
 /// fences their changes against the document writes of the domain.
 pub struct IndexRegistry {
-    /// By domain name, from the first write or index change of an active
-    /// domain until the restart: an index change may still wait for the lock
-    /// of a domain when a new one takes the name.
+    /// By domain name, from a stored definition at the start or the first
+    /// write or index change of an active domain until the restart: an index
+    /// change may still wait for the lock of a domain when a new one takes
+    /// the name.
     domains: RwLock<HashMap<String, Arc<DomainIndexes>>>,
     engine: Arc<LsmStorageEngine>,
     /// The next [`IndexDefinition::id`].
@@ -359,7 +360,8 @@ impl IndexRegistry {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// The indexes of `domain`, which callers have found active.
+    /// The indexes of `domain`. Requests find it active first, so an unknown
+    /// name leaves no entry.
     fn indexes_of(&self, domain: &str) -> Arc<DomainIndexes> {
         if let Some(indexes) = self.domains.read().get(domain) {
             return Arc::clone(indexes);

@@ -187,7 +187,7 @@ The unit allows three starts within five minutes, manual ones included; after th
 
 ## Data the start cannot use
 
-A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Before it stops, the start has at most moved write-ahead logs into the data files, as every start does, and created the files of new stores.
+A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Until it stops, the start deletes no keys, documents or table rows; it does the housekeeping of every start, such as removing leftover temporary files, taking over write-ahead logs, recording the shard count and creating the files of new stores. A data directory from before the shard directories also has its files moved into `shard_0/`.
 
 A relational catalog entry (the description of a table or view, or the counter a domain takes its table and index ids from) that cannot be read stops the whole server, also when only one domain is affected or a newer LuraDB version wrote the entry. The rows of the table stay on disk. There are two ways out. The unit allows three starts within five minutes, failed ones included: if systemd refuses one, run `sudo systemctl reset-failed luradb` and start again.
 
@@ -215,7 +215,7 @@ When the message names a manifest, a value log or an SSTable file, a store has l
 
 - Bring the file back first: if it was moved or left out of a copy, put it back; if its disk is not mounted, mount it. Then run `sudo systemctl start luradb`; the start takes over the write-ahead logs as after a crash.
 - The path says which store it is: under `system_dir` of `[storage]` the system store (users, API keys, permissions and the shard count; a restore brings users and permissions back only with `include_auth`), under the other paths of `[storage]` the key-value engine, under the paths of `[json]` or `[rel]` that engine.
-- For a file of `[json]` or `[rel]`, `[json] enabled = false` or `[rel] enabled = false` starts the server without that engine, as in (a) and with the same warnings about schedules and backups; to get the data back, follow (b). For the JSON engine, swap documents and relational data, and `[json]` and `[rel]`, in both.
+- For a file of `[json]` or `[rel]`, `[json] enabled = false` or `[rel] enabled = false` starts the server without that engine, as in (a) and with the same warnings about schedules and backups; to get the data back, follow (b). Both (a) and (b) are written for the relational engine. For the JSON engine, follow the same steps with `[json]` in place of `[rel]`: then the documents are what the server does not serve and new backups do not hold, and the relational data stays available.
 - For a file of the system store or the key-value engine there is no start without that store, so (a) and step 1 of (b) do not apply: follow (b) from step 2 with the newest backup from before the damage. What was written since that backup is lost.
 - backup.dir lies in the data directory by default: `luradb_backups` under `/var/lib/luradb`. If you move the data directory away, the backups go with it; let `dir` under `[backup]` point to where they are.
 - Without a backup, the data of that store cannot be brought back: what remains is to leave its engine off, or to start on a new data directory without that data.

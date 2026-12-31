@@ -35,18 +35,19 @@ impl FileManager {
     /// * `base_dir` - Directory where SSTable files will be stored
     pub async fn new(base_dir: impl AsRef<Path>) -> Result<Self> {
         let base_dir = base_dir.as_ref().to_path_buf();
+        let unusable = || format!("cannot open the SSTable directory {}", base_dir.display());
 
         // Create directory if it doesn't exist
         let dir = base_dir.clone();
-        spawn_io(async move { compio::fs::create_dir_all(dir).await }).await?;
+        spawn_io(async move { compio::fs::create_dir_all(dir).await }).await.with_context(unusable)?;
 
-        let removed = remove_temporary_files(&base_dir)?;
+        let removed = remove_temporary_files(&base_dir).with_context(unusable)?;
         if removed > 0 {
             tracing::info!("Removed {removed} temporary files left in {}.", base_dir.display());
         }
 
         // Find the highest existing file ID
-        let next_file_id = Self::scan_existing_files(&base_dir)?;
+        let next_file_id = Self::scan_existing_files(&base_dir).with_context(unusable)?;
 
         Ok(Self {
             base_dir,
@@ -374,6 +375,21 @@ mod tests {
             assert_eq!(read_data, data);
 
             Ok(())
+        })
+    }
+
+    // A directory the operating system refuses is an error that names it.
+    #[test]
+    fn test_unusable_directory_is_an_error_with_its_path() {
+        crate::core::engine_runtime::block_on(async {
+            let temp_dir = TempDir::new().unwrap();
+            let file = temp_dir.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+            let below_a_file = file.join("sst");
+            let err = FileManager::new(&below_a_file).await.err().expect("no directory below a file");
+            assert!(err.is::<std::io::Error>(), "{err:#}");
+            let expected = format!("cannot open the SSTable directory {}: ", below_a_file.display());
+            assert!(format!("{err:#}").starts_with(&expected), "{err:#}");
         })
     }
 

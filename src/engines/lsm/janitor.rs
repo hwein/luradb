@@ -602,7 +602,9 @@ impl Janitor {
         let mut reader = SSTableReader::open(data)?;
         reader.set_file(meta.file_id, self.file_manager.file_path(meta.file_id));
 
-        let mut builder = SSTableBuilder::new(reader.iter().count());
+        // Not `count()`: the iterator repeats the error of a damaged block.
+        let entries = reader.iter().try_fold(0, |entries, entry| entry.map(|_| entries + 1))?;
+        let mut builder = SSTableBuilder::new(entries);
         let mut smallest_key: Option<Vec<u8>> = None;
         let mut largest_key: Option<Vec<u8>> = None;
 
@@ -930,6 +932,27 @@ mod tests {
             let rebuilt = fx.janitor.rebuild_sstable(&meta, 1, &HashMap::new(), 2).await.unwrap();
             let reader = SSTableReader::open(file_manager.read_sstable(rebuilt.file_id).await.unwrap()).unwrap();
             assert_eq!(reader.bloom_capacity(), 1000);
+        })
+    }
+
+    // A table damaged after the live scan fails its rebuild with its file.
+    #[test]
+    fn damaged_table_block_fails_the_rebuild_with_its_path() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let fx = gc_fixture(dir.path()).await;
+            let meta = fx.janitor.manifest.read().get_level(0)[0].clone();
+            let table = fx.janitor.file_manager.file_path(meta.file_id);
+            let mut bytes = std::fs::read(&table).unwrap();
+            let block = SSTableReader::open(bytes.clone()).unwrap().data_bytes() as usize;
+            bytes[..block].fill(0xFF);
+            std::fs::write(&table, &bytes).unwrap();
+
+            let err = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), 2).await.unwrap_err();
+            let damaged = err.downcast_ref::<crate::storage::DamagedData>().expect("DamagedData");
+            assert_eq!(damaged.path, table);
+            let what = format!("SSTable {} cannot be read (DataBlock validation failed", meta.file_id);
+            assert!(damaged.what.starts_with(&what), "{err:#}");
         })
     }
 

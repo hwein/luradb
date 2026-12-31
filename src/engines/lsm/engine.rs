@@ -647,9 +647,12 @@ impl LsmStorageEngine {
 
         let manifest = match manifest_manager.load().await? {
             Some(manifest) => manifest,
-            // Saved before the first table: from here on, SSTables without
-            // a manifest are damage.
+            // Saved before the first table and after the value log's name is
+            // durable: from here on, SSTables without a manifest and a
+            // manifest without a value log are damage.
             None => {
+                let vlog_dir = vlog_path.parent().unwrap_or(Path::new(""));
+                crate::storage::sync_dirs(&crate::storage::writable_chain(vlog_dir)).await?;
                 let manifest = Manifest { version: 1, ..Manifest::new() };
                 manifest_manager.save(&manifest).await?;
                 manifest
@@ -8953,6 +8956,57 @@ mod tests {
 
             let engine = engine_split(dir.path()).await.unwrap();
             assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')), "from the write-ahead log");
+        })
+    }
+
+    // A new store makes the name of its value log durable, up the new
+    // directories, before it saves its first manifest; a later start syncs
+    // none of them.
+    #[test]
+    fn damaged_manifest_a_new_store_syncs_its_value_log_name_before_the_manifest() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let data = dir.path().join("new").join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            test_trace::watch(dir.path());
+            drop(engine_split(&data).await.unwrap());
+            assert_eq!(
+                test_trace::steps(dir.path()),
+                [
+                    "sync new/data/vlog",
+                    "sync new/data",
+                    "sync new",
+                    "sync .",
+                    "save new/data/sst/MANIFEST",
+                    "truncate new/data/wal.log"
+                ]
+            );
+
+            test_trace::watch(dir.path());
+            drop(engine_split(&data).await.unwrap());
+            assert_eq!(test_trace::steps(dir.path()), ["truncate new/data/wal.log"]);
+        })
+    }
+
+    // A new store whose value log's name cannot be made durable does not
+    // open and has no manifest: the next start syncs again.
+    #[test]
+    fn damaged_manifest_a_failed_sync_of_a_new_store_leaves_no_manifest() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let data = dir.path().join("new").join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            for unsyncable in [data.join("vlog"), data.clone(), dir.path().join("new"), dir.path().to_path_buf()] {
+                test_fault::fail_syncs_of(&unsyncable);
+                let opened = engine_split(&data).await;
+                test_fault::allow_syncs_of(&unsyncable);
+                let err = opened.map(drop).unwrap_err();
+                assert!(format!("{err:#}").contains(&format!("sync {}: ", unsyncable.display())), "{err:#}");
+                assert!(!data.join("sst").join("MANIFEST").exists(), "{}", unsyncable.display());
+            }
+            assert!(test_fault::stops_under(dir.path()).is_empty());
+            engine_split(&data).await.unwrap();
+            assert!(data.join("sst").join("MANIFEST").exists());
         })
     }
 

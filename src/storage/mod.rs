@@ -11,11 +11,12 @@ pub(crate) mod test_fault;
 pub(crate) mod test_trace;
 
 use anyhow::Context;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Makes the renames and removals in `dir` durable; blocks the calling thread.
 pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let dir = or_current(dir);
     let sync = || {
         #[cfg(test)]
         test_fault::check_sync(dir)?;
@@ -25,6 +26,24 @@ pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
     #[cfg(test)]
     test_trace::record(dir, "sync");
     Ok(())
+}
+
+/// `dir`, or the working directory for the parent of a bare file name.
+fn or_current(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() { Path::new(".") } else { dir }
+}
+
+/// `dir` and the directories above it, up to the first this process cannot
+/// write: only these can hold the name of a directory it has just created.
+pub(crate) fn writable_chain(dir: &Path) -> Vec<&Path> {
+    let above = dir.ancestors().skip(1).take_while(|dir| writable(or_current(dir)));
+    std::iter::once(dir).chain(above).collect()
+}
+
+fn writable(dir: &Path) -> bool {
+    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: `dir` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
 }
 
 /// [`sync_dir`] for each of `dirs`, in order and each once, on the blocking
@@ -124,5 +143,24 @@ fn stop(failed: &str, path: &Path, error: &dyn std::fmt::Display) -> anyhow::Err
         eprintln!("{line}");
         crate::logging::flush();
         std::process::exit(i32::from(EXIT_SYNC_FAILED))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The chain goes up as long as the process can write; a missing
+    // directory stands for one it cannot, for any user. A relative path ends
+    // at the working directory.
+    #[test]
+    fn writable_chain_ends_below_the_first_directory_it_cannot_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("a").join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(writable_chain(&dir)[..3], [dir.as_path(), dir.parent().unwrap(), tmp.path()]);
+        let below_a_missing_one = tmp.path().join("missing").join("b");
+        assert_eq!(writable_chain(&below_a_missing_one), [below_a_missing_one.as_path()]);
+        assert_eq!(writable_chain(Path::new("shard_0")), [Path::new("shard_0"), Path::new("")]);
     }
 }

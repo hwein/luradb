@@ -77,6 +77,12 @@ written by 0.4.0 is upgraded automatically on the first start — one way.
 Going back to 0.4.0 needs a backup taken before the upgrade, restored into
 the older version.
 
+JSON indexes over number fields written by an older release keep an older
+form. After the update,
+re-index each JSON domain that has an index with field type number once
+(POST /store-api/json/{domain}/reindex); until then, an equality filter on
+a number field does not find documents written before the update.
+
 ## Requirements
 
 - Linux, amd64.

@@ -1346,6 +1346,60 @@ mod tests {
         })
     }
 
+    // A key lookup is chosen only for a value that the column can hold: a
+    // large integer that no REAL equals and a REAL against an INTEGER column
+    // are left to the residual.
+    #[test]
+    fn exact_int_real_bind_access_path_matches_the_exact_value() {
+        use super::super::ast::Statement;
+        use super::super::{lexer, parser};
+        use serde_json::json;
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE p (id INTEGER PRIMARY KEY, x REAL, k INTEGER)").await;
+            ok(&rel, "CREATE INDEX p_x ON p (x)").await;
+            ok(&rel, "CREATE INDEX p_k ON p (k)").await;
+            let CatalogEntry::Table(schema) = rel.get_object("default", "p").unwrap() else { unreachable!() };
+            let plan = |condition: &str, params: &[Value]| {
+                let tokens = lexer::tokenize(&format!("SELECT * FROM p WHERE {condition}"), 64 * 1024).unwrap();
+                let Statement::Select(sel) = parser::parse(&tokens).unwrap() else { unreachable!() };
+                let quals = accepted_quals(&schema, &sel);
+                plan::plan_access(&schema, &sel.where_clause, &quals, params, &[], LinkMask::default()).unwrap()
+            };
+
+            for (condition, params, expected) in [
+                ("x = 9007199254740992", vec![], ScalarValue::Real(9007199254740992.0)),
+                ("x = 9007199254740994", vec![], ScalarValue::Real(9007199254740994.0)),
+                ("x = ?", vec![json!(9223372036854777856u64)], ScalarValue::Real(9223372036854777856.0)),
+                ("k = 9007199254740993", vec![], ScalarValue::Integer(9007199254740993)),
+            ] {
+                let plan = plan(condition, &params);
+                let AccessPath::IndexPoint { value, .. } = plan.access else {
+                    panic!("{condition}: {:?}", plan.access);
+                };
+                assert_eq!(value, expected, "{condition}");
+            }
+            let range = plan("x > 9007199254740991", &[]).access;
+            assert!(matches!(range, AccessPath::IndexRange { .. }), "{range:?}");
+            let point = plan("id = 9007199254740993", &[]).access;
+            assert!(matches!(point, AccessPath::PkPoint(ScalarValue::Integer(9007199254740993))), "{point:?}");
+
+            for (condition, params) in [
+                ("x = 9007199254740993", vec![]),
+                ("x >= 9007199254740993", vec![]),
+                ("x = 9223372036854775807", vec![]),
+                ("x = ?", vec![json!(9007199254740993i64)]),
+                ("x = ?", vec![json!(9223372036854775809u64)]),
+                ("k = 9007199254740992.0", vec![]),
+                ("id = 2.0", vec![]),
+            ] {
+                let plan = plan(condition, &params);
+                assert!(matches!(plan.access, AccessPath::FullScan), "{condition}: {:?}", plan.access);
+                assert!(plan.residual.is_some(), "{condition}");
+            }
+        })
+    }
+
     // 25. Wiring regression: a table with generous headroom
     // over LIMIT (comfortably >= limit + 1 committed rows) must keep
     // returning a full page under concurrent inserts of early-sorting rows.

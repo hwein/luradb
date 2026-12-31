@@ -104,12 +104,13 @@ fn resolve<'a>(op: &'a PredOperand, row: &'a [ScalarValue]) -> &'a ScalarValue {
 }
 
 /// Total-ish comparison of two non-NULL scalars; `None` for incomparable pairs
-/// (NaN, or type-incompatible — the latter is prevented by binding). Integer
-/// widens to Real (the single implicit widening); Timestamp/Text/Boolean only
-/// compare among themselves (Integer↔Timestamp share the i64 domain).
+/// (NaN, or type-incompatible — the latter is prevented by binding).
+/// Integer and Real compare by their exact value (the single implicit
+/// cross-type comparison); Timestamp/Text/Boolean only compare among
+/// themselves (Integer↔Timestamp share the i64 domain).
 ///
 /// `pub(super)`: reused by the ORDER BY sort comparator (`select.rs`)
-/// so the widening/ordering rules stay in one place.
+/// so the comparison/ordering rules stay in one place.
 pub(super) fn cmp_scalars(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     use ScalarValue::*;
     match (a, b) {
@@ -118,12 +119,25 @@ pub(super) fn cmp_scalars(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> 
         | (Integer(x), Timestamp(y))
         | (Timestamp(x), Integer(y)) => Some(x.cmp(y)),
         (Real(x), Real(y)) => x.partial_cmp(y),
-        (Integer(x), Real(y)) => (*x as f64).partial_cmp(y),
-        (Real(x), Integer(y)) => x.partial_cmp(&(*y as f64)),
+        (Integer(x), Real(y)) => cmp_integer_real(*x, *y),
+        (Real(x), Integer(y)) => cmp_integer_real(*y, *x).map(Ordering::reverse),
         (Text(x), Text(y)) => Some(x.cmp(y)),
         (Boolean(x), Boolean(y)) => Some(x.cmp(y)),
         _ => None,
     }
+}
+
+/// Rounds neither side; `None` for NaN.
+fn cmp_integer_real(i: i64, r: f64) -> Option<Ordering> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if r >= TWO_POW_63 {
+        return Some(Ordering::Less);
+    }
+    if r < -TWO_POW_63 {
+        return Some(Ordering::Greater);
+    }
+    let fraction = 0.0_f64.partial_cmp(&r.fract())?;
+    Some(i.cmp(&(r as i64)).then(fraction))
 }
 
 fn apply_op(op: CompareOp, ord: Option<Ordering>) -> Bool3 {
@@ -295,6 +309,33 @@ mod tests {
 
         let null_row = vec![ScalarValue::Null, ScalarValue::Null];
         assert_eq!(eval(&like("%"), &null_row).unwrap(), Bool3::Unknown);
+    }
+
+    // Integer and Real compare by their mathematical value, in both orders.
+    #[test]
+    fn exact_int_real_cmp_scalars_compare_by_exact_value() {
+        use Ordering::{Equal, Greater, Less};
+        for (i, r, expected) in [
+            (9007199254740993, 9007199254740992.0, Some(Greater)),
+            (9007199254740992, 9007199254740992.0, Some(Equal)),
+            (9007199254740994, 9007199254740994.0, Some(Equal)),
+            (i64::MAX, 9223372036854775808.0, Some(Less)),
+            (i64::MAX, 9223372036854774784.0, Some(Greater)),
+            (i64::MIN, -9223372036854775808.0, Some(Equal)),
+            (i64::MIN + 1, -9223372036854775808.0, Some(Greater)),
+            (3, 3.5, Some(Less)),
+            (3, 2.5, Some(Greater)),
+            (-3, -2.5, Some(Less)),
+            (-3, -3.5, Some(Greater)),
+            (0, -0.0, Some(Equal)),
+            (i64::MAX, 1e300, Some(Less)),
+            (i64::MIN, -1e300, Some(Greater)),
+            (5, f64::NAN, None),
+        ] {
+            let (int, real) = (ScalarValue::Integer(i), ScalarValue::Real(r));
+            assert_eq!(cmp_scalars(&int, &real), expected, "{i} against {r}");
+            assert_eq!(cmp_scalars(&real, &int), expected.map(Ordering::reverse), "{r} against {i}");
+        }
     }
 
     // 20. INTEGER→REAL widening in a comparison: real_col > 3 matches 3.5.

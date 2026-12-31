@@ -544,6 +544,7 @@ pub async fn delete_index(
 )]
 /// Searches documents via indexed fields. Filters: `"field": value` for
 /// equality or `"field": {"$gt": …}` for ranges; multiple fields are ANDed.
+/// Numbers compare by their exact value, integers beyond 2^53 included.
 pub async fn search_documents(
     State(state): State<AppState>,
     Path(domain): Path<String>,

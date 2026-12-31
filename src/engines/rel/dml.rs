@@ -13,6 +13,7 @@ use super::domain::{RelDomain, SYSTEM_PREFIX_LEN};
 use super::error::RelStoreError;
 use super::eval::{eval, Bool3, Pred, PredOperand};
 use super::keys;
+use super::plan::flip_op;
 use super::row::{decode_row, encode_row};
 use super::types::{encode_sortable, ColumnType, ScalarValue};
 use super::select::ROW_YIELD_INTERVAL;
@@ -23,6 +24,7 @@ use crate::engines::lsm::reader::{RegistrySnapshot, Snapshot};
 use crate::metrics::EngineKind;
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -929,14 +931,12 @@ pub(super) fn bind_update_assignments(
     Ok(sets)
 }
 
-/// `pub(super)`: reused by the SELECT planner (`plan.rs`) to bind a
-/// sargable conjunct's literal/param side against its resolved column.
-pub(super) fn bind_value(col: &ColumnDef, op: &Operand, params: &[Value]) -> Result<ScalarValue, RelStoreError> {
+/// Binds a value to store in `col`.
+fn bind_value(col: &ColumnDef, op: &Operand, params: &[Value]) -> Result<ScalarValue, RelStoreError> {
     bind_operand_value(col.col_type, op, params, &col.name)
 }
 
-/// `pub(super)`: reused by the multi-binding join WHERE binder (`join.rs`).
-pub(super) fn bind_operand_value(
+fn bind_operand_value(
     t: ColumnType,
     op: &Operand,
     params: &[Value],
@@ -954,8 +954,7 @@ pub(super) fn bind_operand_value(
     }
 }
 
-/// `pub(super)`: reused by the multi-binding join WHERE binder (`join.rs`).
-pub(super) fn coerce_literal(t: ColumnType, lit: &Literal, ctx: &str) -> Result<ScalarValue, RelStoreError> {
+fn coerce_literal(t: ColumnType, lit: &Literal, ctx: &str) -> Result<ScalarValue, RelStoreError> {
     match lit {
         Literal::Null => Ok(ScalarValue::Null),
         Literal::Integer(x) => match t.physical_type() {
@@ -1099,10 +1098,7 @@ pub(super) fn bind_predicate(
             let (pos, c) = resolve_column(col, schema, quals)?;
             let list = list
                 .iter()
-                .map(|l| {
-                    let t = widen_predicate_hint(c.col_type, matches!(l, Literal::Real(_)));
-                    coerce_literal(t, l, &c.name)
-                })
+                .map(|l| bind_compared(Some(c.col_type), &Operand::Literal(l.clone()), params, &c.name))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Pred::In { col: pos, negated: *negated, list })
         }
@@ -1142,7 +1138,7 @@ fn bind_compare(
             actual: "incompatible".to_string(),
         });
     }
-    Ok(Pred::Compare { lhs: bl, op, rhs: br })
+    Ok(compare_bound(hint, (lhs, bl), op, (rhs, br), params))
 }
 
 fn operand_column_type(op: &Operand, schema: &TableSchema, quals: &[String]) -> Option<ColumnType> {
@@ -1164,39 +1160,117 @@ fn bind_pred_operand(
             let (pos, _) = resolve_column(cref, schema, quals)?;
             Ok(PredOperand::Column(pos))
         }
-        _ => {
-            let natural = natural_type(op, params);
-            let t = match hint {
-                Some(h) => widen_predicate_hint(h, natural == ColumnType::Real),
-                None => natural,
-            };
-            Ok(PredOperand::Value(bind_operand_value(t, op, params, "WHERE comparison")?))
-        }
+        _ => Ok(PredOperand::Value(bind_compared(hint, op, params, "WHERE comparison")?)),
     }
 }
 
-/// WHERE-only: a REAL-natured literal/param compared against an
-/// INTEGER-hinted column keeps its own REAL type instead of a lossy coercion
-/// down to INTEGER — `comparable`/`eval::cmp_scalars` widen the INTEGER side
-/// to `f64` at runtime instead (the one implicit widening). Every other hint
-/// passes through unchanged, including INTEGER-literal-vs-REAL-column, which
-/// `coerce_literal` already widens on its own. VALUES/SET binding
-/// (`bind_value`/`bind_update_assignments`) never calls this — only WHERE
-/// operand binding does, so a REAL value written into an INTEGER column is
-/// still rejected as lossy.
+/// Binds a literal/param that is compared with a column of type `column`, if
+/// with any, so that the comparison is exact: a REAL value stays REAL against
+/// an INTEGER column, and an integer that no REAL equals stays INTEGER against
+/// a REAL column (beyond i64, [`compare_bound`] takes over). Any other value
+/// takes the type of the column. Values to store bind with [`bind_value`].
 ///
 /// `pub(super)`: reused by the multi-binding join WHERE binder
 /// (`join.rs`), which mirrors this predicate binding for joined tables.
-pub(super) fn widen_predicate_hint(hint: ColumnType, is_real_valued: bool) -> ColumnType {
-    if hint == ColumnType::Integer && is_real_valued {
-        ColumnType::Real
+pub(super) fn bind_compared(
+    column: Option<ColumnType>,
+    op: &Operand,
+    params: &[Value],
+    ctx: &str,
+) -> Result<ScalarValue, RelStoreError> {
+    let natural = natural_type(op, params);
+    let no_real_equals = || integer_value(op, params).is_some_and(|n| exact_real(n).is_none());
+    let t = match column {
+        Some(ColumnType::Integer) if natural == ColumnType::Real => ColumnType::Real,
+        Some(ColumnType::Real) if natural == ColumnType::Integer && no_real_equals() => ColumnType::Integer,
+        Some(column) => column,
+        None => natural,
+    };
+    bind_operand_value(t, op, params, ctx)
+}
+
+/// The comparison `lhs op rhs` of two operands and their bound forms. An
+/// integer in a [`real_gap`] gives way to the REAL values around it.
+///
+/// `pub(super)`: reused by the multi-binding join WHERE binder (`join.rs`).
+pub(super) fn compare_bound(
+    column: Option<ColumnType>,
+    (lhs, bound_lhs): (&Operand, PredOperand),
+    op: CompareOp,
+    (rhs, bound_rhs): (&Operand, PredOperand),
+    params: &[Value],
+) -> Pred {
+    let (col, op, (below, above)) = if let Some(gap) = real_gap(column, rhs, params) {
+        (bound_lhs, op, gap)
+    } else if let Some(gap) = real_gap(column, lhs, params) {
+        (bound_rhs, flip_op(op), gap)
     } else {
-        hint
+        return Pred::Compare { lhs: bound_lhs, op, rhs: bound_rhs };
+    };
+    let compare = |op, real| Pred::Compare {
+        lhs: col.clone(),
+        op,
+        rhs: PredOperand::Value(ScalarValue::Real(real)),
+    };
+    let (up_to_below, from_above) = (compare(CompareOp::LtEq, below), compare(CompareOp::GtEq, above));
+    match op {
+        CompareOp::Eq => Pred::And(
+            Box::new(compare(CompareOp::Gt, below)),
+            Box::new(compare(CompareOp::Lt, above)),
+        ),
+        CompareOp::NotEq => Pred::Or(Box::new(up_to_below), Box::new(from_above)),
+        CompareOp::Lt | CompareOp::LtEq => up_to_below,
+        CompareOp::Gt | CompareOp::GtEq => from_above,
     }
 }
 
-/// `pub(super)`: reused by the multi-binding join WHERE binder (`join.rs`).
-pub(super) fn natural_type(op: &Operand, params: &[Value]) -> ColumnType {
+/// The adjacent REAL values around `op` if it is compared with a REAL column
+/// and is an integer beyond i64 that no REAL equals.
+fn real_gap(column: Option<ColumnType>, op: &Operand, params: &[Value]) -> Option<(f64, f64)> {
+    if column != Some(ColumnType::Real) {
+        return None;
+    }
+    let n = integer_value(op, params).filter(|n| i64::try_from(*n).is_err())?;
+    let nearest = n as f64;
+    match (nearest as i128).cmp(&n) {
+        Ordering::Less => Some((nearest, nearest.next_up())),
+        Ordering::Equal => None,
+        Ordering::Greater => Some((nearest.next_down(), nearest)),
+    }
+}
+
+/// The REAL that equals `n`, if there is one.
+///
+/// `pub(super)`: reused by the join probe (`join.rs`).
+pub(super) fn exact_real(n: i128) -> Option<f64> {
+    let real = n as f64;
+    (real as i128 == n).then_some(real)
+}
+
+fn integer_value(op: &Operand, params: &[Value]) -> Option<i128> {
+    match op {
+        Operand::Literal(Literal::Integer(n)) => Some(i128::from(*n)),
+        Operand::Param(i) => params.get(*i)?.as_number()?.as_i128(),
+        _ => None,
+    }
+}
+
+/// Binds a literal/param as a key of `col`. `None` if it is NULL or has no
+/// exact form in the column's type: then the rows have to be compared.
+///
+/// `pub(super)`: reused by the SELECT planner (`plan.rs`).
+pub(super) fn bind_key_value(
+    col: &ColumnDef,
+    op: &Operand,
+    params: &[Value],
+) -> Result<Option<ScalarValue>, RelStoreError> {
+    let v = bind_compared(Some(col.col_type), op, params, &col.name)?;
+    let is_key = scalar_physical_type(&v) == Some(col.col_type.physical_type())
+        && real_gap(Some(col.col_type), op, params).is_none();
+    Ok(is_key.then_some(v))
+}
+
+fn natural_type(op: &Operand, params: &[Value]) -> ColumnType {
     match op {
         Operand::Literal(Literal::Real(_)) => ColumnType::Real,
         Operand::Literal(Literal::Text(_)) => ColumnType::Text,
@@ -1246,7 +1320,7 @@ pub(super) fn comparable(a: Option<ColumnType>, b: Option<ColumnType>) -> bool {
 }
 
 /// Recognizes `pk = literal|param` (either operand order); returns the bound PK
-/// value or `None` if the shape does not match.
+/// value or `None` if the shape does not match or the value is no key.
 fn try_pk_point(
     schema: &TableSchema,
     expr: &Expr,
@@ -1268,11 +1342,7 @@ fn try_pk_point(
     } else {
         return Ok(None);
     };
-    let v = bind_value(pk, value_op, params)?;
-    if matches!(v, ScalarValue::Null) {
-        return Ok(None);
-    }
-    Ok(Some(v))
+    bind_key_value(pk, value_op, params)
 }
 
 fn is_pk_column(op: &Operand, pk: &ColumnDef, quals: &[String]) -> bool {
@@ -2106,10 +2176,8 @@ mod tests {
     }
 
     // A REAL literal/param/IN-element compared against an INTEGER
-    // column keeps its own REAL type and widens at eval time instead of
-    // being lossily forced to INTEGER and rejected (INTEGER<->REAL
-    // is the one implicit widening, and it applies to literals/params too,
-    // not only column-vs-column comparisons).
+    // column keeps its own REAL type and compares at eval time instead of
+    // being lossily forced to INTEGER and rejected.
     #[test]
     fn test_where_real_literal_widens_against_integer_column() {
         crate::core::engine_runtime::block_on(async {
@@ -2140,6 +2208,143 @@ mod tests {
 
             // Genuine type errors on the same column stay 400.
             assert!(matches!(err(&rel, "UPDATE t SET hit = 9 WHERE i > 'x'", &[]).await, RelStoreError::TypeMismatch { .. }));
+        })
+    }
+
+    /// The first column of the rows that `sql` returns.
+    async fn ids(rel: &RelEngine, sql: &str, params: &[Value]) -> Vec<i64> {
+        let first = |row: Vec<ScalarValue>| match row[0] {
+            ScalarValue::Integer(id) => id,
+            ref v => panic!("not an integer: {v:?}"),
+        };
+        sel(rel, sql, params).await.rows.into_iter().map(first).collect()
+    }
+
+    // A statement hits no row whose INTEGER differs from the REAL it is
+    // compared with, whatever the position, also beyond 2^53.
+    #[test]
+    fn exact_int_real_cmp_where_spares_a_different_large_integer() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            let none: [i64; 0] = [];
+            ok(&rel, "CREATE TABLE g (id INTEGER PRIMARY KEY, c INTEGER, hit INTEGER DEFAULT 0)").await;
+            ok(&rel, "CREATE INDEX g_c ON g (c)").await;
+            ok(&rel, "INSERT INTO g (id, c) VALUES (1, 9007199254740993), (2, 9007199254740992), (3, 9223372036854775807)")
+                .await;
+
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE c = 9007199254740992.0", &[]).await, [2]);
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE c > 9007199254740992.0 ORDER BY id", &[]).await, [1, 3]);
+            // The literal is 2^63.
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE c >= 9223372036854775807.0", &[]).await, none);
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE c < 9223372036854775807.0 ORDER BY id", &[]).await, [1, 2, 3]);
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE c = ?", &[json!(9007199254740992.0)]).await, [2]);
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE id = 2.0", &[]).await, [2]);
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE id = 2.5", &[]).await, none);
+
+            let param = [json!(9007199254740992.0)];
+            for (sql, params, affected) in [
+                ("UPDATE g SET hit = 1 WHERE c = 9223372036854775807.0", &[][..], 0),
+                ("UPDATE g SET hit = 2 WHERE c < 9223372036854775807.0", &[], 3),
+                ("UPDATE g SET hit = 3 WHERE c IN (9007199254740992.0)", &[], 1),
+                ("UPDATE g SET hit = 4 WHERE c = ?", &param, 1),
+                ("UPDATE g SET hit = 5 WHERE id = 3.0", &[], 1),
+                ("DELETE FROM g WHERE id = 1.5", &[], 0),
+            ] {
+                assert_eq!(dml(&rel, sql, params).await.affected, affected, "{sql}");
+            }
+            assert_eq!(ids(&rel, "SELECT id FROM g WHERE c = 9007199254740992.0 OR c = 0", &[]).await, [2]);
+            assert_eq!(
+                rows(&rel, "SELECT id, hit FROM g ORDER BY id").await,
+                [[int(1), int(2)], [int(2), int(4)], [int(3), int(5)]]
+            );
+            assert_eq!(dml(&rel, "DELETE FROM g WHERE c = 9007199254740992.0", &[]).await.affected, 1);
+            assert_eq!(ids(&rel, "SELECT id FROM g ORDER BY id", &[]).await, [1, 3]);
+
+            ok(&rel, "CREATE TABLE m (id INTEGER PRIMARY KEY, i INTEGER, r REAL)").await;
+            ok(&rel, "INSERT INTO m VALUES (1, 9007199254740993, 9007199254740992.0), (2, 3, 3.0), (3, 3, 3.5)").await;
+            assert_eq!(ids(&rel, "SELECT id FROM m WHERE i = r ORDER BY id", &[]).await, [2]);
+            assert_eq!(ids(&rel, "SELECT id FROM m WHERE i > r ORDER BY id", &[]).await, [1]);
+            assert_eq!(ids(&rel, "SELECT id FROM m WHERE i < r ORDER BY id", &[]).await, [3]);
+        })
+    }
+
+    // An INTEGER against the primary key reads its row alone; a REAL is
+    // compared with every row.
+    #[test]
+    fn exact_int_real_bind_only_an_integer_is_a_primary_key_point() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, hit INTEGER)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)").await;
+            let scanned = || rel.metrics.system.rel_dml_scanned_rows_total.load(std::sync::atomic::Ordering::Relaxed);
+            for (condition, rows) in [("id = 2", 0), ("2 = id", 0), ("id = 2.0", 3)] {
+                let before = scanned();
+                let sql = format!("UPDATE t SET hit = 1 WHERE {condition}");
+                assert_eq!(dml(&rel, &sql, &[]).await.affected, 1, "{condition}");
+                assert_eq!(scanned() - before, rows, "{condition}");
+            }
+        })
+    }
+
+    // An integer that no REAL equals finds no row by `=` and splits the rows
+    // at its own value, with and without an index on the REAL column.
+    #[test]
+    fn exact_int_real_bind_integer_against_real_column_matches_exactly() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE r (id INTEGER PRIMARY KEY, x REAL)").await;
+            ok(&rel, "CREATE TABLE rx (id INTEGER PRIMARY KEY, x REAL)").await;
+            ok(&rel, "CREATE INDEX rx_x ON rx (x)").await;
+            let above_i64 = [json!(9223372036854775809u64)];
+            // The nearest REAL lies above this one, below the one before.
+            let below_a_real = [json!(9223372036854777855u64)];
+            let beyond_2_53 = [json!(9007199254740993i64)];
+            let a_real = [json!(9223372036854777856u64)];
+            for t in ["r", "rx"] {
+                ok(
+                    &rel,
+                    &format!(
+                        "INSERT INTO {t} VALUES (1, 9007199254740992.0), (2, 3.5), (4, 9007199254740994.0), \
+                         (5, 9223372036854775808.0), (6, 9223372036854774784.0), (7, 9223372036854777856.0), (8, NULL)"
+                    ),
+                )
+                .await;
+                for (condition, params, expected) in [
+                    ("x = 9007199254740993", &[][..], &[][..]),
+                    ("x >= 9007199254740993", &[], &[4, 5, 6, 7]),
+                    ("x < 9007199254740993", &[], &[1, 2]),
+                    ("x = ?", &beyond_2_53, &[]),
+                    ("x IN (9007199254740993)", &[], &[]),
+                    ("x = 9007199254740992", &[], &[1]),
+                    ("x = 9007199254740994", &[], &[4]),
+                    ("x = 9223372036854775807", &[], &[]),
+                    ("x < 9223372036854775807", &[], &[1, 2, 4, 6]),
+                    ("x >= 9223372036854775807", &[], &[5, 7]),
+                    ("x = ?", &above_i64, &[]),
+                    ("x > ?", &above_i64, &[7]),
+                    ("x >= ?", &above_i64, &[7]),
+                    ("x < ?", &above_i64, &[1, 2, 4, 5, 6]),
+                    ("x <= ?", &above_i64, &[1, 2, 4, 5, 6]),
+                    ("? < x", &above_i64, &[7]),
+                    ("x != ?", &above_i64, &[1, 2, 4, 5, 6, 7]),
+                    ("NOT (x = ?)", &above_i64, &[1, 2, 4, 5, 6, 7]),
+                    ("x = ?", &below_a_real, &[]),
+                    ("x > ?", &below_a_real, &[7]),
+                    ("x < ?", &below_a_real, &[1, 2, 4, 5, 6]),
+                    ("x != ?", &below_a_real, &[1, 2, 4, 5, 6, 7]),
+                    ("x = ?", &a_real, &[7]),
+                ] {
+                    let sql = format!("SELECT id FROM {t} WHERE {condition} ORDER BY id");
+                    assert_eq!(ids(&rel, &sql, params).await, expected, "{sql} {params:?}");
+                }
+            }
+            assert_eq!(dml(&rel, "DELETE FROM r WHERE x = 9007199254740993", &[]).await.affected, 0);
+
+            // Storing rounds to the nearest REAL, comparing does not.
+            ok(&rel, "INSERT INTO r VALUES (3, 9007199254740993)").await;
+            assert_eq!(rows(&rel, "SELECT x FROM r WHERE id = 3").await, [[ScalarValue::Real(9007199254740992.0)]]);
+            assert!(rows(&rel, "SELECT id FROM r WHERE x = 9007199254740993").await.is_empty());
+            assert_eq!(ids(&rel, "SELECT id FROM r WHERE x = 9007199254740992 ORDER BY id", &[]).await, [1, 3]);
         })
     }
 

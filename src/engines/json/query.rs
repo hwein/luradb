@@ -553,6 +553,47 @@ mod tests {
         })
     }
 
+    // 9a. Filters on a Number index tell integers beyond 2^53 apart and find
+    //     equal numbers however they are written.
+    #[test]
+    fn exact_number_index_search_tells_large_integers_apart() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.create_index("default", "n", super::super::IndexFieldType::Number).await.unwrap();
+            for (key, n) in [
+                ("d1", json!(9007199254740992u64)),
+                ("d2", json!(9007199254740993u64)),
+                ("d3", json!(9007199254740992.0)),
+                ("d4", json!(u64::MAX)),
+                ("d5", json!(18446744073709551616.0)),
+                ("d6", json!(-9007199254740993i64)),
+                ("d7", json!(18014398509481985u64)),
+                ("d8", json!(18014398509481986u64)),
+            ] {
+                json.put_document("default", key, json!({"n": n})).await.unwrap();
+            }
+            for (condition, expected) in [
+                (FilterCondition::Eq(json!(9007199254740993u64)), &["d2"][..]),
+                (FilterCondition::Eq(json!(9007199254740992u64)), &["d1", "d3"]),
+                (FilterCondition::Gte(json!(9007199254740993u64)), &["d2", "d4", "d5", "d7", "d8"]),
+                (FilterCondition::Lt(json!(9007199254740993u64)), &["d1", "d3", "d6"]),
+                (FilterCondition::Eq(json!(u64::MAX)), &["d4"]),
+                (FilterCondition::Gt(json!(u64::MAX)), &["d5"]),
+                (FilterCondition::Lte(json!(-9007199254740992i64)), &["d6"]),
+                (FilterCondition::Eq(json!(18014398509481985u64)), &["d7"]),
+                (FilterCondition::Gt(json!(18014398509481985u64)), &["d4", "d5", "d8"]),
+                (FilterCondition::Lt(json!(18014398509481986u64)), &["d1", "d2", "d3", "d6", "d7"]),
+            ] {
+                let query =
+                    SearchQuery { filters: HashMap::from([("n".to_string(), condition.clone())]), ..Default::default() };
+                let result = json.search_documents("default", query).await.unwrap();
+                let keys: Vec<&str> = result.documents.iter().map(|d| d.key.as_str()).collect();
+                assert_eq!(keys, expected, "{condition:?}");
+                assert_eq!(result.total, expected.len() as u64, "{condition:?}");
+            }
+        })
+    }
+
     fn after_256_c(tail: &str) -> String {
         format!("{}{tail}", "c".repeat(256))
     }

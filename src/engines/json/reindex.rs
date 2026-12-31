@@ -803,6 +803,43 @@ mod tests {
         })
     }
 
+    // 17b. Entries that hold a number as its nearest f64 alone, in 8 bytes, are
+    //      not found by equality and give way to the exact form.
+    #[test]
+    fn exact_number_index_reindex_replaces_entries_of_the_former_form() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine_cfg(500, 0).await;
+            json.put_document("default", "a", json!({"n": 7})).await.unwrap();
+            json.put_document("default", "b", json!({"n": 9007199254740993u64})).await.unwrap();
+            json.create_index("default", "n", IndexFieldType::Number).await.unwrap();
+            json.put_document("default", "a", json!({"n": 7})).await.unwrap();
+            for (f, key) in [(9007199254740993u64 as f64, "b"), (5.0, "gone")] {
+                let former = (f.to_bits() ^ 0x8000_0000_0000_0000).to_be_bytes();
+                put_raw(&json, &index_key(&prefix(&json), "n", &former, key)).await;
+            }
+            let search = async |condition| {
+                let query = SearchQuery { filters: HashMap::from([("n".to_string(), condition)]), ..Default::default() };
+                let found = json.search_documents("default", query).await.unwrap();
+                (found.total, found.documents.into_iter().map(|d| d.key).collect::<Vec<_>>())
+            };
+            let b_exactly = FilterCondition::Eq(json!(9007199254740993u64));
+            assert_eq!(search(b_exactly.clone()).await, (0, vec![]));
+            assert_eq!(search(FilterCondition::Gte(json!(5))).await, (2, vec!["a".to_string(), "b".to_string()]));
+            assert_eq!(search(FilterCondition::Lt(json!(5))).await, (1, vec![]));
+
+            let status = reindex(&json).await;
+            assert!(matches!(status, ReindexStatus::Completed { processed: 2, skipped: 0, .. }), "got: {status:?}");
+            let exact = |n: Value, key: &str| {
+                let encoded = encode_index_value(&n, IndexFieldType::Number).unwrap();
+                assert_eq!(encoded.len(), 16);
+                index_key(&prefix(&json), "n", &encoded, key)
+            };
+            assert_eq!(entries(&json, "n").await, [exact(json!(7), "a"), exact(json!(9007199254740993u64), "b")]);
+            assert_eq!(search(b_exactly).await, (1, vec!["b".to_string()]));
+            assert_eq!(search(FilterCondition::Lt(json!(5))).await, (0, vec![]));
+        })
+    }
+
     // 18. Entries without a document, of an earlier value or without a
     //     document key go, over several batches; matching ones stay.
     #[test]

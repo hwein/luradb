@@ -7,7 +7,7 @@
 use super::ast::{ColumnRef, CompareOp, Expr, Operand};
 use super::catalog::{ColumnDef, IndexMeta, TableSchema};
 use super::cross_engine::LinkMask;
-use super::dml::{bind_predicate, bind_value, is_value, resolve_column};
+use super::dml::{bind_key_value, bind_predicate, is_value, resolve_column};
 use super::error::RelStoreError;
 use super::eval::Pred;
 use super::types::{ColumnType, ScalarValue};
@@ -203,10 +203,9 @@ fn classify_compare(
     if matches!(eff_op, CompareOp::NotEq) {
         return Ok(None); // != is never sargable
     }
-    let value = bind_value(col, value_operand, params)?;
-    if matches!(value, ScalarValue::Null) {
-        return Ok(None); // NULL-bind guard already prevents this in practice
-    }
+    let Some(value) = bind_key_value(col, value_operand, params)? else {
+        return Ok(None);
+    };
     let path = if matches!(eff_op, CompareOp::Eq) {
         sargable_point(schema, col, value)
     } else {
@@ -255,7 +254,8 @@ fn as_column<'a>(
     }
 }
 
-fn flip_op(op: CompareOp) -> CompareOp {
+/// `pub(super)`: reused by the WHERE binder (`dml.rs`).
+pub(super) fn flip_op(op: CompareOp) -> CompareOp {
     match op {
         CompareOp::Lt => CompareOp::Gt,
         CompareOp::LtEq => CompareOp::GtEq,

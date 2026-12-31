@@ -239,6 +239,7 @@ pub(super) fn dml_result_json(r: &DmlResult) -> Value {
 /// Executes exactly one LuraSQL statement against `domain` and returns its
 /// typed result. `expand` resolves REFERENCES columns of a SELECT into
 /// embedded objects (or `"*"` for every REFERENCES column).
+/// INTEGER and REAL values compare by their exact value.
 pub async fn execute_sql(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -993,6 +994,26 @@ mod tests {
             let (status, text) = run_sql(app, stmt).await;
             assert_eq!(status, StatusCode::OK, "{stmt}: {text}");
         }
+    }
+
+    // A REAL value against an INTEGER column or the primary key is a
+    // comparison like any other, not a type error.
+    #[test]
+    fn exact_int_real_bind_real_against_integer_pk_runs() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_default_app().await;
+            assert_all_ok(
+                &app,
+                &["CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)", "INSERT INTO t VALUES (1, 9007199254740993)"],
+            )
+            .await;
+            for (condition, rows) in [("n = 9007199254740992.0", json!([])), ("id = 1.0", json!([[1]]))] {
+                let body = json!({ "sql": format!("SELECT id FROM t WHERE {condition}") }).to_string();
+                let (status, answer) = sql(&app, "default", &body).await;
+                assert_eq!(status, StatusCode::OK, "{condition}: {answer}");
+                assert_eq!(answer["rows"], rows, "{condition}");
+            }
+        })
     }
 
     #[test]

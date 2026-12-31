@@ -127,11 +127,17 @@ pub(crate) fn shortened_value_head(encoded: &[u8]) -> Option<&[u8]> {
 /// Encodes a JSON value into a byte representation whose lexicographic order
 /// matches the natural order of the type. Returns `None` for null, arrays,
 /// objects, and type mismatches — those produce no index entry.
+///
+/// A number takes 16 bytes: its nearest f64, then its exact distance from
+/// that f64, which tells integers beyond 2^53 apart.
 pub(crate) fn sortable_value(value: &Value, field_type: IndexFieldType) -> Option<Vec<u8>> {
     match (field_type, value) {
         (IndexFieldType::String, Value::String(s)) => Some(s.as_bytes().to_vec()),
         (IndexFieldType::Number, Value::Number(n)) => {
-            let f = n.as_f64()?;
+            let (f, distance) = match n.as_i128() {
+                Some(i) => (i as f64, (i - i as f64 as i128) as i64),
+                None => (n.as_f64()?, 0),
+            };
             // Canonicalize -0.0 → +0.0: equal values must share one key,
             // queries compare the encodings byte-wise.
             let f = if f == 0.0 { 0.0 } else { f };
@@ -144,7 +150,8 @@ pub(crate) fn sortable_value(value: &Value, field_type: IndexFieldType) -> Optio
             } else {
                 bits ^ 0x8000_0000_0000_0000
             };
-            Some(sortable.to_be_bytes().to_vec())
+            let distance = distance as u64 ^ 0x8000_0000_0000_0000;
+            Some([sortable.to_be_bytes(), distance.to_be_bytes()].concat())
         }
         (IndexFieldType::Boolean, Value::Bool(b)) => Some(vec![u8::from(*b)]),
         _ => None,
@@ -615,6 +622,52 @@ mod tests {
         let enc = |v: serde_json::Value| encode_index_value(&v, IndexFieldType::Number).unwrap();
         assert_eq!(enc(json!(-0.0)), enc(json!(0.0)));
         assert_eq!(enc(json!(-0.0)), enc(json!(0)));
+    }
+
+    // 5c. Every number has a 16-byte form of its own that sorts by its exact
+    //     value; equal numbers share one, however they are written.
+    #[test]
+    fn exact_number_index_encoding_orders_and_equates_numbers() {
+        let enc = |v: &serde_json::Value| encode_index_value(v, IndexFieldType::Number).unwrap();
+        let ascending = [
+            json!(i64::MIN),
+            json!(-9007199254740993i64),
+            json!(-9007199254740992.0),
+            json!(-1.5),
+            json!(0),
+            json!(0.5),
+            json!(1),
+            json!(9007199254740992u64),
+            json!(9007199254740993u64),
+            json!(9007199254740994u64),
+            json!(18014398509481984u64),
+            json!(18014398509481985u64),
+            json!(18014398509481986u64),
+            json!(i64::MAX),
+            json!(9223372036854775808u64),
+            json!(u64::MAX),
+            json!(18446744073709551616.0),
+            json!(1e300),
+        ];
+        for value in &ascending {
+            let encoded = enc(value);
+            assert_eq!(encoded.len(), 16, "{value}");
+            let key = index_key(b"00c0ffee00c0ffee", "n", &encoded, "doc-1");
+            let (_, _, parsed, doc_key) = parse_index_key(&key).unwrap();
+            assert_eq!((parsed, doc_key.as_str()), (encoded, "doc-1"), "{value}");
+        }
+        for pair in ascending.windows(2) {
+            assert!(enc(&pair[0]) < enc(&pair[1]), "{} < {}", pair[0], pair[1]);
+        }
+        for (a, b) in [
+            (json!(-0.0), json!(0)),
+            (json!(1), json!(1.0)),
+            (json!(9007199254740992u64), json!(9007199254740992.0)),
+            (json!(9223372036854775808u64), json!(9223372036854775808.0)),
+            (json!(i64::MIN), json!(-9223372036854775808.0)),
+        ] {
+            assert_eq!(enc(&a), enc(&b), "{a} = {b}");
+        }
     }
 
     // 6. Index key construction and parsing roundtrip, incl. ':' in values.

@@ -5,9 +5,10 @@
 //! and key builders (keys.rs) unchanged — this module only adds the join
 //! layer between the base scan and the residual filter.
 
-use super::ast::{ColumnRef, CompareOp, Expr, Join, Literal, Operand, OrderItem, Select, SelectItem};
+use super::ast::{ColumnRef, CompareOp, Expr, Join, Operand, OrderItem, Select, SelectItem};
 use super::catalog::{CatalogEntry, TableSchema};
 use super::cross_engine::{LinkAuth, LinkMask};
+use super::dml::{bind_compared, compare_bound, exact_real};
 use super::error::RelStoreError;
 use super::eval::{eval, Bool3, Pred, PredOperand};
 use super::keys;
@@ -75,10 +76,6 @@ pub(super) struct JoinProbe {
     /// `(binding_idx, value_idx)` of the LEFT ON-column in the driving `PlanRow`.
     value_source: (usize, usize),
     strategy: ProbeStrategy,
-    /// The left value's declared type is INTEGER while the right column is
-    /// REAL — the one implicit widening; the probe value must be
-    /// converted before `encode_sortable`.
-    widen_int_to_real: bool,
     /// Statement-wide cumulative `ScanFallback` row-visit counter, shared
     /// across every fallback-using join stage.
     fallback_budget: Arc<AtomicU64>,
@@ -117,7 +114,7 @@ impl JoinProbe {
         if self.mask.masks(self.right_table.columns[self.right_col_pos].col_type) {
             return Ok(Vec::new());
         }
-        let v = self.widened(v);
+        let Some(v) = self.probe_value(v) else { return Ok(Vec::new()) };
         // NULL is already excluded by the caller; every other
         // ScalarValue encodes to `Some`.
         let Some(val_enc) = encode_sortable(&v) else { return Ok(Vec::new()) };
@@ -129,16 +126,14 @@ impl JoinProbe {
         }
     }
 
-    /// The one implicit widening: an INTEGER left value probing a
-    /// REAL right column.
-    fn widened(&self, v: &ScalarValue) -> ScalarValue {
-        if self.widen_int_to_real {
-            match v {
-                ScalarValue::Integer(i) => ScalarValue::Real(*i as f64),
-                other => other.clone(),
-            }
-        } else {
-            v.clone()
+    /// The value of the right column's type that equals `v`: an INTEGER may
+    /// probe a REAL column and the reverse. `None` if there is none, so that
+    /// no right row can match.
+    fn probe_value(&self, v: &ScalarValue) -> Option<ScalarValue> {
+        match (v, self.right_table.columns[self.right_col_pos].col_type) {
+            (ScalarValue::Integer(i), ColumnType::Real) => exact_real(i128::from(*i)).map(ScalarValue::Real),
+            (ScalarValue::Real(r), ColumnType::Integer) => exact_integer(*r).map(ScalarValue::Integer),
+            _ => Some(v.clone()),
         }
     }
 
@@ -208,6 +203,12 @@ impl JoinProbe {
         }
         Ok(out)
     }
+}
+
+/// The INTEGER that equals `r`, if there is one.
+fn exact_integer(r: f64) -> Option<i64> {
+    // Through i128: a cast to i64 turns 2^63 into `i64::MAX`.
+    i64::try_from(r as i128).ok().filter(|i| *i as f64 == r)
 }
 
 /// Sits above its left source (a base scan or a shallower join). Streaming:
@@ -491,10 +492,7 @@ pub(super) fn bind_flat_predicate(
             let c = &bindings[bi].schema.columns[pos];
             let list = list
                 .iter()
-                .map(|l| {
-                    let t = super::dml::widen_predicate_hint(c.col_type, matches!(l, Literal::Real(_)));
-                    super::dml::coerce_literal(t, l, &c.name)
-                })
+                .map(|l| bind_compared(Some(c.col_type), &Operand::Literal(l.clone()), params, &c.name))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(Pred::In { col: offsets[bi] + pos, negated: *negated, list })
         }
@@ -535,7 +533,7 @@ fn bind_flat_compare(
             actual: "incompatible".to_string(),
         });
     }
-    Ok(Pred::Compare { lhs: bl, op, rhs: br })
+    Ok(compare_bound(hint, (lhs, bl), op, (rhs, br), params))
 }
 
 fn flat_operand_type_hint(op: &Operand, bindings: &[BindingInfo]) -> Option<ColumnType> {
@@ -561,12 +559,7 @@ fn bind_flat_operand(
             Ok((PredOperand::Column(offsets[bi] + pos), Some(c.col_type.physical_type())))
         }
         _ => {
-            let natural = super::dml::natural_type(op, params);
-            let t = match hint {
-                Some(h) => super::dml::widen_predicate_hint(h, natural == ColumnType::Real),
-                None => natural,
-            };
-            let v = super::dml::bind_operand_value(t, op, params, "WHERE comparison")?;
+            let v = bind_compared(hint, op, params, "WHERE comparison")?;
             let vt = super::dml::scalar_physical_type(&v);
             Ok((PredOperand::Value(v), vt))
         }
@@ -645,7 +638,7 @@ pub(super) fn check_join_depth(joins_len: usize, already_used: usize, max_join_d
 /// half of `RelEngine::build_join_probe`, deliberately engine-free (no
 /// index-requirement/probe-strategy decision): exactly one ON operand must
 /// bind into `new_binding`, the other into an earlier binding (`known`,
-/// arbitrarily deep). Returns `(value_source, right_col_pos, widen_int_to_real)`.
+/// arbitrarily deep). Returns `(value_source, right_col_pos)`.
 /// `pub(super)`: reused by `view.rs`'s dependency re-bind (which
 /// explicitly excludes the index requirement — a dropped index alone
 /// must not block unrelated DDL) *and* by `build_join_probe` below (which
@@ -654,7 +647,7 @@ pub(super) fn resolve_join_on(
     j: &Join,
     known: &[BindingInfo],
     new_binding: &BindingInfo,
-) -> Result<((usize, usize), usize, bool), RelStoreError> {
+) -> Result<((usize, usize), usize), RelStoreError> {
     let left_side = resolve_on_side(&j.left, known, new_binding)?;
     let right_side = resolve_on_side(&j.right, known, new_binding)?;
     let (value_source, right_col_pos) = match (left_side, right_side) {
@@ -688,20 +681,7 @@ pub(super) fn resolve_join_on(
             actual: format!("{rt:?}"),
         });
     }
-    // The only implicit widening is INTEGER -> REAL; the reverse
-    // (a REAL probe value against an INTEGER column) is a forbidden narrowing.
-    if lt == ColumnType::Real && rt == ColumnType::Integer {
-        return Err(RelStoreError::TypeMismatch {
-            context: format!(
-                "ON {}.{} = {}.{}",
-                known[left_bi].alias, left_col.name, new_binding.alias, right_col.name
-            ),
-            expected: "INTEGER (narrowing a REAL value into an INTEGER column is not allowed)".to_string(),
-            actual: "REAL".to_string(),
-        });
-    }
-    let widen_int_to_real = lt == ColumnType::Integer && rt == ColumnType::Real;
-    Ok((value_source, right_col_pos, widen_int_to_real))
+    Ok((value_source, right_col_pos))
 }
 
 /// The four statement-wide constants every join stage's `build_join_probe`
@@ -825,7 +805,7 @@ impl RelEngine {
         new_binding: &BindingInfo,
         env: &ProbeEnv<'_>,
     ) -> Result<JoinProbe, RelStoreError> {
-        let (value_source, right_col_pos, widen_int_to_real) = resolve_join_on(j, known, new_binding)?;
+        let (value_source, right_col_pos) = resolve_join_on(j, known, new_binding)?;
         let right_col = &new_binding.schema.columns[right_col_pos];
 
         let strategy = if right_col.primary_key {
@@ -858,7 +838,6 @@ impl RelEngine {
             right_col_pos,
             value_source,
             strategy,
-            widen_int_to_real,
             fallback_budget: Arc::clone(env.fallback_budget),
             max_fallback_scan: self.max_sort_rows,
             mask: env.mask,
@@ -1417,7 +1396,7 @@ mod tests {
     }
 
     // 16. ON shape errors: both operands the same/no new table -> InvalidSchema;
-    // INTEGER -> REAL widening works; REAL -> INTEGER narrowing is rejected.
+    // INTEGER and REAL join in both directions.
     #[test]
     fn test_on_form_errors_and_widening() {
         crate::core::engine_runtime::block_on(async {
@@ -1442,8 +1421,160 @@ mod tests {
             ok(&rel, "INSERT INTO r VALUES (1, 5.0)").await;
             ok(&rel, "CREATE TABLE t2 (id INTEGER PRIMARY KEY, k INTEGER)").await;
             ok(&rel, "CREATE INDEX idx_t2_k ON t2 (k)").await;
-            let e = err(&rel, "SELECT * FROM r LEFT JOIN t2 ON r.v = t2.k").await;
-            assert!(matches!(e, RelStoreError::TypeMismatch { .. }), "got: {e}");
+            let s3 = sel(&rel, "SELECT * FROM r LEFT JOIN t2 ON r.v = t2.k").await;
+            assert_eq!(
+                s3.rows,
+                vec![vec![ScalarValue::Integer(1), ScalarValue::Real(5.0), ScalarValue::Null, ScalarValue::Null]]
+            );
+        })
+    }
+
+    fn int(i: i64) -> ScalarValue {
+        ScalarValue::Integer(i)
+    }
+
+    async fn boot_unindexed(max_sort_rows: usize) -> (Arc<RelEngine>, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = RelStoreConfig { allow_unindexed_joins: true, max_sort_rows, ..config_in(dir.path()) };
+        (boot(config).await, dir)
+    }
+
+    /// Joins large integers of `a.k` with the REAL column `b.x`, by whatever
+    /// strategy `rel` and `index` give.
+    async fn assert_integer_left_joins_exactly(rel: &RelEngine, index: Option<&str>) {
+        ok(rel, "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)").await;
+        ok(rel, "CREATE TABLE b (id INTEGER PRIMARY KEY, x REAL)").await;
+        if let Some(index) = index {
+            ok(rel, index).await;
+        }
+        ok(
+            rel,
+            "INSERT INTO a VALUES (1, 9007199254740993), (2, 9007199254740992), (3, 5), (4, 9007199254740994), \
+             (5, 9223372036854775807)",
+        )
+        .await;
+        ok(
+            rel,
+            "INSERT INTO b VALUES (10, 9007199254740992.0), (11, 5.0), (12, 9007199254740994.0), \
+             (13, 9223372036854775808.0)",
+        )
+        .await;
+        let join = "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.x";
+        assert_eq!(
+            sel(rel, &format!("{join} ORDER BY a.id")).await.rows,
+            [
+                [int(1), ScalarValue::Null],
+                [int(2), int(10)],
+                [int(3), int(11)],
+                [int(4), int(12)],
+                [int(5), ScalarValue::Null],
+            ]
+        );
+        assert!(sel(rel, &format!("{join} WHERE b.x = 9007199254740993")).await.rows.is_empty());
+        assert!(sel(rel, &format!("{join} WHERE b.x IN (9007199254740993)")).await.rows.is_empty());
+        let found = sel(rel, &format!("{join} WHERE b.x = 9007199254740992 ORDER BY a.id")).await;
+        assert_eq!(found.rows, [[int(2), int(10)]]);
+
+        // A param beyond i64, on either side of the operator.
+        let param = [serde_json::json!(9223372036854775809u64)];
+        for (condition, expected) in [
+            ("b.x = ?", vec![]),
+            ("b.x < ?", vec![vec![int(2)], vec![int(3)], vec![int(4)]]),
+            ("? > b.x", vec![vec![int(2)], vec![int(3)], vec![int(4)]]),
+            ("b.x > ?", vec![]),
+        ] {
+            let sql = format!("SELECT a.id FROM a LEFT JOIN b ON a.k = b.x WHERE {condition} ORDER BY a.id");
+            let ExecOutcome::Select(found) = rel.execute("default", &sql, &param).await.unwrap() else {
+                panic!("expected SELECT");
+            };
+            assert_eq!(found.rows, expected, "{condition}");
+        }
+    }
+
+    #[test]
+    fn exact_int_real_join_index_probe_matches_the_exact_value() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            assert_integer_left_joins_exactly(&rel, Some("CREATE INDEX b_x ON b (x)")).await;
+        })
+    }
+
+    #[test]
+    fn exact_int_real_join_scan_fallback_matches_the_exact_value() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = boot_unindexed(RelStoreConfig::default().max_sort_rows).await;
+            assert_integer_left_joins_exactly(&rel, None).await;
+
+            // A value that no REAL equals reads nothing of the right table,
+            // which is beyond the scan limit here.
+            let (rel, _d) = boot_unindexed(3).await;
+            ok(&rel, "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER)").await;
+            ok(&rel, "CREATE TABLE b (id INTEGER PRIMARY KEY, x REAL)").await;
+            ok(&rel, "INSERT INTO b VALUES (10, 1.0), (11, 2.0), (12, 3.0), (13, 4.0)").await;
+            ok(&rel, "INSERT INTO a VALUES (1, 9007199254740993)").await;
+            let s = sel(&rel, "SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.x").await;
+            assert_eq!(s.rows, [[int(1), ScalarValue::Null]]);
+        })
+    }
+
+    /// Joins the REAL column `r.v` with the INTEGER column `t2.k`, by whatever
+    /// strategy `rel` and `index` give.
+    async fn assert_real_left_joins_exactly(rel: &RelEngine, index: Option<&str>) {
+        ok(rel, "CREATE TABLE r (id INTEGER PRIMARY KEY, v REAL)").await;
+        ok(
+            rel,
+            "INSERT INTO r VALUES (1, 5.0), (2, 5.5), (3, 9007199254740994.0), (4, 9223372036854775808.0), \
+             (5, -9223372036854775808.0)",
+        )
+        .await;
+        ok(rel, "CREATE TABLE t2 (id INTEGER PRIMARY KEY, k INTEGER)").await;
+        if let Some(index) = index {
+            ok(rel, index).await;
+        }
+        ok(
+            rel,
+            "INSERT INTO t2 VALUES (10, 5), (11, 9007199254740994), (12, 9223372036854775807), \
+             (13, -9223372036854775808)",
+        )
+        .await;
+        assert_eq!(
+            sel(rel, "SELECT r.id, t2.id FROM r LEFT JOIN t2 ON r.v = t2.k ORDER BY r.id").await.rows,
+            [
+                [int(1), int(10)],
+                [int(2), ScalarValue::Null],
+                [int(3), int(11)],
+                [int(4), ScalarValue::Null],
+                [int(5), int(13)],
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_int_real_join_real_left_probes_integer_column() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            assert_real_left_joins_exactly(&rel, Some("CREATE INDEX t2_k ON t2 (k)")).await;
+
+            ok(&rel, "CREATE TABLE t3 (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "INSERT INTO t3 VALUES (5), (9007199254740994), (9223372036854775807)").await;
+            assert_eq!(
+                sel(&rel, "SELECT r.id, t3.id FROM r LEFT JOIN t3 ON r.v = t3.id ORDER BY r.id").await.rows,
+                [
+                    [int(1), int(5)],
+                    [int(2), ScalarValue::Null],
+                    [int(3), int(9007199254740994)],
+                    [int(4), ScalarValue::Null],
+                    [int(5), ScalarValue::Null],
+                ]
+            );
+        })
+    }
+
+    #[test]
+    fn exact_int_real_join_real_left_scan_fallback() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = boot_unindexed(RelStoreConfig::default().max_sort_rows).await;
+            assert_real_left_joins_exactly(&rel, None).await;
         })
     }
 
@@ -1594,7 +1725,6 @@ mod tests {
                 right_col_pos: 0,
                 value_source: (0, 1),
                 strategy: ProbeStrategy::PkPoint,
-                widen_int_to_real: false,
                 fallback_budget: Arc::new(AtomicU64::new(0)),
                 max_fallback_scan: 100_000,
                 mask: LinkMask::default(),
@@ -1718,7 +1848,6 @@ mod tests {
                 right_col_pos: 1, // `link`, the (now-masked) ON column
                 value_source: (0, 1),
                 strategy: ProbeStrategy::ScanFallback,
-                widen_int_to_real: false,
                 fallback_budget: Arc::new(AtomicU64::new(0)),
                 max_fallback_scan: 100_000,
                 mask: LinkMask { kvref: true, jsonref: false },
@@ -1797,7 +1926,6 @@ mod tests {
                 right_col_pos: 1,
                 value_source: (0, 1),
                 strategy: ProbeStrategy::ScanFallback,
-                widen_int_to_real: false,
                 fallback_budget: Arc::new(AtomicU64::new(0)),
                 max_fallback_scan: 5,
                 mask: LinkMask::default(),

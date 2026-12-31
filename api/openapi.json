@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.33.0",
+    "version": "0.34.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -2510,7 +2510,7 @@
         "tags": [
           "JSON Document Store"
         ],
-        "summary": "Searches documents via indexed fields. Filters: `\"field\": value` for\nequality or `\"field\": {\"$gt\": …}` for ranges; multiple fields are ANDed.",
+        "summary": "Searches documents via indexed fields. Filters: `\"field\": value` for\nequality or `\"field\": {\"$gt\": …}` for ranges; multiple fields are ANDed.\nNumbers compare by their exact value, integers beyond 2^53 included.",
         "operationId": "search_documents",
         "parameters": [
           {
@@ -3889,7 +3889,7 @@
         "tags": [
           "Relational Store"
         ],
-        "summary": "Executes exactly one LuraSQL statement against `domain` and returns its\ntyped result. `expand` resolves REFERENCES columns of a SELECT into\nembedded objects (or `\"*\"` for every REFERENCES column).",
+        "summary": "Executes exactly one LuraSQL statement against `domain` and returns its\ntyped result. `expand` resolves REFERENCES columns of a SELECT into\nembedded objects (or `\"*\"` for every REFERENCES column).\nINTEGER and REAL values compare by their exact value.",
         "operationId": "execute_sql",
         "parameters": [
           {

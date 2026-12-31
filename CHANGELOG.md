@@ -72,6 +72,8 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: a restore checks the whole archive before its first write, and a refused table, view, row or AUTOINCREMENT state, an invalid or taken domain name or refused writes fail the job without changing any domain.
 - **BREAKING** API: a restore that fails after its first write deletes the domains it created and lists the domains it emptied or created under _affected_ and the next steps under _next_ in errors; after a crash, the next start reports the interrupted job as failed.
 - **BREAKING** API: backups and uploads each get an id of their own and clean up after a failed finish, and POST /store-api/backups answers 507 or 500 when backup.dir accepts no new file.
+- **BREAKING** API: SQL compares INTEGER and REAL values by their exact value in every WHERE, IN and JOIN ON comparison, so an integer beyond 2^53 stored in a REAL column is found only by the value it was stored as.
+- **BREAKING** API: JSON number indexes keep the exact value of every number; until a JSON domain with a number index is re-indexed once after the update, `$eq` on a number field misses documents written before the update and `total` may count documents deleted since.
 
 ### Security
 

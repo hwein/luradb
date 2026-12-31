@@ -1561,6 +1561,37 @@ mod tests {
         })
     }
 
+    // A restored index over a number field tells integers beyond 2^53 apart.
+    #[test]
+    fn exact_number_index_restore_writes_the_exact_form() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(true).await;
+            src.create("catalog").await;
+            src.json().create_index("catalog", "n", IndexFieldType::Number).await.unwrap();
+            src.json().put_document("catalog", "d1", json!({"n": 9007199254740992u64})).await.unwrap();
+            src.json().put_document("catalog", "d2", json!({"n": 9007199254740993u64})).await.unwrap();
+
+            let out_dir = tempfile::TempDir::new().unwrap();
+            src.backup(out_dir.path(), "bk_numbers", BackupScope::JsonDomain("catalog".to_string()), false).await;
+
+            let dst = instance(true).await;
+            let outcome =
+                dst.restore(out_dir.path(), "bk_numbers", RestoreMode::FailIfExists, None, false).await.unwrap();
+            assert_eq!((outcome.imported, outcome.failed), (2, 0));
+
+            let query = crate::engines::json::SearchQuery {
+                filters: std::collections::HashMap::from([(
+                    "n".to_string(),
+                    crate::engines::json::FilterCondition::Eq(json!(9007199254740993u64)),
+                )]),
+                ..Default::default()
+            };
+            let found = dst.json().search_documents("catalog", query).await.unwrap();
+            assert_eq!(found.total, 1);
+            assert_eq!(found.documents[0].key, "d2");
+        })
+    }
+
     // 2b. Restore: an archive line for a legacy document that still carries
     //     a reserved top-level field (the kind of data a live write can no
     //     longer produce) counts as a per-line restore failure; the rest of

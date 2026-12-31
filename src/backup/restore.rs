@@ -144,12 +144,12 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
     if let Some(refusal) = scan.refusal.take() {
         return Err(refusal);
     }
-    check_targets(&scan, params.mode, &remap, control).await?;
+    let to_create = check_targets(&scan, params.mode, &remap, control).await?;
 
     tracing::info!(
         "[Restore] archive '{}' passed all checks; writing starts: {}",
         params.backup_id,
-        write_plan(&scan, &remap, control)
+        write_plan(&scan, &remap, &to_create)
     );
     if let Some(path) = &params.journal {
         let header = Header {
@@ -167,7 +167,7 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
 
     let mut progress = Progress::default();
     let restored = async {
-        prepare_domains(&scan, &remap, &params, &mut progress).await?;
+        prepare_domains(&scan, &remap, &to_create, &params, &mut progress).await?;
         apply_pass(&archive, &scan, &remap, &params).await
     }
     .await;
@@ -695,12 +695,13 @@ fn remapped<'a>(remap: &'a Option<(String, String)>, archived_name: &'a str) -> 
 /// valid and have an internal prefix of its own, the engines to write to must
 /// take the name, and writes must be let in. With `replace` it waits for the
 /// deletion of a target to end, unless an engine that is off holds it up.
-async fn check_targets(
-    scan: &ArchiveScan,
+/// Returns the targets to create; the restore empties every other one.
+async fn check_targets<'a>(
+    scan: &'a ArchiveScan,
     mode: RestoreMode,
-    remap: &Option<(String, String)>,
+    remap: &'a Option<(String, String)>,
     control: &ControlPlane,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Vec<&'a str>> {
     let directory = control.directory();
     let mut to_create = Vec::new();
     let mut deleting = Vec::new();
@@ -738,55 +739,55 @@ async fn check_targets(
     }
     // Last: the watch may have started to refuse writes during the wait.
     control.resources().check_write()?;
-    Ok(())
+    Ok(to_create)
 }
 
-/// What the restore is about to do to each target domain, for the log.
-fn write_plan(scan: &ArchiveScan, remap: &Option<(String, String)>, control: &ControlPlane) -> String {
-    let directory = control.directory();
+/// What the restore is about to do to each target domain, for the log;
+/// `to_create` comes from [`check_targets`].
+fn write_plan(scan: &ArchiveScan, remap: &Option<(String, String)>, to_create: &[&str]) -> String {
     plan_text(scan.domains.iter().map(|(name, engines)| {
         let target = remapped(remap, name);
-        let exists = directory.get(target).is_some();
-        (target, exists.then(|| engines.iter().map(|(engine, _)| *engine).collect()))
+        let empties = !to_create.contains(&target);
+        (target, empties.then(|| engines.iter().map(|(engine, _)| *engine).collect()))
     }))
 }
 
-/// Creates every missing target domain and, with `replace`, clears the
-/// engines the archive has of an existing one, each change noted in the
-/// journal before and in `progress` after it. [`check_targets`] passed, but a
-/// client may have created or deleted a domain since: one that
-/// `fail_if_exists` finds now is not touched either.
+/// Creates the domains of `to_create`, as [`check_targets`] returned it, and
+/// clears the engines the archive has of every other target. Each step goes
+/// into the journal before it, a create into `progress` after it, a clear
+/// both before and after. A client may have changed the targets since the
+/// checks: one to create that exists by now fails the restore untouched, and
+/// so does one to empty that is gone.
 async fn prepare_domains(
     scan: &ArchiveScan,
     remap: &Option<(String, String)>,
+    to_create: &[&str],
     params: &RestoreParams<'_>,
     progress: &mut Progress,
 ) -> anyhow::Result<()> {
     let control = params.control;
     for (name, engines) in &scan.domains {
         let target = remapped(remap, name);
-        let existing = control.directory().get(target).map(|entry| entry.state);
-        match (params.mode, existing) {
-            (RestoreMode::FailIfExists, Some(_)) => return Err(BackupError::DomainExists(target.to_string()).into()),
-            (RestoreMode::Replace, Some(Lifecycle::Active)) => {
-                replace_engines(target, engines, params, progress).await?;
-            }
-            _ => {
-                let mut setting = ConditionalWrites::default();
-                for (engine, value) in engines {
-                    setting.set(*engine, value.unwrap_or(false));
+        if !to_create.contains(&target) {
+            replace_engines(target, engines, params, progress).await?;
+            continue;
+        }
+        if control.directory().get(target).is_some() {
+            return Err(BackupError::DomainExists(target.to_string()).into());
+        }
+        let mut setting = ConditionalWrites::default();
+        for (engine, value) in engines {
+            setting.set(*engine, value.unwrap_or(false));
+        }
+        begin_step(params, Step::Create { create: target.to_string() }).await?;
+        match control.create_domain(target, setting).await {
+            Ok(entry) => progress.created(target, entry.created_in),
+            Err(e) => {
+                // Any other error leaves a domain of this name to its owner.
+                if matches!(e, DomainError::Failed(_)) {
+                    progress.create_failed(target);
                 }
-                begin_step(params, Step::Create { create: target.to_string() }).await?;
-                match control.create_domain(target, setting).await {
-                    Ok(entry) => progress.created(target, entry.created_in),
-                    Err(e) => {
-                        // Any other error leaves a domain of this name to its owner.
-                        if matches!(e, DomainError::Failed(_)) {
-                            progress.create_failed(target);
-                        }
-                        return Err(e.into());
-                    }
-                }
+                return Err(e.into());
             }
         }
     }
@@ -2549,8 +2550,9 @@ mod tests {
 
             let dst = instance(false).await;
             dst.create("d").await;
+            let to_create = check_targets(&scan, RestoreMode::Replace, &None, &dst.control).await.unwrap();
             assert_eq!(
-                write_plan(&scan, &None, &dst.control),
+                write_plan(&scan, &None, &to_create),
                 "domain 'd': empty kv; domain 'default': empty kv; domain 'y': create"
             );
         })

@@ -2364,6 +2364,46 @@ fn restore_abort_keeps_a_domain_a_client_created_after_deleting_the_restored_one
     })
 }
 
+/// With `replace`, too, a client that creates or deletes a target after the
+/// checks ends the restore: it empties only what it found there.
+#[test]
+fn restore_abort_on_a_target_a_client_created_or_deleted_after_the_checks() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::KvDomain("y".to_string())).await;
+        for create in [true, false] {
+            let dst = server(1, true, true).await;
+            let _purging = dst.purging();
+            if !create {
+                dst.create("y").await;
+            }
+            let hook = Arc::new(TestHook::default());
+            let params = RestoreParams {
+                prepare_parked: Some(Arc::clone(&hook)),
+                ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
+            };
+            let act = async {
+                hook.reached.notified().await;
+                if create {
+                    dst.create("y").await;
+                    dst.put("y", "own", "v").await;
+                } else {
+                    dst.delete_for_good("y").await;
+                }
+                hook.release.notify_one();
+            };
+            let err = beside(run_bounded(params), act).await.unwrap_err();
+            if create {
+                assert_eq!(err.to_string(), "domain_exists: y");
+                assert!(err.downcast_ref::<RestoreFailed>().is_none(), "the restore changed nothing");
+                assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"));
+            } else {
+                assert_eq!(err.to_string(), "domain 'y' not found");
+                assert_eq!(dst.state("y"), None);
+            }
+        }
+    })
+}
+
 /// The journal has one line per step, the deletion of a created domain
 /// included; without its line the domain is not deleted.
 #[test]

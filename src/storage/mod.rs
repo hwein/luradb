@@ -34,16 +34,18 @@ fn or_current(dir: &Path) -> &Path {
 }
 
 /// `dir` and the directories above it, up to the first this process cannot
-/// write: only these can hold the name of a directory it has just created.
+/// both write, to hold the name of a directory it has just created, and
+/// read, which a sync needs.
 pub(crate) fn writable_chain(dir: &Path) -> Vec<&Path> {
-    let above = dir.ancestors().skip(1).take_while(|dir| writable(or_current(dir)));
+    let above = dir.ancestors().skip(1).take_while(|dir| writable_and_readable(or_current(dir)));
     std::iter::once(dir).chain(above).collect()
 }
 
-fn writable(dir: &Path) -> bool {
+fn writable_and_readable(dir: &Path) -> bool {
     let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
     // SAFETY: `dir` is a NUL-terminated string that outlives the call.
-    unsafe { libc::access(dir.as_ptr(), libc::W_OK) == 0 }
+    let allowed = |mode| unsafe { libc::access(dir.as_ptr(), mode) == 0 };
+    allowed(libc::W_OK) && allowed(libc::R_OK)
 }
 
 /// [`sync_dir`] for each of `dirs`, in order and each once, on the blocking
@@ -149,8 +151,32 @@ fn stop(failed: &str, path: &Path, error: &dyn std::fmt::Display) -> anyhow::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
-    // The chain goes up as long as the process can write; a missing
+    // Write permission alone is not enough: a sync opens the directory to
+    // read. Root may do both whatever the mode says.
+    #[test]
+    fn writable_chain_ends_below_a_directory_it_cannot_write_and_read() {
+        // SAFETY: getuid takes no arguments and cannot fail.
+        if unsafe { libc::getuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent = tmp.path().join("a");
+        let dir = parent.join("b");
+        std::fs::create_dir_all(&dir).unwrap();
+        let set_mode = |mode| std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode)).unwrap();
+        let goes_on = [0o300, 0o500, 0o700].map(|mode| {
+            set_mode(mode);
+            let chain = writable_chain(&dir);
+            set_mode(0o700);
+            assert_eq!(chain[0], dir);
+            chain.contains(&parent.as_path())
+        });
+        assert_eq!(goes_on, [false, false, true], "write only, read only, both");
+    }
+
+    // The chain goes up as long as the process can write and read; a missing
     // directory stands for one it cannot, for any user. A relative path ends
     // at the working directory.
     #[test]

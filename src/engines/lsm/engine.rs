@@ -1751,7 +1751,9 @@ impl LsmStorageEngine {
         Ok(())
     }
 
-    fn validate_batch_ops(&self, ops: &[BatchOp]) -> Result<()> {
+    /// Fails when [`Self::write_batch`] would refuse `ops` for a key, a value
+    /// or a TTL; writes nothing.
+    pub(crate) fn validate_batch_ops(&self, ops: &[BatchOp]) -> Result<()> {
         for op in ops {
             match op {
                 BatchOp::Put { key, value } => {

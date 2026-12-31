@@ -16,7 +16,7 @@ use crate::auth::{AccessLevel, AuthCache, UserRecord};
 use crate::core::events::GlobalEventBus;
 use crate::engines::json::{JsonDomainState, JsonEngine};
 use crate::engines::lsm::domain::{DomainRegistry, DomainState};
-use crate::engines::lsm::engine::LsmStorageEngine;
+use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::lsm::reader::{RegistrySnapshot, Snapshot};
 use crate::engines::rel::{RelDomainState, RelEngine};
 use crate::metrics::MetricsSample;
@@ -279,6 +279,18 @@ impl ShardOwners {
     /// The enabled engines, in the order a domain's parts are created.
     pub(crate) fn engines(&self) -> Vec<Engine> {
         Engine::ALL.into_iter().filter(|engine| self.instance(*engine).is_some()).collect()
+    }
+
+    /// Fails when the record of `name` has too long a key for `engine`; an
+    /// engine that is off takes every name.
+    pub(crate) fn check_record_key(&self, engine: Engine, name: &str) -> anyhow::Result<()> {
+        let Some(instance) = self.instance(engine) else { return Ok(()) };
+        let key = match engine {
+            Engine::Kv => crate::engines::lsm::domain::sys_key(name),
+            Engine::Json => crate::engines::json::domain::sys_key(name),
+            Engine::Rel => crate::engines::rel::domain::sys_key(name),
+        };
+        instance.validate_batch_ops(&[BatchOp::Put { key, value: Vec::new() }])
     }
 
     /// The record of `name` in `engine`, in any state.

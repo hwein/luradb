@@ -21,7 +21,7 @@ pub(super) const SYSTEM_PREFIX_LEN: usize = 16;
 #[cfg(test)]
 pub(crate) const DEFAULT_DOMAIN: &str = "default";
 
-fn sys_key(name: &str) -> Vec<u8> {
+pub(crate) fn sys_key(name: &str) -> Vec<u8> {
     let mut k = SYS_REL_DOMAIN_PREFIX.to_vec();
     k.extend_from_slice(name.as_bytes());
     k

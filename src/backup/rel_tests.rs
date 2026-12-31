@@ -6,12 +6,12 @@ use super::journal::{next_steps, read_interrupted_restores, RestoreFailed};
 use super::restore::{run_restore, RestoreMode, RestoreOutcome, RestoreParams};
 use super::writer::{resolve_scope, run_backup, BackupParams};
 use super::{log_interrupted_restores, BackupError, BackupManager, BackupScope, RestoreState, RestoreStatus};
-use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelStoreConfig};
+use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelLsmConfig, RelStoreConfig};
 use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
 use crate::core::wal::WriteAheadLog;
 use crate::engines::json::{JsonDomainPurger, JsonEngine};
 use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
-use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine, TestHook};
+use crate::engines::lsm::engine::{LsmEngineConfig, LsmEngineOptions, LsmStorageEngine, TestHook};
 use crate::engines::lsm::rate_limiter::DomainQuota;
 use crate::engines::lsm::reader::GetResult;
 use crate::engines::rel::{
@@ -60,11 +60,24 @@ async fn server(shards: u16, json: bool, rel: bool) -> Server {
 /// [`server`] whose relational engines keep their data under `rel_root`,
 /// when given, so a later server can reopen it.
 async fn server_on(dir: tempfile::TempDir, rel_root: Option<&Path>, shards: u16, json: bool) -> Server {
+    let kv = LsmEngineConfig::default();
+    server_limited(dir, rel_root, shards, json, kv, RelStoreConfig::default()).await
+}
+
+/// [`server_on`] with the limits of `kv` and `config`.
+async fn server_limited(
+    dir: tempfile::TempDir,
+    rel_root: Option<&Path>,
+    shards: u16,
+    json: bool,
+    kv: LsmEngineConfig,
+    config: RelStoreConfig,
+) -> Server {
     let metrics = MetricsStore::new(MetricsConfig::default());
     let mut owners = Vec::new();
     for k in 0..shards {
         let at = dir.path().join(format!("shard-{k}"));
-        let kv_engine = lsm(&at.join("kv"), LsmEngineOptions::default()).await;
+        let kv_engine = lsm(&at.join("kv"), LsmEngineOptions { engine: kv.clone(), ..Default::default() }).await;
         let kv = Arc::new(DomainRegistry::recover(kv_engine, DomainConfig::default(), Arc::clone(&metrics)).await.unwrap());
         let json = match json {
             true => {
@@ -77,7 +90,6 @@ async fn server_on(dir: tempfile::TempDir, rel_root: Option<&Path>, shards: u16,
         };
         let rel = match rel_root {
             Some(root) => {
-                let config = RelStoreConfig::default();
                 let options = RelEngine::lsm_options(&config, BlockCacheConfig::default());
                 let engine = lsm(&root.join(format!("shard-{k}")), options).await;
                 engine.start_background_tasks();
@@ -1303,6 +1315,18 @@ impl Server {
     fn state(&self, domain: &str) -> Option<Lifecycle> {
         self.control.directory().get(domain).map(|entry| entry.state)
     }
+
+    /// Deletes `domain` and waits until the running purgers have removed it.
+    async fn delete_for_good(&self, domain: &str) {
+        self.control.delete_domain(domain).await.unwrap();
+        let gone = async {
+            while self.state(domain).is_some() {
+                compio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        // Upper bound against hanging only.
+        compio::time::timeout(Duration::from_secs(10), gone).await.expect("the domain is never purged");
+    }
 }
 
 /// Domain `a` with key `k`, document `j` and table `t` holding `value`, the
@@ -1706,6 +1730,122 @@ fn restore_precheck_names_the_into_domain_target() {
     })
 }
 
+/// A table whose definition exceeds the largest value the storage takes: one
+/// added column at a time, on a server with a higher limit.
+#[test]
+fn restore_precheck_table_over_the_value_limit_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rel_root = dir.path().join("rel");
+        let config = RelStoreConfig { max_row_size: 2 * 1024 * 1024, ..Default::default() };
+        let src = server_limited(dir, Some(&rel_root), 1, true, LsmEngineConfig::default(), config).await;
+        domain_a(&src, "new", &[1, 2]).await;
+        src.create("z").await;
+        src.sql("z", "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+        for i in 0..10 {
+            let default = "x".repeat(60_000);
+            src.sql("z", &format!("ALTER TABLE t ADD COLUMN c{i} TEXT DEFAULT '{default}'"), &[]).await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::All).await;
+
+        let dst = target_with_a().await;
+        let _purging = dst.purging();
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+        assert_over_the_value_limit(&err, "relational domain 'z', table 't'");
+        assert_nothing_changed(&dst, out.path()).await;
+    })
+}
+
+#[test]
+fn restore_precheck_view_over_the_value_limit_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let sql = format!("SELECT id FROM t WHERE f = '{}'", "x".repeat(600_000));
+        let err = refused_unchanged(|lines| line_of(lines, "rel-view", "z", "name", "v")["sql"] = json!(sql)).await;
+        assert_over_the_value_limit(&err, "relational domain 'z', view 'v'");
+    })
+}
+
+fn assert_over_the_value_limit(err: &anyhow::Error, object: &str) {
+    let text = err.to_string();
+    assert!(text.starts_with(&format!("{object}: storage error: Value length ")), "{text}");
+    assert!(text.ends_with(" exceeds maximum of 524288 bytes"), "{text}");
+}
+
+/// Names whose keys the storage of the target refuses: a table and a view of
+/// a domain to create, and a domain that outlived a cut of the key limit,
+/// with a table in the archive and without.
+#[test]
+fn restore_precheck_names_over_the_key_limit_change_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let long = "l".repeat(30);
+        let rel_root = tempfile::TempDir::new().unwrap();
+        let before = server_on(tempfile::TempDir::new().unwrap(), Some(rel_root.path()), 1, true).await;
+        before.create(&long).await;
+        before.rel(&long).shutdown().await;
+        let config = RelStoreConfig { lsm: RelLsmConfig { max_key_length: 45 }, ..Default::default() };
+        let dir = tempfile::TempDir::new().unwrap();
+        let dst = server_limited(dir, Some(rel_root.path()), 1, true, LsmEngineConfig::default(), config).await;
+        domain_a(&dst, "old", &[1]).await;
+        dst.put(&long, "k", "old").await;
+        let _purging = dst.purging();
+
+        let in_long = format!("relational domain '{long}', table 't': storage error: Key length 52");
+        let cases = [
+            (["z", "t"], long.as_str(), format!("relational domain 'z', table '{long}': storage error: Key length 51")),
+            (["z", "v"], long.as_str(), format!("relational domain 'z', view '{long}': storage error: Key length 51")),
+            ([&long, "t"], "t", in_long),
+            ([&long, ""], "", "Key length 47".to_string()),
+        ];
+        for ([domain, object], name, reason) in cases {
+            let src = server(1, true, true).await;
+            domain_a(&src, "new", &[1, 2]).await;
+            src.create(domain).await;
+            src.put(domain, "k", "new").await;
+            match object {
+                "t" => drop(src.sql(domain, &format!("CREATE TABLE {name} (id INTEGER PRIMARY KEY)"), &[]).await),
+                "v" => {
+                    src.sql(domain, "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+                    src.sql(domain, &format!("CREATE VIEW {name} AS SELECT id FROM t"), &[]).await;
+                }
+                _ => {}
+            }
+            let out = tempfile::TempDir::new().unwrap();
+            src.backup(out.path(), "bk_src", BackupScope::All).await;
+            let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+            assert_eq!(err.to_string(), format!("{reason} exceeds maximum of 45 bytes"));
+            assert_nothing_changed(&dst, out.path()).await;
+            assert_eq!(dst.value(&long, "k").await.as_deref(), Some("old"));
+        }
+    })
+}
+
+/// A name every engine of the target must take, although the archive has
+/// nothing of the one that refuses it.
+#[test]
+fn restore_precheck_new_name_over_the_key_limit_of_an_engine_creates_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let long = "l".repeat(30);
+        let src = server(1, true, true).await;
+        for name in ["a", &long] {
+            src.create(name).await;
+            src.sql(name, "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+        }
+        src.control.delete_domain("default").await.unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::Rel).await;
+
+        let kv = LsmEngineConfig { max_key_length: 40, ..Default::default() };
+        let dir = tempfile::TempDir::new().unwrap();
+        let rel_root = dir.path().join("rel");
+        let dst = server_limited(dir, Some(&rel_root), 1, true, kv, RelStoreConfig::default()).await;
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::FailIfExists, None).await.unwrap_err();
+        assert_eq!(err.to_string(), "Key length 43 exceeds maximum of 40 bytes");
+        assert!(err.downcast_ref::<RestoreFailed>().is_none(), "the restore changed a domain");
+        assert_eq!((dst.state("a"), dst.state(&long)), (None, None));
+    })
+}
+
 /// The end of `restore`, once `act` has run beside it.
 async fn beside<T>(restore: impl Future<Output = T>, act: impl Future<Output = ()>) -> T {
     match select(pin!(restore), pin!(act)).await {
@@ -1798,14 +1938,7 @@ fn restore_abort_in_preparation_deletes_the_domains_it_created() {
         // With every engine on: a deletion ends only once each one has purged.
         let dst = server(1, true, true).await;
         let _purging = dst.purging();
-        dst.control.delete_domain("default").await.unwrap();
-        // Upper bound against hanging only.
-        let gone = async {
-            while dst.state("default").is_some() {
-                compio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        compio::time::timeout(Duration::from_secs(10), gone).await.expect("default is never purged");
+        dst.delete_for_good("default").await;
 
         let hook = Arc::new(TestHook::default());
         let params = RestoreParams {

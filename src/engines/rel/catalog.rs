@@ -9,7 +9,7 @@
 //! never reused — a fresh id after `DROP`+re-`CREATE` avoids colliding with
 //! orphaned `ROW:`/`IDX:` ranges not yet purged).
 
-use super::domain::{RelDomain, RelDomainRegistry};
+use super::domain::{RelDomain, RelDomainRegistry, SYSTEM_PREFIX_LEN};
 use super::error::RelStoreError;
 use super::types::{ColumnType, ScalarValue};
 use crate::engines::lsm::domain::now_secs;
@@ -679,7 +679,7 @@ impl RelCatalog {
     }
 
     /// The checks of [`Self::restore_table`] against `objects`, those of
-    /// `domain`.
+    /// `domain`, and the storage limits.
     fn check_restored_table_fits(
         &self,
         objects: Option<&HashMap<String, CatalogEntry>>,
@@ -696,7 +696,24 @@ impl RelCatalog {
                 return Err(RelStoreError::IndexAlreadyExists { domain: domain.to_string(), name: ix.name.clone() });
             }
         }
-        Ok(())
+        self.engine.validate_batch_ops(&[BatchOp::Put { key: seq_key(domain), value: Vec::new() }])?;
+        self.check_entry_fits(CatalogEntry::Table(schema.clone()))
+    }
+
+    /// Fails when the storage refuses `entry` for its name or size. Counts the
+    /// ids and the creation time at their longest, so the answer is the same
+    /// whichever ones the entry gets when it is written.
+    fn check_entry_fits(&self, mut entry: CatalogEntry) -> Result<(), RelStoreError> {
+        match &mut entry {
+            CatalogEntry::Table(table) => {
+                table.table_id = u32::MAX;
+                table.indexes.iter_mut().for_each(|ix| ix.index_id = u32::MAX);
+                table.created_at = u64::MAX;
+            }
+            CatalogEntry::View(view) => view.created_at = u64::MAX,
+        }
+        let key = cat_key(&[0; SYSTEM_PREFIX_LEN], entry.name());
+        Ok(self.engine.validate_batch_ops(&[BatchOp::Put { key, value: serde_json::to_vec(&entry)? }])?)
     }
 
     /// Adds a table of a backup to `objects`, the tables and views the backup
@@ -715,30 +732,35 @@ impl RelCatalog {
         Ok(())
     }
 
-    /// [`Self::add_restored_table`] for a view, without its text.
+    /// [`Self::add_restored_table`] for a view; keeps its name alone.
     pub(crate) fn add_restored_view(
         &self,
         objects: &mut HashMap<String, CatalogEntry>,
         domain: &str,
         name: &str,
+        sql: &str,
     ) -> Result<(), RelStoreError> {
-        let name = normalize_identifier(name)?;
-        self.check_view_fits(objects, domain, &name)?;
-        let view = ViewSchema { name: name.clone(), sql: String::new(), created_at: now_secs() };
-        objects.insert(name, CatalogEntry::View(view));
+        let mut view = ViewSchema { name: normalize_identifier(name)?, sql: sql.to_string(), created_at: now_secs() };
+        self.check_view_fits(objects, domain, &view)?;
+        view.sql = String::new();
+        objects.insert(view.name.clone(), CatalogEntry::View(view));
         Ok(())
     }
 
+    /// The checks of a view against `objects`, those of `domain`, and the
+    /// storage limits. No `CREATE VIEW` reaches the size limit: a statement is
+    /// far shorter.
     fn check_view_fits(
         &self,
         objects: &HashMap<String, CatalogEntry>,
         domain: &str,
-        name: &str,
+        view: &ViewSchema,
     ) -> Result<(), RelStoreError> {
-        if objects.contains_key(name) {
-            return Err(RelStoreError::ObjectAlreadyExists { domain: domain.to_string(), name: name.to_string() });
+        if objects.contains_key(&view.name) {
+            return Err(RelStoreError::ObjectAlreadyExists { domain: domain.to_string(), name: view.name.clone() });
         }
-        self.check_object_count(objects.len())
+        self.check_object_count(objects.len())?;
+        self.check_entry_fits(CatalogEntry::View(view.clone()))
     }
 
     /// The catalog objects stored under `prefix` as of `snapshot`, read from
@@ -794,13 +816,12 @@ impl RelCatalog {
         let current = self.entries.read().get(&prefix).cloned().unwrap_or_default();
         validate(&current)?;
 
-        self.check_view_fits(&current, &dom.name, &name)?;
-
         let view = ViewSchema {
             name: name.clone(),
             sql: sql.to_string(),
             created_at: now_secs(),
         };
+        self.check_view_fits(&current, &dom.name, &view)?;
         let entry = CatalogEntry::View(view.clone());
         self.engine
             .put(&cat_key(&prefix, &name), &serde_json::to_vec(&entry)?)
@@ -2948,6 +2969,55 @@ mod tests {
                 assert_eq!(restored.to_string(), reason);
             }
             assert_eq!(objects.len(), 1);
+        })
+    }
+
+    // A definition of exactly the largest value fits, and stays so under the
+    // longest ids; one byte more is refused by the check and by the restore.
+    #[test]
+    fn restore_precheck_and_restore_agree_at_the_value_limit() {
+        crate::core::engine_runtime::block_on(async {
+            const LIMIT: usize = 512 * 1024;
+            let (_e, d, c, _dir) = make_catalog().await;
+            c.seq.write().insert("default".to_string(), u32::MAX - 2);
+            let over = format!("storage error: Value length {} exceeds maximum of {LIMIT} bytes", LIMIT + 1);
+
+            let input = |len: usize| {
+                let mut text = ColumnInput::new("a", ColumnType::Text);
+                text.default = DefaultValue::Literal(ScalarValue::Text("x".repeat(len)));
+                (table("t", vec![pk_int("id"), text]), vec![index("ix", "a")])
+            };
+            let (empty, indexes) = input(0);
+            let mut longest = c.check_restored_table(&empty, &indexes).unwrap();
+            (longest.table_id, longest.indexes[0].index_id, longest.created_at) = (u32::MAX, u32::MAX, u64::MAX);
+            let room = LIMIT - serde_json::to_vec(&CatalogEntry::Table(longest)).unwrap().len();
+            let mut objects = HashMap::new();
+            let (table, indexes) = input(room + 1);
+            assert_eq!(c.add_restored_table(&mut objects, "default", &table, &indexes).unwrap_err().to_string(), over);
+            assert_eq!(c.restore_table(&d, "default", table, indexes).await.unwrap_err().to_string(), over);
+            let (table, indexes) = input(room);
+            c.add_restored_table(&mut objects, "default", &table, &indexes).unwrap();
+            let restored = c.restore_table(&d, "default", table, indexes).await.unwrap();
+            assert_eq!((restored.table_id, restored.indexes[0].index_id), (u32::MAX - 1, u32::MAX));
+
+            let longest = ViewSchema { name: "v".to_string(), sql: String::new(), created_at: u64::MAX };
+            let room = LIMIT - serde_json::to_vec(&CatalogEntry::View(longest)).unwrap().len();
+            let sql = "x".repeat(room + 1);
+            assert_eq!(c.add_restored_view(&mut objects, "default", "v", &sql).unwrap_err().to_string(), over);
+            assert_eq!(c.create_view(&d, "default", "v", &sql).await.unwrap_err().to_string(), over);
+            c.add_restored_view(&mut objects, "default", "v", &sql[1..]).unwrap();
+            c.create_view(&d, "default", "v", &sql[1..]).await.unwrap();
+        })
+    }
+
+    // The longest text a statement can give a view, every character escaped,
+    // stays below the value limit.
+    #[test]
+    fn restore_precheck_size_check_takes_every_view_of_a_statement() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            let sql = "\u{1}".repeat(crate::engines::rel::MAX_STATEMENT_LEN);
+            c.create_view(&d, "default", &"v".repeat(MAX_IDENTIFIER_LEN), &sql).await.unwrap();
         })
     }
 

@@ -176,7 +176,7 @@ fn generate_prefix(name: &str) -> Vec<u8> {
     format!("d:{:016x}:", fnv64(name.as_bytes())).into_bytes()
 }
 
-fn sys_key(name: &str) -> Vec<u8> {
+pub(crate) fn sys_key(name: &str) -> Vec<u8> {
     let mut k = SYS_DOMAIN_PREFIX.to_vec();
     k.extend_from_slice(name.as_bytes());
     k

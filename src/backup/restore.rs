@@ -254,7 +254,7 @@ impl RelPrecheck<'_> {
                 let line: RelViewLine = parse_line(value)?;
                 let target = self.into_domain.unwrap_or(&line.domain);
                 let objects = self.objects.entry(line.domain.clone()).or_default();
-                let added = self.rel.catalog().add_restored_view(objects, target, &line.name);
+                let added = self.rel.catalog().add_restored_view(objects, target, &line.name, &line.sql);
                 added.map_err(|e| rel_failure(target, "view", &line.name, e))
             }
             "rel-row" => {
@@ -692,9 +692,9 @@ fn remapped<'a>(remap: &'a Option<(String, String)>, archived_name: &'a str) -> 
 
 /// Checks, without writing, that every target domain can be created or
 /// emptied: with `fail_if_exists` none may exist, a name to create must be
-/// valid and have an internal prefix of its own, and writes must be let in.
-/// With `replace` it waits for the deletion of a target to end, unless an
-/// engine that is off holds it up.
+/// valid and have an internal prefix of its own, the engines to write to must
+/// take the name, and writes must be let in. With `replace` it waits for the
+/// deletion of a target to end, unless an engine that is off holds it up.
 async fn check_targets(
     scan: &ArchiveScan,
     mode: RestoreMode,
@@ -704,18 +704,24 @@ async fn check_targets(
     let directory = control.directory();
     let mut to_create = Vec::new();
     let mut deleting = Vec::new();
-    for target in scan.domains.keys().map(|name| remapped(remap, name)) {
+    for (name, engines) in &scan.domains {
+        let target = remapped(remap, name);
+        let owners = control.owners_of(target);
         let existing = directory.get(target);
         match (mode, existing.map(|entry| entry.state)) {
             (RestoreMode::FailIfExists, Some(_)) => return Err(BackupError::DomainExists(target.to_string()).into()),
-            (RestoreMode::Replace, Some(Lifecycle::Active)) => continue,
+            (RestoreMode::Replace, Some(Lifecycle::Active)) => {
+                engines.iter().try_for_each(|(engine, _)| owners.check_record_key(*engine, target))?;
+                continue;
+            }
             _ => {}
         }
         control.check_name(target)?;
         control.check_prefix(target, &to_create)?;
+        let enabled = owners.engines();
+        enabled.iter().try_for_each(|engine| owners.check_record_key(*engine, target))?;
         to_create.push(target);
         if let Some(entry) = existing {
-            let enabled = control.owners_of(target).engines();
             if let Some(off) = entry.purging.iter().filter(|engine| !enabled.contains(engine)).min() {
                 anyhow::bail!(
                     "domain '{target}' is being deleted and waits for the {} engine, which is switched off; start the \

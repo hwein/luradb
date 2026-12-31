@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 const SYS_JSON_DOMAIN_PREFIX: &[u8] = b"__sys:json_domain:";
 
-fn sys_key(name: &str) -> Vec<u8> {
+pub(crate) fn sys_key(name: &str) -> Vec<u8> {
     let mut k = SYS_JSON_DOMAIN_PREFIX.to_vec();
     k.extend_from_slice(name.as_bytes());
     k

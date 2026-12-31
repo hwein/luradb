@@ -1539,4 +1539,18 @@ mod tests {
             ok(&rel, "DROP TABLE z").await;
         })
     }
+
+    // `#` occurs in no identifier, so no query and no table can use the alias.
+    #[test]
+    fn view_alias_in_an_error_message_is_one_no_query_can_use() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make_alias_tables().await;
+            match err(&rel, "SELECT v.id FROM v LEFT JOIN u ON v.a = u.id").await {
+                RelStoreError::TypeMismatch { context, .. } => assert_eq!(context, "ON #v0.a = u.id"),
+                other => panic!("expected TypeMismatch, got {other}"),
+            }
+            let e = err(&rel, "SELECT #v0.id FROM v").await;
+            assert!(matches!(e, RelStoreError::Syntax { .. }), "got: {e}");
+        })
+    }
 }

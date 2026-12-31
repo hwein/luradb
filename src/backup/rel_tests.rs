@@ -2287,7 +2287,7 @@ fn restore_abort_journal_line_that_cannot_be_written_stops_before_its_step() {
     })
 }
 
-/// A clear that fails leaves open whether it emptied the engine.
+/// Once one engine is cleared, a clear that fails names its engine as well.
 #[test]
 fn restore_abort_names_an_engine_whose_clear_failed_as_maybe_emptied() {
     crate::core::engine_runtime::block_on(async {
@@ -2368,16 +2368,25 @@ fn restore_abort_keeps_a_domain_a_client_created_after_deleting_the_restored_one
     })
 }
 
+const Y_RECREATED: &str = "domain 'y' was deleted and created again since; the new one stays";
+
 /// With `replace`, too, a client that creates or deletes a target after the
-/// checks ends the restore: it empties only what it found there.
+/// checks, or both, ends the restore: it empties only the domain it found
+/// there and names none it did not change.
 #[test]
 fn restore_abort_on_a_target_a_client_created_or_deleted_after_the_checks() {
     crate::core::engine_runtime::block_on(async {
         let (out, _) = archived_d(BackupScope::KvDomain("y".to_string())).await;
-        for create in [true, false] {
+        // Without purgers a deleted domain stays in deletion.
+        for (delete, purge, create, reason, state) in [
+            (true, true, true, Y_RECREATED, Some(Lifecycle::Active)),
+            (false, true, true, "domain_exists: y", Some(Lifecycle::Active)),
+            (true, true, false, "domain 'y' not found", None),
+            (true, false, false, "domain 'y' is being deleted", Some(Lifecycle::Deleting)),
+        ] {
             let dst = server(1, true, true).await;
-            let _purging = dst.purging();
-            if !create {
+            let _purging = purge.then(|| dst.purging());
+            if delete {
                 dst.create("y").await;
             }
             let hook = Arc::new(TestHook::default());
@@ -2387,24 +2396,117 @@ fn restore_abort_on_a_target_a_client_created_or_deleted_after_the_checks() {
             };
             let act = async {
                 hook.reached.notified().await;
+                match (delete, purge) {
+                    (true, true) => dst.delete_for_good("y").await,
+                    (true, false) => dst.control.delete_domain("y").await.unwrap(),
+                    (false, _) => {}
+                }
                 if create {
                     dst.create("y").await;
                     dst.put("y", "own", "v").await;
-                } else {
-                    dst.delete_for_good("y").await;
                 }
                 hook.release.notify_one();
             };
-            let err = beside(run_bounded(params), act).await.unwrap_err();
+            let err = beside(run_bounded(params), act).await.expect_err(reason);
+            assert_eq!(err.to_string(), reason);
+            assert!(err.downcast_ref::<RestoreFailed>().is_none(), "{reason}: the restore changed nothing");
+            assert_eq!(dst.state("y"), state, "{reason}");
             if create {
-                assert_eq!(err.to_string(), "domain_exists: y");
-                assert!(err.downcast_ref::<RestoreFailed>().is_none(), "the restore changed nothing");
-                assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"));
-            } else {
-                assert_eq!(err.to_string(), "domain 'y' not found");
-                assert_eq!(dst.state("y"), None);
+                assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"), "{reason}");
             }
         }
+    })
+}
+
+/// A domain created in place of the target between two clears keeps every
+/// engine.
+#[test]
+fn restore_abort_keeps_a_target_a_client_created_again_between_two_clears() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::Domain("d".to_string())).await;
+        for (cleared, begun) in [(1, "kv, json"), (2, "kv, json, rel")] {
+            let dst = server(1, true, true).await;
+            domain_d(&dst, "old", "j2", "u").await;
+            let _purging = dst.purging();
+            let hook = Arc::new(TestHook::default());
+            let params = RestoreParams {
+                step_parked: Some(Arc::clone(&hook)),
+                ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
+            };
+            let act = async {
+                for _ in 0..cleared {
+                    hook.reached.notified().await;
+                    hook.release.notify_one();
+                }
+                hook.reached.notified().await;
+                dst.delete_for_good("d").await;
+                domain_d(&dst, "own", "own", "own").await;
+                hook.release.notify_one();
+            };
+            let err = beside(run_bounded(params), act).await.expect_err(begun);
+            assert_eq!(err.to_string(), Y_RECREATED.replace("'y'", "'d'"));
+            let d = format!("domain 'd': engines {begun} may have been emptied and may hold only part of the archive");
+            assert_eq!(aborted(&err).0, [d]);
+            assert_eq!(dst.value("d", "own").await.as_deref(), Some("v"));
+            assert!(dst.json("d").get_document("d", "own").await.unwrap().is_some());
+            assert_eq!(dst.rows("d", "SELECT id FROM own").await, [[ScalarValue::Integer(1)]]);
+        }
+    })
+}
+
+/// Nor does the restore write to one created while it waits for the purge.
+#[test]
+fn restore_abort_keeps_a_target_a_client_created_again_during_the_purge() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::KvDomain("y".to_string())).await;
+        let dst = server(1, true, true).await;
+        dst.create("y").await;
+        let mut restore = pin!(run_bounded(dst.params(out.path(), "bk_src", RestoreMode::Replace)));
+        let cleared = async {
+            while dst.control.directory().get("y").unwrap().purging.is_empty() {
+                compio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if let Either::Left(_) = select(restore.as_mut(), pin!(cleared)).await {
+            panic!("the restore ended before the purge");
+        }
+
+        // The restore stands still until it is awaited again.
+        let _purging = dst.purging();
+        dst.delete_for_good("y").await;
+        dst.create("y").await;
+        dst.put("y", "own", "v").await;
+        let err = restore.await.unwrap_err();
+        assert_eq!(err.to_string(), Y_RECREATED);
+        assert_eq!(aborted(&err).0, ["domain 'y': engines kv were emptied and hold at most part of the archive"]);
+        assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"));
+        assert_eq!(dst.value("y", "ky").await, None);
+    })
+}
+
+/// Unlike a refusal, a clear that fails in a write may have changed the first
+/// engine already.
+#[test]
+fn restore_abort_names_the_first_engine_whose_clear_failed_in_a_write() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::KvDomain("y".to_string())).await;
+        let dst = server(1, true, true).await;
+        dst.create("y").await;
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            prepare_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
+        };
+        let resources = dst.control.system_store().resources();
+        let act = async {
+            hook.reached.notified().await;
+            resources.block_for_test(false, false);
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert_eq!(err.to_string(), resources.check_write().unwrap_err().to_string());
+        let y = "domain 'y': engines kv may have been emptied and may hold only part of the archive";
+        assert_eq!(aborted(&err).0, [y]);
     })
 }
 

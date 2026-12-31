@@ -117,10 +117,10 @@ fn short_label(mut key: String) -> String {
 /// the data. Each domain goes to the data shard that owns it on this server,
 /// whatever shard count wrote the archive. Per-entry KV, JSON and auth
 /// failures are counted in the returned [`RestoreOutcome`] and the job keeps
-/// going; an `Err` means that a check failed and nothing changed, or, as a
-/// [`RestoreFailed`], that the job aborted after it changed a domain. Then the
-/// domains it created are deleted again. Both passes read the one file opened
-/// here, whatever happens to its name meanwhile.
+/// going; an `Err` means that the job ended before it changed a domain, or, as
+/// a [`RestoreFailed`], that it aborted after that. Then the domains it created
+/// are deleted again. Both passes read the one file opened here, whatever
+/// happens to its name meanwhile.
 pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<RestoreOutcome> {
     let started_at = now_secs();
     let control = params.control;
@@ -144,12 +144,12 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
     if let Some(refusal) = scan.refusal.take() {
         return Err(refusal);
     }
-    let to_create = check_targets(&scan, params.mode, &remap, control).await?;
+    let to_empty = check_targets(&scan, params.mode, &remap, control).await?;
 
     tracing::info!(
         "[Restore] archive '{}' passed all checks; writing starts: {}",
         params.backup_id,
-        write_plan(&scan, &remap, &to_create)
+        write_plan(&scan, &remap, &to_empty)
     );
     if let Some(path) = &params.journal {
         let header = Header {
@@ -167,7 +167,7 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
 
     let mut progress = Progress::default();
     let restored = async {
-        prepare_domains(&scan, &remap, &to_create, &params, &mut progress).await?;
+        prepare_domains(&scan, &remap, &to_empty, &params, &mut progress).await?;
         apply_pass(&archive, &scan, &remap, &params).await
     }
     .await;
@@ -695,24 +695,28 @@ fn remapped<'a>(remap: &'a Option<(String, String)>, archived_name: &'a str) -> 
 /// valid and have an internal prefix of its own, the engines to write to must
 /// take the name, and writes must be let in. With `replace` it waits for the
 /// deletion of a target to end, unless an engine that is off holds it up.
-/// Returns the targets to create; the restore empties every other one.
+/// Returns the targets to empty, each with the
+/// [`crate::control::DomainEntry::created_in`] of the domain it found there;
+/// the restore creates every other one.
 async fn check_targets<'a>(
     scan: &'a ArchiveScan,
     mode: RestoreMode,
     remap: &'a Option<(String, String)>,
     control: &ControlPlane,
-) -> anyhow::Result<Vec<&'a str>> {
+) -> anyhow::Result<BTreeMap<&'a str, u64>> {
     let directory = control.directory();
+    let mut to_empty = BTreeMap::new();
     let mut to_create = Vec::new();
     let mut deleting = Vec::new();
     for (name, engines) in &scan.domains {
         let target = remapped(remap, name);
         let owners = control.owners_of(target);
         let existing = directory.get(target);
-        match (mode, existing.map(|entry| entry.state)) {
+        match (mode, existing) {
             (RestoreMode::FailIfExists, Some(_)) => return Err(BackupError::DomainExists(target.to_string()).into()),
-            (RestoreMode::Replace, Some(Lifecycle::Active)) => {
+            (RestoreMode::Replace, Some(entry)) if entry.state == Lifecycle::Active => {
                 engines.iter().try_for_each(|(engine, _)| owners.check_record_key(*engine, target))?;
+                to_empty.insert(target, entry.created_in);
                 continue;
             }
             _ => {}
@@ -739,37 +743,38 @@ async fn check_targets<'a>(
     }
     // Last: the watch may have started to refuse writes during the wait.
     control.resources().check_write()?;
-    Ok(to_create)
+    Ok(to_empty)
 }
 
 /// What the restore is about to do to each target domain, for the log;
-/// `to_create` comes from [`check_targets`].
-fn write_plan(scan: &ArchiveScan, remap: &Option<(String, String)>, to_create: &[&str]) -> String {
+/// `to_empty` comes from [`check_targets`].
+fn write_plan(scan: &ArchiveScan, remap: &Option<(String, String)>, to_empty: &BTreeMap<&str, u64>) -> String {
     plan_text(scan.domains.iter().map(|(name, engines)| {
         let target = remapped(remap, name);
-        let empties = !to_create.contains(&target);
+        let empties = to_empty.contains_key(target);
         (target, empties.then(|| engines.iter().map(|(engine, _)| *engine).collect()))
     }))
 }
 
-/// Creates the domains of `to_create`, as [`check_targets`] returned it, and
-/// clears the engines the archive has of every other target. Each step goes
-/// into the journal before it, a create into `progress` after it, a clear
-/// both before and after. A client may have changed the targets since the
-/// checks: one to create that exists by now fails the restore untouched, and
-/// so does one to empty that is gone.
+/// Clears the engines the archive has of each domain of `to_empty`, as
+/// [`check_targets`] returned it, and creates every other target. Each step
+/// goes into the journal before it, a create into `progress` after it, a clear
+/// both before and after, unless a domain's first one is refused. A client may
+/// have changed the targets since the checks: one to create that exists by now
+/// fails the restore untouched, and so does one to empty that is gone or
+/// another domain by now.
 async fn prepare_domains(
     scan: &ArchiveScan,
     remap: &Option<(String, String)>,
-    to_create: &[&str],
+    to_empty: &BTreeMap<&str, u64>,
     params: &RestoreParams<'_>,
     progress: &mut Progress,
 ) -> anyhow::Result<()> {
     let control = params.control;
     for (name, engines) in &scan.domains {
         let target = remapped(remap, name);
-        if !to_create.contains(&target) {
-            replace_engines(target, engines, params, progress).await?;
+        if let Some(created_in) = to_empty.get(target) {
+            replace_engines(target, *created_in, engines, params, progress).await?;
             continue;
         }
         if control.directory().get(target).is_some() {
@@ -796,19 +801,28 @@ async fn prepare_domains(
 
 /// Clears each engine of `target` that `engines` names, through the control
 /// plane, and waits until each enabled one is active again; the domain and
-/// its other engines stay as they are. Archives before version 3 keep the
-/// engines' `require_conditional_writes`.
+/// its other engines stay as they are. Fails once `target` is another domain
+/// than the one of `created_in`. Archives before version 3 keep the engines'
+/// `require_conditional_writes`.
 async fn replace_engines(
     target: &str,
+    created_in: u64,
     engines: &[(Engine, Option<bool>)],
     params: &RestoreParams<'_>,
     progress: &mut Progress,
 ) -> anyhow::Result<()> {
     let control = params.control;
-    for (engine, setting) in engines {
+    for (i, (engine, setting)) in engines.iter().enumerate() {
         begin_step(params, Step::Empty { empty: target.to_string(), engine: *engine }).await?;
         progress.emptied(target, *engine, false);
-        control.clear_engine(*engine, target, *setting).await?;
+        if let Err(e) = control.clear_engine(*engine, target, created_in, *setting).await {
+            // These refuse the clear before it writes; any other error may come after.
+            let refused = matches!(e, DomainError::NotFound(_) | DomainError::Deleting(_) | DomainError::Recreated(_));
+            if refused && i == 0 {
+                progress.unchanged(target);
+            }
+            return Err(e.into());
+        }
         progress.emptied(target, *engine, true);
     }
     let owners = control.owners_of(target);
@@ -823,10 +837,11 @@ async fn replace_engines(
                 .all(|(engine, _)| owners.record(*engine, target).is_some_and(|part| part.state == Lifecycle::Active))
     })
     .await?;
-    if control.directory().get(target).is_none() {
-        return Err(BackupError::DomainNotFound(target.to_string()).into());
+    match control.directory().get(target) {
+        None => Err(BackupError::DomainNotFound(target.to_string()).into()),
+        Some(entry) if entry.created_in != created_in => Err(DomainError::Recreated(target.to_string()).into()),
+        Some(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// Polls `is_gone` until the purgers finished. Bounded by `timeout`: a
@@ -1800,8 +1815,8 @@ mod tests {
             src.backup(out_dir.path(), "bk_kv", BackupScope::KvDomain("shop".to_string()), false).await;
 
             let dst = instance(true).await;
-            dst.create("shop").await;
-            dst.control.clear_engine(Engine::Json, "shop", None).await.unwrap();
+            let shop = dst.control.create_domain("shop", Default::default()).await.unwrap();
+            dst.control.clear_engine(Engine::Json, "shop", shop.created_in, None).await.unwrap();
             let kv_purger = DomainPurger::new(Arc::clone(dst.kv.engine()), Arc::clone(&dst.kv), 100);
             let kv_purging = compio::runtime::spawn(async move {
                 loop {
@@ -2553,9 +2568,9 @@ mod tests {
             let checks = check_targets(&scan, RestoreMode::Replace, &None, &dst.control);
             // Upper bound against hanging only.
             let checked = compio::time::timeout(Duration::from_secs(10), checks).await;
-            let to_create = checked.expect("the checks wait for a purge").unwrap();
+            let to_empty = checked.expect("the checks wait for a purge").unwrap();
             assert_eq!(
-                write_plan(&scan, &None, &to_create),
+                write_plan(&scan, &None, &to_empty),
                 "domain 'd': empty kv; domain 'default': empty kv; domain 'y': create"
             );
         })

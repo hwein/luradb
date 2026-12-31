@@ -118,6 +118,11 @@ impl Progress {
         }
     }
 
+    /// Takes `domain` out again: its first step was refused before any write.
+    pub fn unchanged(&mut self, domain: &str) {
+        self.0.remove(domain);
+    }
+
     pub fn created_domains(&self) -> impl Iterator<Item = (&str, u64)> {
         self.0.iter().filter_map(|(domain, change)| match change {
             Change::Created(created_in) => Some((domain.as_str(), *created_in)),

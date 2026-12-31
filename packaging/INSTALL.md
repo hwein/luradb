@@ -205,7 +205,7 @@ A relational catalog entry (the description of a table or view, or the counter a
 5. Set `enabled = true` under `[rel]` and run `sudo systemctl start luradb`. `GET /store-api/backups` lists the backups.
 6. Restore the backup from before the damage: `POST /store-api/backups/{id}/restore` with `{"mode": "replace", "include_auth": true}`. Wait until `GET /store-api/restores/{id}` reports `complete`.
 7. If you took a backup in step 1, restore it afterwards in the same way. It brings back the current keys, documents, users and permissions; of what was added or changed since the older backup, only the relational part is lost.
-8. Delete the users and domains and revoke the permissions that were deleted or revoked since the older backup. The older backup brings them back, the users with their old API key, and the one from step 1 does not remove them.
+8. Delete the users and domains and revoke the permissions that were deleted or revoked since the older backup. The older backup brings them back, the users with their old API key, and the one from step 1 does not remove them. Without a backup from step 1, also rotate the API keys that were rotated since then and lower the permissions that were lowered: the older backup makes the old keys valid again and restores the old access.
 9. Put the backup schedules back and restart the service. Delete the old data files once you have checked the restored data.
 
 Users, API keys and permissions come along only with `include_auth`, set both for the backup and for the restore; it is off by default. The admins in `[auth]` come from the config.

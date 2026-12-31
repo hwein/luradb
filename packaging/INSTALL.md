@@ -176,12 +176,38 @@ Once a second LuraDB reads the free space of every volume its data paths lie on 
 
 A delete does not free space at once: it writes a marker that compaction removes later. An open JSON export (`GET /store-api/json/{domain}/export`) keeps every version overwritten or deleted since it started, in the JSON domains of the same data shard, until the download ends or the connection closes. Faster ways out are deleting old backups (`DELETE /store-api/backups/{id}`), moving files off the volume or growing it. To cap the memory of the service on the system side as well, set `MemoryHigh=` in a drop-in (`sudo systemctl edit luradb`).
 
-The service stops with its own exit code in two cases:
+The service stops with its own exit code in three cases:
 
 - **3:** the disk reported an error while making written data durable (`fsync`), or writes of a data file (write-ahead log, value log, SSTable) failed for good: at once on a read-only file system, otherwise at the third failure in a row of the same log, or of three flushes in a row, a failed `fsync` of a new SSTable included, a full disk or quota excepted. The log shows `data sync failed on <path>` or `data write failed on <path>`; until the stop, `/health` answers `status: "degraded"` and gives the failures in a row in `io`; `/store-api/metrics` names the file in its `io`. systemd starts the service again, and the start recovers every confirmed write from the write-ahead log. A write that failed with an error to the client may be there after the restart. Meanwhile, a failing flush or compaction logs its error once and then every 60th time, and a flush is retried once a second.
 - **4:** at the start, a volume has less free space than the recovery needs (`not enough free disk space to recover`). systemd does not restart the service; free space, then run `sudo systemctl start luradb`. A start below `disk_free_block` with room for the recovery does not stop: the service starts with writes refused (`507`) and reads going on.
+- **5:** at the start, data the start needs is missing, unreadable or inconsistent (`unusable data in <path>: …`). systemd does not restart the service, and every further start stops the same way; the message names the file or record and the way out, see "Data the start cannot use".
 
 The unit allows three starts within five minutes, manual ones included; after that systemd refuses further starts until `sudo systemctl reset-failed luradb`.
+
+## Data the start cannot use
+
+A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Before it stops, the start has only moved the write-ahead logs into the data files, as every start does.
+
+A relational catalog entry (the description of a table or view, or the counter a domain takes its table and index ids from) that cannot be read stops the whole server, also when only one domain is affected or a newer LuraDB version wrote the entry. The rows of the table stay on disk. There are two ways out.
+
+**(a) Run without the relational engine.** Keys and documents are served, the relational routes answer 503, and the files of the relational engine stay untouched.
+
+1. If backup schedules are configured, remove their `[[backup.schedule]]` blocks, or copy the last backup that holds relational data out of `backup.dir`. While the engine is off, a backup with scope `all` holds no relational data either, and after `keep_last` runs of a schedule its older backups, the ones that still hold some, are deleted.
+2. Set `enabled = false` under `[rel]` in `/etc/luradb/luradb.toml`.
+3. Run `sudo systemctl start luradb`.
+
+**(b) Restore backups into a server with a new data directory.** This needs a backup from before the damage. Backups are off by default; without such a backup only (a) remains. A backup that a running server took after the entry was damaged does not contain the table.
+
+1. To keep the current keys and documents, start the service as in (a) with `enabled = true` under `[backup]`, and take a backup with scope `all` and `include_auth: true` (`POST /store-api/backups`). It holds keys, documents and users, but no relational data.
+2. Stop the service: `sudo systemctl stop luradb`.
+3. In `/etc/luradb/luradb.toml`, point every data path to a new directory under `/var/lib/luradb`, for example `/var/lib/luradb/restored`; the unit lets the service write only below `/var/lib/luradb`. The keys are `wal_path`, `vlog_path`, `sstable_dir` and `system_dir` of `[storage]`, and `wal_path`, `vlog_path` and `sstable_dir` of both `[json]` and `[rel]`. The service creates the directory.
+4. Under `[backup]`, set `enabled = true` and leave `dir` on the directory that holds the backups; a relative path counts from the working directory `/var/lib/luradb`. Remove the `[[backup.schedule]]` blocks until the restore is done: their retention works on the same directory and could delete the backup you are about to restore.
+5. Set `enabled = true` under `[rel]` and run `sudo systemctl start luradb`. `GET /store-api/backups` lists the backups.
+6. Restore the backup from before the damage: `POST /store-api/backups/{id}/restore` with `{"mode": "replace", "include_auth": true}`. Wait until `GET /store-api/restores/{id}` reports `complete`.
+7. If you took a backup in step 1, restore it afterwards in the same way. It replaces keys and documents only, so just the relational changes since the older backup are lost.
+8. Put the backup schedules back and restart the service. Delete the old data files once you have checked the restored data.
+
+Users, API keys and permissions come along only with `include_auth`, set both for the backup and for the restore; it is off by default. The admins in `[auth]` come from the config.
 
 ## Backup and restore
 

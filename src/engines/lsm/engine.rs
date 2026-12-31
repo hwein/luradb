@@ -1513,6 +1513,11 @@ impl LsmStorageEngine {
         &self.resources
     }
 
+    /// The directory of this instance's SSTables.
+    pub fn sstable_dir(&self) -> &Path {
+        self.file_manager.dir()
+    }
+
     /// Highest LSN of a WAL record whose write reached the MemTable.
     pub fn last_applied_lsn(&self) -> u64 {
         self.last_applied_lsn.load(Ordering::Acquire)

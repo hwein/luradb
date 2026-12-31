@@ -191,8 +191,11 @@ impl RelDomainPurger {
 mod tests {
     use super::*;
     use crate::config::RelStoreConfig;
-    use crate::engines::rel::{CatalogEntry, CrossEngineResolver, ExecOutcome, RelStoreError, TableSchema};
+    use crate::engines::lsm::rate_limiter::DomainQuota;
+    use crate::engines::rel::{CatalogEntry, CrossEngineResolver, ExecOutcome, RelStoreError, ScalarValue, TableSchema};
+    use crate::engines::StorageEngine;
     use crate::metrics::{MetricsConfig, MetricsStore};
+    use crate::storage::DamagedData;
     use std::path::Path;
     use std::sync::atomic::Ordering;
 
@@ -720,6 +723,65 @@ mod tests {
             drop(guards.remove(0));
             p.purge_tick().await.unwrap();
             assert!(rel.get_domain_any("doomed").is_none());
+            rel.shutdown().await;
+        })
+    }
+
+    /// How many rows, index entries and AUTOINCREMENT states `table` has.
+    async fn key_counts(rel: &RelEngine, prefix: &[u8], table: &TableSchema) -> [usize; 3] {
+        let probes = [
+            keys::row_table_prefix(prefix, table.table_id),
+            keys::index_value_prefix(prefix, table.indexes[0].index_id, &[]),
+            keys::seq_key(prefix, table.table_id),
+        ];
+        let mut counts = [0; 3];
+        for (count, probe) in counts.iter_mut().zip(probes) {
+            *count = rel.engine().scan_keys(&probe).await.unwrap().len();
+        }
+        counts
+    }
+
+    // An unreadable catalog entry stops every open and costs its table
+    // nothing; once it is readable again, the sweep leaves the table alone.
+    #[test]
+    fn damaged_catalog_table_keeps_its_rows_until_repaired() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let cfg = config_in(dir.path());
+            let rel = boot(&cfg).await;
+            ok(&rel, "default", "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, city TEXT)").await;
+            ok(&rel, "default", "CREATE INDEX t_city ON t (city)").await;
+            for _ in 0..3 {
+                ok(&rel, "default", "INSERT INTO t (city) VALUES ('Lyon')").await;
+            }
+            let prefix = rel.get_domain("default").unwrap().system_prefix;
+            let t = table_schema(&rel, "default", "t");
+            assert_eq!(key_counts(&rel, &prefix, &t).await, [3, 3, 1]);
+
+            let entry_key = [b"CAT:".as_slice(), &prefix, b":t"].concat();
+            let entry = rel.engine().get(&entry_key).await.unwrap().expect("the entry of t");
+            let open = || {
+                let metrics = MetricsStore::new(MetricsConfig::default());
+                let resolver = CrossEngineResolver::disabled(Arc::clone(&metrics));
+                RelEngine::open(&cfg, DomainQuota::default(), Arc::clone(rel.engine()), metrics, resolver)
+            };
+            rel.engine().put(&entry_key, br#"{"kind":"materialized_view","name":"t"}"#).await.unwrap();
+            let err = open().await.err().expect("the open must fail");
+            let text = err.downcast_ref::<DamagedData>().expect("DamagedData").to_string();
+            assert!(text.contains("'t'") && text.contains("'default'"), "{text}");
+            assert_eq!(key_counts(&rel, &prefix, &t).await, [3, 3, 1]);
+
+            rel.engine().put(&entry_key, &entry).await.unwrap();
+            let repaired = open().await.unwrap();
+            assert_eq!(table_schema(&repaired, "default", "t").table_id, t.table_id);
+            let p = purger(&repaired, 100);
+            p.purge_tick().await.unwrap();
+            p.purge_tick().await.unwrap();
+            assert_eq!(key_counts(&repaired, &prefix, &t).await, [3, 3, 1]);
+            match repaired.execute("default", "SELECT COUNT(*) FROM t", &[]).await.unwrap() {
+                ExecOutcome::Select(r) => assert_eq!(r.rows, [[ScalarValue::Integer(3)]]),
+                o => panic!("expected SELECT, got {o:?}"),
+            }
             rel.shutdown().await;
         })
     }

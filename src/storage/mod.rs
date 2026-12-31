@@ -62,6 +62,19 @@ async fn first_failed_sync(dirs: &[&Path]) -> anyhow::Result<Option<(PathBuf, an
 /// The exit code of a stop after a failed sync or lasting write failures.
 pub const EXIT_SYNC_FAILED: u8 = 3;
 
+/// The exit code of a start stopped by [`DamagedData`].
+pub const EXIT_DAMAGED_DATA: u8 = 5;
+
+/// Data the start needs is missing, unreadable or inconsistent; every
+/// further start fails the same way.
+#[derive(Debug, thiserror::Error)]
+#[error("unusable data in {}: {what}; {remedy}", .path.display())]
+pub struct DamagedData {
+    pub path: PathBuf,
+    pub what: String,
+    pub remedy: String,
+}
+
 /// Stops the server after a failed sync of a file or directory it would go
 /// on using — a write-ahead log segment, a value log, a data directory, an
 /// unsafe-end marker: the kernel may have dropped the pages it could not

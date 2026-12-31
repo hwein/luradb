@@ -238,7 +238,7 @@ impl RelEngine {
             max_indexes_per_table: MAX_INDEXES_PER_TABLE,
             max_tables_per_domain: config.max_tables_per_domain,
         };
-        let catalog = Arc::new(RelCatalog::recover(Arc::clone(&engine), limits, Arc::clone(&metrics)).await?);
+        let catalog = Arc::new(RelCatalog::recover(Arc::clone(&engine), &domains, limits,Arc::clone(&metrics)).await?);
         Ok(Arc::new(Self {
             engine,
             domains,

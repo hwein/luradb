@@ -101,7 +101,8 @@ docker compose stop gives LuraDB 90 seconds (stop_grace_period in compose.yaml) 
 ## Exit codes and restarts
 
 The stock `compose.yaml` sets no `restart:` policy, so a stopped container
-stays stopped. LuraDB stops with its own exit code in two cases:
+stays stopped.
+LuraDB stops with its own exit code in three cases:
 
 - **3:** the disk reported an error while making written data durable
   (`fsync`). A new start recovers every confirmed write from the
@@ -109,8 +110,13 @@ stays stopped. LuraDB stops with its own exit code in two cases:
 - **4:** at the start, a volume has less free space than the recovery needs
   (`not enough free disk space to recover`). Every further start fails the
   same way until space is freed.
+- **5:** at the start, data the start needs is missing, unreadable or
+  inconsistent (`unusable data in <path>: …`). Every further start stops
+  the same way; the message names the file or record and the way out, see
+  "Data the start cannot use" in [INSTALL.md](../INSTALL.md).
 
 Docker's restart policies cannot leave out an exit code: with `restart:
-unless-stopped` or `restart: always`, an exit 4 restarts in a loop.
+unless-stopped` or `restart: always`,
+an exit 4 or 5 restarts in a loop.
 `restart: on-failure:3` restarts after an exit 3, and after any failure at
 most three times.

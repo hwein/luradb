@@ -80,6 +80,7 @@ All notable changes to LuraDB are documented in this file.
 - Stopping the server cancels running backups, restores and re-indexes before it flushes the data; start them again after the restart.
 - **BREAKING** API: uploads, restores and backup details refuse an archive with a line longer than the server's key and value size limits allow or a manifest line over 64 KiB.
 - A backup warns when it holds a line longer than the server's size limits allow.
+- **BREAKING** A start stops with exit code 5 and names the entry when an entry of the relational catalog or one of its id counters cannot be read; the cleanup of dropped tables no longer deletes the rows of such a table.
 
 ### Security
 

@@ -17,6 +17,7 @@ use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::lsm::reader::Snapshot;
 use crate::engines::StorageEngine;
 use crate::metrics::MetricsStore;
+use crate::storage::DamagedData;
 use parking_lot::{RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -140,7 +141,7 @@ pub struct TableSchema {
 }
 
 /// Backfill for `TableSchema` values serialized before `next_col_id` existed
-/// (none in practice — fresh dev store — but keeps `recover()` infallible).
+/// (none in practice — fresh dev store — but keeps such entries readable).
 fn default_next_col_id() -> u16 {
     1
 }
@@ -361,13 +362,17 @@ pub struct RelCatalog {
 
 impl RelCatalog {
     /// Rebuilds the cache and the id counters by scanning the `CAT:` and
-    /// `__sys:rel_catalog_seq:` prefixes.
+    /// `__sys:rel_catalog_seq:` prefixes. Fails with [`DamagedData`] at the
+    /// first entry it cannot read: left out, its table would look dropped and
+    /// the orphan sweep would delete its rows. `domains` names the domain of
+    /// that entry.
     pub async fn recover(
         engine: Arc<LsmStorageEngine>,
+        domains: &RelDomainRegistry,
         limits: CatalogLimits,
         metrics: Arc<MetricsStore>,
     ) -> anyhow::Result<Self> {
-        let entries = scan_catalog_entries(&engine).await?;
+        let entries = scan_catalog_entries(&engine, domains).await?;
         let seq = scan_seq_counters(&engine).await?;
         Ok(Self {
             entries: RwLock::new(entries),
@@ -765,8 +770,7 @@ impl RelCatalog {
     }
 
     /// The catalog objects stored under `prefix` as of `snapshot`, read from
-    /// storage rather than the cache; an unreadable entry is skipped, as on
-    /// recovery.
+    /// storage rather than the cache; an unreadable entry is skipped.
     pub(crate) async fn entries_at(&self, prefix: &[u8], snapshot: &Snapshot) -> Result<Vec<CatalogEntry>, RelStoreError> {
         let mut scan = CAT_PREFIX.to_vec();
         scan.extend_from_slice(prefix);
@@ -1047,8 +1051,8 @@ impl RelCatalog {
 
     /// The domain's last-allocated id: the persisted `__sys:rel_catalog_seq`
     /// counter, floored to [`max_live_id`](Self::max_live_id). The floor makes
-    /// a lost or corrupt SEQ value (which `scan_seq_counters` silently skips,
-    /// leaving the domain at `0`) unable to reissue an id that a live
+    /// a lost SEQ value (which leaves the domain at `0`; an unreadable one
+    /// stops the start) unable to reissue an id that a live
     /// `table_id`/`index_id` already occupies — the collision that would smear
     /// a fresh table over an existing `ROW:`/`IDX:` range.
     fn last_allocated_id(&self, domain_name: &str, prefix: &[u8]) -> u32 {
@@ -1765,58 +1769,67 @@ pub(crate) fn find_writable<'a>(
     }
 }
 
+/// Stops the start over the unusable record `what` of `engine`.
+fn damaged_catalog(engine: &LsmStorageEngine, what: String) -> anyhow::Error {
+    let remedy = "start with [rel] enabled = false to run without the relational engine, or restore backups into a \
+                  server with a new data directory (see \"Data the start cannot use\" in INSTALL.md)";
+    DamagedData { path: engine.sstable_dir().to_path_buf(), what, remedy: remedy.to_string() }.into()
+}
+
 /// Scans the `CAT:` prefix into `system_prefix → (name → entry)` for
-/// [`RelCatalog::recover`]. A key that doesn't split into `(prefix, name)`
-/// and an entry that isn't valid `CatalogEntry` JSON are logged and skipped —
-/// one bad record must not fail recovery.
+/// [`RelCatalog::recover`]. Fails with [`DamagedData`] at a key that doesn't
+/// split into `(prefix, name)` and at a value that isn't a `CatalogEntry`.
 async fn scan_catalog_entries(
     engine: &LsmStorageEngine,
+    domains: &RelDomainRegistry,
 ) -> anyhow::Result<HashMap<Vec<u8>, HashMap<String, CatalogEntry>>> {
     let mut entries: HashMap<Vec<u8>, HashMap<String, CatalogEntry>> = HashMap::new();
     for key in engine.scan_keys(CAT_PREFIX).await? {
+        let Some((prefix, name)) = parse_cat_key(&key) else {
+            let what = format!("relational catalog key '{}' cannot be split into domain and name", key.escape_ascii());
+            return Err(damaged_catalog(engine, what));
+        };
         let Some(bytes) = engine.get(&key).await? else {
             continue;
         };
-        let entry = match serde_json::from_slice::<CatalogEntry>(&bytes) {
-            Ok(entry) => entry,
-            Err(e) => {
-                tracing::warn!("[RelCatalog] cannot deserialize catalog entry at {:?}: {e}", key);
-                continue;
-            }
-        };
-        let Some((prefix, name)) = parse_cat_key(&key) else {
-            tracing::warn!("[RelCatalog] unparseable CAT key {:?}", key);
-            continue;
-        };
+        let entry = serde_json::from_slice::<CatalogEntry>(&bytes).map_err(|e| {
+            let owner = match domains.list_domains().into_iter().find(|domain| domain.system_prefix == prefix) {
+                Some(domain) => format!("of domain '{}'", domain.name),
+                None => "of an unknown domain".to_string(),
+            };
+            let key = key.escape_ascii();
+            damaged_catalog(engine, format!("relational catalog entry '{name}' {owner} (key '{key}') cannot be read ({e})"))
+        })?;
         entries.entry(prefix).or_default().insert(name, entry);
     }
     Ok(entries)
 }
 
 /// Scans the `__sys:rel_catalog_seq:` prefix into `domain name → counter` for
-/// [`RelCatalog::recover`]. Same tolerance as [`scan_catalog_entries`], via
-/// [`parse_seq_entry`].
+/// [`RelCatalog::recover`]. Fails with [`DamagedData`] at an entry
+/// [`parse_seq_entry`] refuses.
 async fn scan_seq_counters(engine: &LsmStorageEngine) -> anyhow::Result<HashMap<String, u32>> {
     let mut seq = HashMap::new();
     for key in engine.scan_keys(SYS_CATALOG_SEQ_PREFIX).await? {
         let Some(bytes) = engine.get(&key).await? else {
             continue;
         };
-        if let Some((name, last)) = parse_seq_entry(&key, &bytes) {
-            seq.insert(name, last);
-        }
+        let (name, last) = parse_seq_entry(&key, &bytes).map_err(|what| damaged_catalog(engine, what))?;
+        seq.insert(name, last);
     }
     Ok(seq)
 }
 
 /// Parses one `__sys:rel_catalog_seq:{name}` entry into `(name, counter)`.
-/// `None` on a non-UTF8 name suffix or a non-`u32` value.
-fn parse_seq_entry(key: &[u8], bytes: &[u8]) -> Option<(String, u32)> {
+/// The error says what is wrong: a non-UTF8 name or a non-`u32` value.
+fn parse_seq_entry(key: &[u8], bytes: &[u8]) -> Result<(String, u32), String> {
     let name = key
         .strip_prefix(SYS_CATALOG_SEQ_PREFIX)
-        .and_then(|n| std::str::from_utf8(n).ok())?;
-    let last = serde_json::from_slice::<u32>(bytes).ok()?;
-    Some((name.to_string(), last))
+        .and_then(|n| std::str::from_utf8(n).ok())
+        .ok_or_else(|| format!("relational id counter key '{}' names no domain", key.escape_ascii()))?;
+    let last = serde_json::from_slice::<u32>(bytes)
+        .map_err(|e| format!("relational id counter of domain '{name}' cannot be read ({e})"))?;
+    Ok((name.to_string(), last))
 }
 
 /// Debug-style type name of a scalar value, for `TypeMismatch` error messages.
@@ -1898,7 +1911,7 @@ mod tests {
         let domains = Arc::new(RelDomainRegistry::recover_with_default(Arc::clone(&engine)).await.unwrap());
         let metrics = MetricsStore::new(MetricsConfig::default());
         let catalog = Arc::new(
-            RelCatalog::recover(Arc::clone(&engine), limits, metrics)
+            RelCatalog::recover(Arc::clone(&engine), &domains, limits, metrics)
                 .await
                 .unwrap(),
         );
@@ -2203,7 +2216,7 @@ mod tests {
             assert!(t2.table_id > t1.table_id, "re-created table must get a fresh id");
 
             let metrics = MetricsStore::new(MetricsConfig::default());
-            let c2 = RelCatalog::recover(Arc::clone(&e), default_limits(), metrics)
+            let c2 = RelCatalog::recover(Arc::clone(&e), &d, default_limits(), metrics)
                 .await
                 .unwrap();
             let t3 = c2
@@ -2227,7 +2240,7 @@ mod tests {
                 .unwrap();
 
             let metrics = MetricsStore::new(MetricsConfig::default());
-            let c2 = RelCatalog::recover(Arc::clone(&e), default_limits(), metrics)
+            let c2 = RelCatalog::recover(Arc::clone(&e), &d, default_limits(), metrics)
                 .await
                 .unwrap();
             assert!(matches!(c2.get(&d, "default", "tbl").unwrap(), CatalogEntry::Table(_)));
@@ -2336,7 +2349,7 @@ mod tests {
                 .unwrap();
 
             let metrics = MetricsStore::new(MetricsConfig::default());
-            let c2 = RelCatalog::recover(Arc::clone(&e), default_limits(), metrics).await.unwrap();
+            let c2 = RelCatalog::recover(Arc::clone(&e), &d, default_limits(), metrics).await.unwrap();
             let schema = c2
                 .add_column(&d, "default", "t", ColumnInput::new("b", ColumnType::Integer))
                 .await
@@ -2547,125 +2560,134 @@ mod tests {
         })
     }
 
-    // 27. A CAT: key with no ':' after the prefix cannot be split into
-    //     (system_prefix, name) -> skipped (tracing::warn), other entries
-    //     recover normally.
+    /// A store whose default domain holds the table `t`.
+    async fn store_with_a_table() -> (Arc<LsmStorageEngine>, Arc<RelDomainRegistry>, RelDomain, tempfile::TempDir) {
+        let (engine, domains, catalog, dir) = make_catalog().await;
+        catalog.create_table(&domains, "default", table("t", vec![pk_int("id")])).await.unwrap();
+        let default = domains.require_active("default").unwrap();
+        (engine, domains, default, dir)
+    }
+
+    /// The text a recovery of the store in `dir` stops with.
+    async fn stop_text(engine: &Arc<LsmStorageEngine>, domains: &RelDomainRegistry, dir: &tempfile::TempDir) -> String {
+        let error = try_recover(engine, domains).await.err().expect("the recovery must stop");
+        let damaged = error.downcast_ref::<DamagedData>().expect("DamagedData");
+        assert_eq!((damaged.path.as_path(), engine.sstable_dir()), (dir.path(), dir.path()));
+        let text = error.to_string();
+        let remedy = "start with [rel] enabled = false to run without the relational engine, or restore backups into \
+                      a server with a new data directory (see \"Data the start cannot use\" in INSTALL.md)";
+        assert!(text.ends_with(&format!("; {remedy}")), "{text}");
+        text
+    }
+
+    fn view_value() -> Vec<u8> {
+        let view = ViewSchema { name: "x".to_string(), sql: "SELECT 1".to_string(), created_at: 0 };
+        serde_json::to_vec(&CatalogEntry::View(view)).unwrap()
+    }
+
     #[test]
-    fn test_recover_skips_unparseable_cat_key() {
+    fn damaged_catalog_entry_of_an_unknown_kind_stops_the_recovery() {
         crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let engine = make_engine(dir.path()).await;
-            let domains = Arc::new(RelDomainRegistry::recover_with_default(Arc::clone(&engine)).await.unwrap());
-            let metrics = MetricsStore::new(MetricsConfig::default());
-            let catalog = RelCatalog::recover(Arc::clone(&engine), default_limits(), metrics)
-                .await
-                .unwrap();
-            catalog
-                .create_table(&domains, "default", table("good", vec![pk_int("id")]))
-                .await
-                .unwrap();
-
-            let mut bad_key = CAT_PREFIX.to_vec();
-            bad_key.extend_from_slice(b"nocolonhere");
-            let entry = CatalogEntry::View(ViewSchema {
-                name: "x".to_string(),
-                sql: "SELECT 1".to_string(),
-                created_at: 0,
-            });
-            engine.put(&bad_key, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
-
-            let metrics2 = MetricsStore::new(MetricsConfig::default());
-            let recovered = RelCatalog::recover(Arc::clone(&engine), default_limits(), metrics2)
-                .await
-                .unwrap();
-            assert!(matches!(
-                recovered.get(&domains, "default", "good").unwrap(),
-                CatalogEntry::Table(_)
-            ));
-            assert_eq!(
-                recovered.list(&domains, "default").unwrap().len(),
-                1,
-                "the unparseable-key entry must not surface anywhere"
-            );
+            let (engine, domains, default, dir) = store_with_a_table().await;
+            let value = br#"{"kind":"materialized_view","name":"t"}"#;
+            engine.put(&cat_key(&default.system_prefix, "t"), value).await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains("relational catalog entry 't' of domain 'default' (key 'CAT:"), "{text}");
+            assert!(text.contains("cannot be read (unknown variant"), "{text}");
         })
     }
 
-    // 28. A CAT: entry whose key parses fine but whose value is not valid
-    //     CatalogEntry JSON -> skipped (tracing::warn), other entries recover
-    //     normally.
     #[test]
-    fn test_recover_skips_corrupt_catalog_entry() {
+    fn damaged_catalog_entry_without_valid_json_stops_the_recovery() {
         crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let engine = make_engine(dir.path()).await;
-            let domains = Arc::new(RelDomainRegistry::recover_with_default(Arc::clone(&engine)).await.unwrap());
-            let metrics = MetricsStore::new(MetricsConfig::default());
-            let catalog = RelCatalog::recover(Arc::clone(&engine), default_limits(), metrics)
-                .await
-                .unwrap();
-            catalog
-                .create_table(&domains, "default", table("good", vec![pk_int("id")]))
-                .await
-                .unwrap();
-
-            let dom = domains.require_active("default").unwrap();
-            engine
-                .put(&cat_key(&dom.system_prefix, "badentry"), b"not valid json")
-                .await
-                .unwrap();
-
-            let metrics2 = MetricsStore::new(MetricsConfig::default());
-            let recovered = RelCatalog::recover(Arc::clone(&engine), default_limits(), metrics2)
-                .await
-                .unwrap();
-            assert!(matches!(
-                recovered.get(&domains, "default", "good").unwrap(),
-                CatalogEntry::Table(_)
-            ));
-            assert_eq!(
-                recovered.list(&domains, "default").unwrap().len(),
-                1,
-                "the corrupt-JSON entry must not surface anywhere"
-            );
+            let (engine, domains, default, dir) = store_with_a_table().await;
+            engine.put(&cat_key(&default.system_prefix, "badentry"), b"not valid json").await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains("entry 'badentry' of domain 'default'"), "{text}");
         })
     }
 
-    // 29. A __sys:rel_catalog_seq: value that is not valid u32 JSON -> skipped,
-    //     other domains' counters recover normally, recover() itself never fails.
     #[test]
-    fn test_recover_skips_corrupt_seq_value() {
+    fn damaged_catalog_entry_without_a_domain_names_its_key() {
         crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let engine = make_engine(dir.path()).await;
-            let domains = Arc::new(RelDomainRegistry::recover_with_default(Arc::clone(&engine)).await.unwrap());
+            let (engine, domains, _, dir) = store_with_a_table().await;
+            engine.put(&cat_key(b"ffffffffffffffff", "x"), b"not valid json").await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains("entry 'x' of an unknown domain (key 'CAT:ffffffffffffffff:x')"), "{text}");
+        })
+    }
+
+    #[test]
+    fn damaged_catalog_key_without_a_separator_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, _, dir) = store_with_a_table().await;
+            engine.put(b"CAT:nocolonhere", &view_value()).await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            let what = "relational catalog key 'CAT:nocolonhere' cannot be split into domain and name";
+            assert!(text.contains(what), "{text}");
+        })
+    }
+
+    #[test]
+    fn damaged_catalog_key_with_a_name_outside_utf8_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, default, dir) = store_with_a_table().await;
+            let mut key = cat_key(&default.system_prefix, "");
+            key.push(0xff);
+            engine.put(&key, &view_value()).await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains(r":\xff' cannot be split"), "{text}");
+        })
+    }
+
+    #[test]
+    fn damaged_catalog_counter_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, _, dir) = store_with_a_table().await;
             domains.create_domain("gamma").await.unwrap();
-
-            let metrics = MetricsStore::new(MetricsConfig::default());
-            let catalog = RelCatalog::recover(Arc::clone(&engine), default_limits(), metrics)
-                .await
-                .unwrap();
-            catalog
-                .create_table(&domains, "default", table("t", vec![pk_int("id")]))
-                .await
-                .unwrap();
             engine.put(&seq_key("gamma"), b"not-a-number").await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains("relational id counter of domain 'gamma' cannot be read ("), "{text}");
+        })
+    }
 
-            let metrics2 = MetricsStore::new(MetricsConfig::default());
-            let recovered = RelCatalog::recover(Arc::clone(&engine), default_limits(), metrics2)
-                .await
-                .unwrap();
-            let default_dom = domains.require_active("default").unwrap();
-            let gamma_dom = domains.require_active("gamma").unwrap();
-            assert_eq!(
-                recovered.allocated_id_high_watermark(&default_dom),
-                1,
-                "the valid counter must survive"
-            );
-            assert_eq!(
-                recovered.allocated_id_high_watermark(&gamma_dom),
-                0,
-                "the corrupt seq value must be skipped, not crash recover"
-            );
+    #[test]
+    fn damaged_catalog_counter_outside_its_range_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, default, dir) = store_with_a_table().await;
+            for value in ["4294967296", "-1"] {
+                engine.put(&seq_key("default"), value.as_bytes()).await.unwrap();
+                let text = stop_text(&engine, &domains, &dir).await;
+                assert!(text.contains("relational id counter of domain 'default' cannot be read ("), "{value}: {text}");
+            }
+            engine.put(&seq_key("default"), b"4294967295").await.unwrap();
+            assert_eq!(recovered(&engine, &domains).await.allocated_id_high_watermark(&default), u32::MAX);
+        })
+    }
+
+    #[test]
+    fn damaged_catalog_counter_key_outside_utf8_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, _, dir) = store_with_a_table().await;
+            let mut key = seq_key("");
+            key.push(0xff);
+            engine.put(&key, b"1").await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            let what = r"relational id counter key '__sys:rel_catalog_seq:\xff' names no domain";
+            assert!(text.contains(what), "{text}");
+        })
+    }
+
+    #[test]
+    fn damaged_catalog_entry_of_a_deleting_domain_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, catalog, dir) = make_catalog().await;
+            let gone = domains.create_domain("gone").await.unwrap();
+            catalog.create_table(&domains, "gone", table("x", vec![pk_int("id")])).await.unwrap();
+            domains.delete_domain("gone").await.unwrap();
+            engine.put(&cat_key(&gone.system_prefix, "x"), b"not valid json").await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains("entry 'x' of domain 'gone'"), "{text}");
         })
     }
 
@@ -2787,22 +2809,22 @@ mod tests {
         })
     }
 
-    // 35. A lost/corrupt SEQ value must not let recovery reissue a
-    //     live id: recover() floors the counter to the highest live id, so the
-    //     next CREATE TABLE gets a fresh id, never colliding with existing rows.
+    // 35. A lost SEQ value must not let recovery reissue a live id: the
+    //     counter is floored to the highest live id, so the next CREATE TABLE
+    //     gets a fresh id, never colliding with existing rows.
     #[test]
-    fn test_seq_floor_survives_corrupt_seq_after_recover() {
+    fn test_seq_floor_survives_lost_seq_after_recover() {
         crate::core::engine_runtime::block_on(async {
             let (e, d, c, _dir) = make_catalog().await;
             let t1 = c.create_table(&d, "default", table("t", vec![pk_int("id")])).await.unwrap();
             assert_eq!(t1.table_id, 1);
 
-            // Corrupt the persisted counter: scan_seq_counters skips it, dropping
-            // the domain to 0 while its table_id=1 loads normally.
-            e.put(&seq_key("default"), b"not-a-number").await.unwrap();
+            // Without its counter the domain starts at 0 while its table_id=1
+            // loads normally.
+            e.delete(&seq_key("default")).await.unwrap();
 
             let metrics = MetricsStore::new(MetricsConfig::default());
-            let c2 = RelCatalog::recover(Arc::clone(&e), default_limits(), metrics).await.unwrap();
+            let c2 = RelCatalog::recover(Arc::clone(&e), &d, default_limits(), metrics).await.unwrap();
             let t2 = c2.create_table(&d, "default", table("u", vec![pk_int("id")])).await.unwrap();
             assert!(
                 t2.table_id > t1.table_id,
@@ -3091,9 +3113,13 @@ mod tests {
         schema.columns.iter().find(|col| col.name == column).unwrap().references.clone()
     }
 
-    async fn recovered(engine: &Arc<LsmStorageEngine>) -> RelCatalog {
+    async fn try_recover(engine: &Arc<LsmStorageEngine>, domains: &RelDomainRegistry) -> anyhow::Result<RelCatalog> {
         let metrics = MetricsStore::new(MetricsConfig::default());
-        RelCatalog::recover(Arc::clone(engine), default_limits(), metrics).await.unwrap()
+        RelCatalog::recover(Arc::clone(engine), domains, default_limits(), metrics).await
+    }
+
+    async fn recovered(engine: &Arc<LsmStorageEngine>, domains: &RelDomainRegistry) -> RelCatalog {
+        try_recover(engine, domains).await.unwrap()
     }
 
     async fn add_index(c: &RelCatalog, d: &RelDomainRegistry, table: &str, name: &str, column: &str, unique: bool) {
@@ -3136,7 +3162,7 @@ mod tests {
 
             assert_eq!(e.wal_head_lsn().await.unwrap(), lsn + 1, "one record for all entries");
             assert_eq!([version("p2"), version("child_a"), version("child_b")], before);
-            for catalog in [&*c, &recovered(&e).await] {
+            for catalog in [&*c, &recovered(&e, &d).await] {
                 for (table, column, target) in [
                     ("child_a", "p", "p2"),
                     ("child_b", "x", "p2"),
@@ -3222,7 +3248,7 @@ mod tests {
             );
             assert_eq!(e.wal_head_lsn().await.unwrap(), lsn);
             c.get(&d, "default", "parent").unwrap();
-            recovered(&e).await.get(&d, "default", "parent").unwrap();
+            recovered(&e, &d).await.get(&d, "default", "parent").unwrap();
 
             c.drop_column(&d, "default", "plain", "p").await.unwrap();
             let err = c.drop_column(&d, "default", "idx", "p").await.unwrap_err();
@@ -3287,7 +3313,7 @@ mod tests {
                 assert!(matches!(err, RelStoreError::InvalidSchema(_)), "{err}");
                 assert!(err.to_string().contains(column), "{err}");
             }
-            for catalog in [&*c, &recovered(&e).await] {
+            for catalog in [&*c, &recovered(&e, &d).await] {
                 let schema = schema_of(catalog, &d, "default", "u");
                 let names: Vec<&str> = schema.indexes.iter().map(|ix| ix.name.as_str()).collect();
                 assert_eq!(names, ["t_a_key", "t_b_key"]);

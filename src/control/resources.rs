@@ -1036,6 +1036,7 @@ fn wal_bytes(path: &Path) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::storage::{DamagedData, EXIT_DAMAGED_DATA};
     use parking_lot::Condvar;
 
     pub(crate) const GB: u64 = 1_000_000_000;
@@ -1671,11 +1672,37 @@ pub(crate) mod tests {
         assert!(wait.skipped());
     }
 
-    // Test 9: the systemd unit restarts after a failed sync but not after a
-    // start without room to recover, and gives up after three starts in
-    // five minutes.
     #[test]
-    fn test_the_unit_keeps_exit_4_from_a_restart_loop() {
+    fn damaged_data_and_missing_room_have_exit_codes_of_their_own() {
+        let damaged = || DamagedData { path: "/data".into(), what: "x".into(), remedy: "y".into() };
+        let no_room = || NoRoomToRecover { volume: "/".into(), free: 1, needed: 2 };
+        let in_context = |error: anyhow::Error| error.context("data shard 0");
+        for (error, code) in [
+            (damaged().into(), 5),
+            (in_context(damaged().into()), 5),
+            (no_room().into(), 4),
+            (in_context(no_room().into()), 4),
+            (anyhow::anyhow!("other"), 1),
+        ] {
+            assert_eq!(crate::server::exit_code(&error), code, "{error:#}");
+        }
+    }
+
+    #[test]
+    fn damaged_data_names_the_path_the_damage_and_the_way_out() {
+        let damaged = DamagedData {
+            path: "/var/lib/luradb/rel".into(),
+            what: "entry x cannot be read".into(),
+            remedy: "do y".into(),
+        };
+        assert_eq!(damaged.to_string(), "unusable data in /var/lib/luradb/rel: entry x cannot be read; do y");
+    }
+
+    // Test 9: the systemd unit restarts after a failed sync but not after a
+    // start without room to recover or with data it cannot use, and gives up
+    // after three starts in five minutes.
+    #[test]
+    fn test_the_unit_keeps_exit_4_and_5_from_a_restart_loop() {
         const UNIT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/luradb.service"));
         let mut section = "";
         let mut settings = Vec::new();
@@ -1686,7 +1713,7 @@ pub(crate) mod tests {
             }
         }
         for expected in [
-            format!("Service: RestartPreventExitStatus={EXIT_NO_ROOM_TO_RECOVER}"),
+            format!("Service: RestartPreventExitStatus={EXIT_NO_ROOM_TO_RECOVER} {EXIT_DAMAGED_DATA}"),
             "Service: Restart=on-failure".to_string(),
             "Unit: StartLimitIntervalSec=300".to_string(),
             "Unit: StartLimitBurst=3".to_string(),

@@ -268,7 +268,7 @@ mod tests {
             max_indexes_per_table: 16,
             max_tables_per_domain: 256,
         };
-        let catalog = Arc::new(RelCatalog::recover(Arc::clone(&engine), limits, metrics.clone()).await.unwrap());
+        let catalog = Arc::new(RelCatalog::recover(Arc::clone(&engine), &domains, limits,metrics.clone()).await.unwrap());
         (domains, catalog, metrics, dir)
     }
 

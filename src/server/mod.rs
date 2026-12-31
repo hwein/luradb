@@ -29,8 +29,11 @@ use crate::{
     backup::BackupManager,
     bridge::{self, EngineDispatch, Job, Lane, ShardRouter},
     config::LuraConfig,
+    control::resources::{NoRoomToRecover, EXIT_NO_ROOM_TO_RECOVER},
     core::{coop, engine_runtime},
-    cors, tls, uds,
+    cors,
+    storage::{DamagedData, EXIT_DAMAGED_DATA},
+    tls, uds,
 };
 use axum::{
     extract::connect_info::ConnectInfo, http::Extensions, response::Json, routing::get, Router,
@@ -75,6 +78,17 @@ pub struct ServerHandle {
     backup: Option<Arc<BackupManager>>,
     #[cfg(test)]
     system_dir: String,
+}
+
+/// The process exit code for a failed start.
+pub fn exit_code(error: &anyhow::Error) -> u8 {
+    if error.is::<NoRoomToRecover>() {
+        EXIT_NO_ROOM_TO_RECOVER
+    } else if error.is::<DamagedData>() {
+        EXIT_DAMAGED_DATA
+    } else {
+        1
+    }
 }
 
 /// Requests still running on the reader pool or the MCP runtime get this
@@ -3066,6 +3080,208 @@ mod tests {
         let (status, _) = tokio::runtime::Runtime::new().unwrap().block_on(request(addr, &put));
         server.shutdown().unwrap();
         assert_eq!(status, 507);
+    }
+
+    /// The relational engine on `cfg`'s paths, like [`open_kv_engine`].
+    async fn open_rel_engine(
+        cfg: &LuraConfig,
+        shard: Option<usize>,
+    ) -> (Arc<crate::engines::lsm::engine::LsmStorageEngine>, Option<crate::core::storage_thread::TestHub>) {
+        use crate::core::storage_thread::{TestHub, WalTarget};
+        let wal_path = PathBuf::from(&cfg.rel.wal_path);
+        let hub = wal_path.is_dir().then(|| TestHub::start(&[(WalTarget::Rel, &wal_path)]));
+        let (vlog_path, sstable_dir) = match shard {
+            Some(k) => (
+                layout::shard_file(Path::new(&cfg.rel.vlog_path), k),
+                layout::shard_dir(Path::new(&cfg.rel.sstable_dir), k),
+            ),
+            None => (PathBuf::from(&cfg.rel.vlog_path), PathBuf::from(&cfg.rel.sstable_dir)),
+        };
+        let wal = Arc::new(match &hub {
+            Some(hub) => hub.wal(WalTarget::Rel),
+            None => crate::core::wal::WriteAheadLog::new(&wal_path).await.unwrap(),
+        });
+        let vlog = Arc::new(crate::storage::vlog::VLog::new(&vlog_path).await.unwrap());
+        let fm = Arc::new(crate::storage::file_manager::FileManager::new(&sstable_dir).await.unwrap());
+        let mm = Arc::new(crate::storage::manifest::ManifestManager::new(&sstable_dir));
+        let options = crate::engines::lsm::engine::LsmEngineOptions::default();
+        let engine = crate::engines::lsm::engine::LsmStorageEngine::new(wal, wal_path, vlog, vlog_path, fm, mm, options);
+        (Arc::new(engine.await.unwrap()), hub)
+    }
+
+    const UNKNOWN_CATALOG_ENTRY: &[u8] = br#"{"kind":"materialized_view","name":"t"}"#;
+
+    /// Stores `value` as the only catalog entry of `cfg`'s one data shard;
+    /// the entry before.
+    fn replace_catalog_entry(cfg: &LuraConfig, value: &[u8]) -> Vec<u8> {
+        use crate::engines::StorageEngine;
+        engine_runtime::block_on(async {
+            let (rel, _hub) = open_rel_engine(cfg, Some(0)).await;
+            let keys = rel.scan_keys(b"CAT:").await.unwrap();
+            let [key] = &keys[..] else { panic!("one entry expected: {keys:?}") };
+            let before = rel.get(key).await.unwrap().expect("the entry");
+            rel.put(key, value).await.unwrap();
+            rel.shutdown().await;
+            before
+        })
+    }
+
+    /// The rows, index entries and AUTOINCREMENT states on `cfg`'s one data
+    /// shard.
+    fn relational_keys(cfg: &LuraConfig) -> [usize; 3] {
+        engine_runtime::block_on(async {
+            let (rel, _hub) = open_rel_engine(cfg, Some(0)).await;
+            let mut counts = [0; 3];
+            for (count, prefix) in counts.iter_mut().zip([b"ROW:", b"IDX:", b"SEQ:"]) {
+                *count = rel.scan_keys(prefix).await.unwrap().len();
+            }
+            rel.shutdown().await;
+            counts
+        })
+    }
+
+    /// The answer to `statement` in the default domain.
+    async fn run_sql(addr: SocketAddr, statement: &str) -> Value {
+        let (status, body) = request(addr, &with_body("POST", "/store-api/rel/default/sql", &sql_body(statement))).await;
+        assert_eq!(status, 200, "{statement}: {}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// Table `t` with an index and three rows, and the key `k`.
+    async fn fill_table_and_key(addr: SocketAddr) {
+        run_sql(addr, "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, city TEXT)").await;
+        run_sql(addr, "CREATE INDEX t_city ON t (city)").await;
+        for _ in 0..3 {
+            run_sql(addr, "INSERT INTO t (city) VALUES ('Lyon')").await;
+        }
+        assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k", "clé")).await.0, 200);
+    }
+
+    async fn assert_table_has_three_rows(addr: SocketAddr) {
+        assert_eq!(run_sql(addr, "SELECT COUNT(*) FROM t").await["rows"], json!([[3]]));
+    }
+
+    /// The error of a start on `cfg` that must fail.
+    fn halted_start(cfg: LuraConfig, dir: &Path) -> anyhow::Error {
+        Server::start(Arc::new(cfg), &dir.join("luradb.toml"))
+            .map(|server| then_shutdown(server, || ()))
+            .expect_err("the start must fail")
+    }
+
+    /// A test config with one data shard.
+    fn one_shard_config(dir: &Path, rel: bool) -> LuraConfig {
+        let mut cfg = test_config(dir);
+        cfg.rel.enabled = rel;
+        cfg.multicore.shards = 1;
+        cfg
+    }
+
+    // A start on an unreadable catalog entry stops, names it and changes no
+    // relational key. Without the relational engine the server runs; with the
+    // entry readable again, the table is whole.
+    #[test]
+    fn halted_start_names_the_entry_and_keeps_the_table() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |rel: bool| one_shard_config(dir.path(), rel);
+        serve_on(config(true), dir.path(), fill_table_and_key);
+        let entry = replace_catalog_entry(&config(true), UNKNOWN_CATALOG_ENTRY);
+        assert_eq!(relational_keys(&config(true)), [3, 3, 1]);
+
+        let err = halted_start(config(true), dir.path());
+        assert_eq!(exit_code(&err), 5, "{err:#}");
+        let text = format!("{err:#}");
+        let instance = layout::shard_dir(Path::new(&config(true).rel.sstable_dir), 0);
+        for part in [
+            format!("unusable data in {}: ", instance.display()).as_str(),
+            "relational catalog entry 't' of domain 'default'",
+            "; start with [rel] enabled = false to run without the relational engine, or restore backups into a server \
+             with a new data directory (see \"Data the start cannot use\" in INSTALL.md)",
+        ] {
+            assert!(text.contains(part), "{part} missing in {text}");
+        }
+        assert_eq!(relational_keys(&config(true)), [3, 3, 1]);
+
+        serve_on(config(false), dir.path(), |addr| async move {
+            let key = request(addr, &get("/store-api/kv/default/keys/k")).await;
+            assert_eq!(key, (200, "clé".as_bytes().to_vec()));
+            let select = with_body("POST", "/store-api/rel/default/sql", &sql_body("SELECT COUNT(*) FROM t"));
+            assert_eq!(request(addr, &select).await.0, 503);
+        });
+
+        replace_catalog_entry(&config(true), &entry);
+        serve_on(config(true), dir.path(), assert_table_has_three_rows);
+    }
+
+    /// A finished backup of everything, users included; its id.
+    async fn back_up_all(addr: SocketAddr) -> String {
+        let start = with_body("POST", "/store-api/backups", r#"{"scope": "all", "include_auth": true}"#);
+        let (status, body) = request(addr, &start).await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+        let backup = when_finished(addr, &format!("/store-api/backups/{id}")).await;
+        assert_eq!(backup["state"], json!("complete"), "{backup}");
+        id
+    }
+
+    async fn restore_with_replace(addr: SocketAddr, id: &str) {
+        let start = with_body(
+            "POST",
+            &format!("/store-api/backups/{id}/restore"),
+            r#"{"mode": "replace", "include_auth": true}"#,
+        );
+        let (status, body) = request(addr, &start).await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        let restore = serde_json::from_slice::<Value>(&body).unwrap()["restore_id"].as_str().unwrap().to_string();
+        let restore = when_finished(addr, &format!("/store-api/restores/{restore}")).await;
+        assert_eq!((&restore["state"], &restore["failed"]), (&json!("complete"), &json!(0)), "{restore}");
+    }
+
+    // The way out through backups: one from before the damage, then one taken
+    // without the relational engine, restored into a new data directory, lose
+    // only the relational changes since the first.
+    #[test]
+    fn halted_start_recovers_from_backups_in_a_new_data_directory() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |rel: bool| one_shard_config(dir.path(), rel);
+        let older = serve_on(config(true), dir.path(), |addr| async move {
+            fill_table_and_key(addr).await;
+            let user = with_body("POST", "/store-api/auth/users", r#"{"name": "ines"}"#);
+            assert_eq!(request(addr, &user).await.0, 201);
+            let id = back_up_all(addr).await;
+            run_sql(addr, "INSERT INTO t (city) VALUES ('Porto')").await;
+            id
+        });
+        replace_catalog_entry(&config(true), UNKNOWN_CATALOG_ENTRY);
+        assert_eq!(exit_code(&halted_start(config(true), dir.path())), 5);
+        let fresh = serve_on(config(false), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k2", "v2")).await.0, 200);
+            back_up_all(addr).await
+        });
+
+        let new_dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = one_shard_config(new_dir.path(), true);
+        cfg.backup.dir = config(true).backup.dir;
+        // Each restore waits for the purge of what it replaces.
+        cfg.domains.purger_interval_secs = 1;
+        serve_on(cfg, new_dir.path(), |addr| async move {
+            let (status, body) = request(addr, &get("/store-api/backups")).await;
+            assert_eq!(status, 200);
+            let listed: Value = serde_json::from_slice(&body).unwrap();
+            for id in [&older, &fresh] {
+                assert!(listed["backups"].as_array().unwrap().iter().any(|b| b["id"] == json!(id)), "{id}: {listed}");
+                restore_with_replace(addr, id).await;
+            }
+
+            assert_table_has_three_rows(addr).await;
+            for (key, value) in [("k", "clé"), ("k2", "v2")] {
+                let read = request(addr, &get(&format!("/store-api/kv/default/keys/{key}"))).await;
+                assert_eq!(read, (200, value.as_bytes().to_vec()), "{key}");
+            }
+            let (status, users) = request(addr, &get("/store-api/auth/users")).await;
+            assert_eq!(status, 200);
+            let users: Value = serde_json::from_slice(&users).unwrap();
+            assert!(users.as_array().unwrap().iter().any(|user| user["name"] == json!("ines")), "{users}");
+        });
     }
 
     // Shard 1 leaves its pings unanswered: /health answers 503 once the

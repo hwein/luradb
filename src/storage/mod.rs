@@ -65,8 +65,9 @@ pub const EXIT_SYNC_FAILED: u8 = 3;
 /// The exit code of a start stopped by [`DamagedData`].
 pub const EXIT_DAMAGED_DATA: u8 = 5;
 
-/// Data the start needs is missing, unreadable or inconsistent; every
-/// further start fails the same way.
+/// Data is missing, unreadable or inconsistent: a start that needs it fails
+/// the same way every time, a read of the running server ends with this
+/// error.
 #[derive(Debug, thiserror::Error)]
 #[error("unusable data in {}: {what}; {remedy}", .path.display())]
 pub struct DamagedData {
@@ -74,6 +75,19 @@ pub struct DamagedData {
     pub what: String,
     pub remedy: String,
 }
+
+impl DamagedData {
+    /// Damage of the manifest, value log or SSTable file `path`.
+    pub(crate) fn store_file(path: &Path, what: impl Into<String>) -> Self {
+        Self { path: path.to_path_buf(), what: what.into(), remedy: STORE_FILE_REMEDY.to_string() }
+    }
+}
+
+/// The way out of damage to a file of a store.
+pub const STORE_FILE_REMEDY: &str = "put the file back if it was moved or lost in a copy; for a file under the \
+    paths of [json] or [rel], [json] enabled = false or [rel] enabled = false starts the server without that engine; \
+    otherwise restore backups into a server with a new data directory and keep backup.dir (see \"Data the start \
+    cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
 
 /// Stops the server after a failed sync of a file or directory it would go
 /// on using — a write-ahead log segment, a value log, a data directory, an

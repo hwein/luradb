@@ -31,6 +31,7 @@ use crate::storage::format::VersionState;
 use crate::storage::file_manager::FileManager;
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata};
 use crate::storage::write_failures::{FailedIo, WriteError, WriteFailures};
+use crate::storage::DamagedData;
 use anyhow::{Context, Result};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -644,7 +645,16 @@ impl LsmStorageEngine {
 
         let mut version = Self::discover_vlog_generations(vlog, &vlog_path).await?;
 
-        let manifest = manifest_manager.load().await?;
+        let manifest = match manifest_manager.load().await? {
+            Some(manifest) => manifest,
+            // Saved before the first table: from here on, SSTables without
+            // a manifest are damage.
+            None => {
+                let manifest = Manifest { version: 1, ..Manifest::new() };
+                manifest_manager.save(&manifest).await?;
+                manifest
+            }
+        };
 
         // High-water mark of everything already persisted (seeds the HLC).
         let manifest_max_ts = manifest
@@ -894,7 +904,7 @@ impl LsmStorageEngine {
     /// without further generations therefore starts exactly as before.
     async fn discover_vlog_generations(vlog: Arc<VLog>, vlog_path: &Path) -> Result<Version> {
         let mut version = Version::new(vlog);
-        for id in discover_generations(vlog_path).await? {
+        for id in discover_generations(vlog_path)? {
             if id > 1 {
                 let generation = Arc::new(VLog::open(generation_path(vlog_path, id), id).await?);
                 Arc::make_mut(&mut version.vlog).insert(id, Arc::clone(&generation));
@@ -905,20 +915,36 @@ impl LsmStorageEngine {
     }
 
     /// Opens an SSTable reader for `file_id` — memory-mapped when `use_mmap`
-    /// is on, fully loaded otherwise — and stamps the block-cache file id.
+    /// is on, fully loaded otherwise — and sets its file. A missing, damaged
+    /// or, for the device, unreadable table fails with [`DamagedData`].
     pub(crate) async fn open_sstable_reader(
         file_manager: &FileManager,
         file_id: u64,
         use_mmap: bool,
     ) -> Result<SSTableReader> {
-        let mut reader = if use_mmap {
-            SSTableReader::open_mmap(&file_manager.file_path(file_id))?
+        let path = file_manager.file_path(file_id);
+        let opened = if use_mmap {
+            SSTableReader::open_mmap(&path)
         } else {
-            let data = file_manager.read_sstable(file_id).await?;
-            SSTableReader::open(data)?
+            file_manager.read_sstable(file_id).await.and_then(SSTableReader::open)
         };
-        reader.set_file_id(file_id);
+        let mut reader = opened.map_err(|e| Self::sstable_open_error(file_id, &path, e))?;
+        reader.set_file(file_id, path);
         Ok(reader)
+    }
+
+    /// `error` of opening SSTable `file_id` at `path` as [`DamagedData`],
+    /// unless the operating system refused it for a reason that may pass.
+    fn sstable_open_error(file_id: u64, path: &Path, error: anyhow::Error) -> anyhow::Error {
+        let what = match error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+            Some(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                format!("SSTable {file_id} is listed in the manifest but missing")
+            }
+            Some(e) if e.raw_os_error() == Some(libc::EIO) => format!("SSTable {file_id} cannot be read ({e})"),
+            Some(_) => return error.context(format!("cannot open SSTable file {}", path.display())),
+            None => format!("SSTable {file_id} cannot be read ({error})"),
+        };
+        DamagedData::store_file(path, what).into()
     }
 
     /// Serving readers for `metas`: the instance `current` holds for a file,
@@ -2303,12 +2329,13 @@ impl LsmStorageEngine {
         // The watermark the save below raises covers this MemTable's values.
         self.sync_vlog_generations().await?;
 
+        let path = self.file_manager.file_path(file_id);
         let mut sstable = if self.engine_config.use_mmap {
-            SSTableReader::open_mmap(&self.file_manager.file_path(file_id))?
+            SSTableReader::open_mmap(&path)?
         } else {
             SSTableReader::open(sstable_data)?
         };
-        sstable.set_file_id(file_id);
+        sstable.set_file(file_id, path);
         let sstable = Arc::new(sstable);
         // One install: the SSTable enters L0 as the MemTable leaves the flush
         // slot.
@@ -3598,7 +3625,7 @@ mod tests {
             }
             std::fs::write(&manifest_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
 
-            let loaded = ManifestManager::new(dir.path()).load().await.unwrap();
+            let loaded = ManifestManager::new(dir.path()).load().await.unwrap().unwrap();
             let meta = loaded.get_level(0).first().expect("the flush must have produced an SSTable");
             assert_eq!(meta.max_timestamp, 0, "an old manifest reads as 0, without a migration run");
 
@@ -8358,7 +8385,7 @@ mod tests {
 
     /// File ids of the level-0 tables the manifest on disk below `dir` names.
     async fn saved_level0(dir: &Path) -> Vec<u64> {
-        let saved = ManifestManager::new(dir.join("sst")).load().await.unwrap();
+        let saved = ManifestManager::new(dir.join("sst")).load().await.unwrap().unwrap();
         saved.get_level(0).iter().map(|m| m.file_id).collect()
     }
 
@@ -8513,7 +8540,7 @@ mod tests {
 
     /// The flushed LSN of the manifest on disk below `dir`.
     async fn saved_flushed_lsn(dir: &Path) -> u64 {
-        ManifestManager::new(dir.join("sst")).load().await.unwrap().flushed_lsn
+        ManifestManager::new(dir.join("sst")).load().await.unwrap().unwrap().flushed_lsn
     }
 
     // Each rotation gives its MemTable the last applied LSN as watermark,
@@ -8890,6 +8917,167 @@ mod tests {
             probe.set_free(dir.path(), 4096);
             assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
             assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+        })
+    }
+
+    /// The damage behind `error`: its file and text.
+    fn damage(error: anyhow::Error) -> (PathBuf, String) {
+        let text = format!("{error:#}");
+        let Some(damaged) = error.downcast_ref::<DamagedData>() else { panic!("no DamagedData: {text}") };
+        (damaged.path.clone(), text)
+    }
+
+    fn with_mmap(use_mmap: bool) -> LsmEngineOptions {
+        LsmEngineOptions { engine: LsmEngineConfig { use_mmap, ..Default::default() }, ..Default::default() }
+    }
+
+    // A new store has its manifest before its first table: a crash between
+    // the two of the first flush leaves a manifest without the table, which
+    // the next start opens.
+    #[test]
+    fn damaged_manifest_a_new_store_writes_its_manifest_first() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let manifest_path = dir.path().join("sst").join("MANIFEST");
+            let engine = engine_split(dir.path()).await.unwrap();
+            let saved = ManifestManager::new(dir.path().join("sst")).load().await.unwrap().unwrap();
+            assert_eq!((saved.version, saved.total_sstables(), saved.flushed_lsn), (1, 0, 0));
+            let first = std::fs::read(&manifest_path).unwrap();
+
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            let table = flush_new_table(&engine).await;
+            assert_eq!(saved_level0(dir.path()).await, [table]);
+            assert!(engine.file_manager.file_path(table).exists());
+            drop(engine); // crash
+            std::fs::write(&manifest_path, first).unwrap();
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')), "from the write-ahead log");
+        })
+    }
+
+    // A listed table that is missing, too short or unreadable stops the
+    // open as damage; what the operating system refuses otherwise is an
+    // error that names the file.
+    #[test]
+    fn damaged_table_listed_but_missing_or_cut_stops_the_open() {
+        crate::core::engine_runtime::block_on(async {
+            for use_mmap in [true, false] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let engine = engine_split_with(dir.path(), with_mmap(use_mmap)).await.unwrap();
+                engine.put(b"a", b"1").await.unwrap();
+                let id = flush_new_table(&engine).await;
+                drop(engine);
+                let table = dir.path().join("sst").join(format!("sstable_{id:06}.sst"));
+                let intact = std::fs::read(&table).unwrap();
+                let open = || async { engine_split_with(dir.path(), with_mmap(use_mmap)).await.map(drop).unwrap_err() };
+
+                std::fs::remove_file(&table).unwrap();
+                let (path, text) = damage(open().await);
+                assert_eq!(path, table);
+                assert!(text.contains(&format!("SSTable {id} is listed in the manifest but missing; ")), "{text}");
+
+                for len in [4, 0] {
+                    std::fs::write(&table, &intact[..len]).unwrap();
+                    let (path, text) = damage(open().await);
+                    assert_eq!(path, table);
+                    assert!(text.contains(&format!("SSTable {id} cannot be read (SSTable data too short)")), "{text}");
+                    assert!(text.starts_with(&format!("cannot open SSTable {id} at L0: ")), "{text}");
+                }
+
+                std::fs::remove_file(&table).unwrap();
+                std::fs::create_dir(&table).unwrap();
+                let err = open().await;
+                assert!(!err.is::<DamagedData>(), "{err:#}");
+                assert!(format!("{err:#}").contains(&format!("cannot open SSTable file {}", table.display())), "{err:#}");
+                std::fs::remove_dir(&table).unwrap();
+                std::fs::write(&table, &intact).unwrap();
+
+                if !use_mmap {
+                    test_fault::fail_next_reads(&table, libc::EIO, 1);
+                    let (path, text) = damage(open().await);
+                    assert_eq!(path, table);
+                    assert!(text.contains(&format!("SSTable {id} cannot be read (Input/output error")), "{text}");
+                }
+                let engine = engine_split_with(dir.path(), with_mmap(use_mmap)).await.unwrap();
+                assert_eq!(engine.get(b"a").await.unwrap(), Some(b"1".to_vec()));
+            }
+        })
+    }
+
+    // A value beyond the end of its value log and one the device cannot read
+    // are damage for every reader; another error of the operating system and
+    // an unknown generation are none.
+    #[test]
+    fn damaged_table_value_beyond_the_value_log_fails_every_read() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let vlog_path = dir.path().join("vlog").join("vlog.log");
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            std::fs::OpenOptions::new().write(true).open(&vlog_path).unwrap().set_len(0).unwrap();
+
+            let snapshot = engine.snapshot().await;
+            let exported = engine.build_reader().export_raw(snapshot.snapshot()).unwrap().next().unwrap();
+            let failures = [
+                engine.get(b"a").await.map(drop).unwrap_err(),
+                exported.map(drop).unwrap_err(),
+                engine.build_janitor(gc_always()).run_gc().await.map(drop).unwrap_err(),
+            ];
+            for err in failures {
+                let (path, text) = damage(err);
+                assert_eq!(path, vlog_path);
+                let what = "a value of 4096 bytes at offset 0 lies beyond the end of the value log";
+                assert!(text.contains(what), "{text}");
+            }
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let vlog_path = dir.path().join("vlog").join("vlog.log");
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            test_fault::fail_next_reads(&vlog_path, libc::EIO, 1);
+            let (path, text) = damage(engine.get(b"a").await.unwrap_err());
+            assert_eq!(path, vlog_path);
+            assert!(text.contains("the value of 4096 bytes at offset 0 cannot be read (Input/output error"), "{text}");
+            test_fault::fail_next_reads(&vlog_path, libc::ENOMEM, 1);
+            let err = engine.get(b"a").await.unwrap_err();
+            assert!(!err.is::<DamagedData>(), "{err:#}");
+            assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+
+            let dangling = Value::Pointer { file_id: 7, offset: 0, len: 4, expire_at: None };
+            engine.version().memtable.set(b"k".to_vec(), engine.next_timestamp().await, dangling);
+            let err = engine.get(b"k").await.unwrap_err();
+            assert!(!err.is::<DamagedData>(), "{err:#}");
+            assert!(err.to_string().contains("Unknown value log generation 7"), "{err}");
+        })
+    }
+
+    // The blocks of a table read through the engine and by a GC cycle name
+    // the table's file.
+    #[test]
+    fn damaged_table_block_fails_a_gc_cycle_with_its_path() {
+        crate::core::engine_runtime::block_on(async {
+            for use_mmap in [true, false] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let engine = engine_split_with(dir.path(), with_mmap(use_mmap)).await.unwrap();
+                engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+                let table = engine.file_manager.file_path(flush_new_table(&engine).await);
+                drop(engine);
+                let mut bytes = std::fs::read(&table).unwrap();
+                let block = SSTableReader::open(bytes.clone()).unwrap().data_bytes() as usize;
+                bytes[..block].fill(0xFF);
+                std::fs::write(&table, &bytes).unwrap();
+                let engine = Arc::new(engine_split_with(dir.path(), with_mmap(use_mmap)).await.unwrap());
+
+                let read = engine.get(b"a").await.map(drop).unwrap_err();
+                let collected = engine.build_janitor(gc_always()).run_gc().await.map(drop).unwrap_err();
+                for err in [read, collected] {
+                    let (path, text) = damage(err);
+                    assert_eq!(path, table);
+                    assert!(text.contains("cannot be read (DataBlock validation failed"), "{text}");
+                }
+            }
         })
     }
 

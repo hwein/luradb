@@ -8,7 +8,7 @@ use crate::engines::lsm::engine::{BatchOp, LsmEngineConfig, LsmEngineOptions, Ls
 use crate::engines::StorageEngine;
 use crate::storage::file_manager::FileManager;
 use crate::storage::manifest::ManifestManager;
-use crate::storage::vlog::VLog;
+use crate::storage::vlog::{refuse_damaged_store, VLog};
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
@@ -96,6 +96,7 @@ pub async fn open_with_wal(dir: &Path, wal: WriteAheadLog) -> Result<Arc<LsmStor
     let manifest_manager = Arc::new(ManifestManager::new(&sstable_dir));
     let wal_path = dir.join(WAL_FILE);
     let vlog_path = dir.join(VLOG_FILE);
+    refuse_damaged_store(&vlog_path, &manifest_manager)?;
     let wal = Arc::new(wal);
     let vlog = Arc::new(VLog::new(&vlog_path).await?);
     let options = LsmEngineOptions {

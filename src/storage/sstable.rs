@@ -6,10 +6,12 @@ use crate::storage::format::{
     IndexBlock, NULL_OFFSET, SSTableFooter, TOMBSTONE_OFFSET, ValuePointer, VersionState,
 };
 use crate::storage::bloom::BloomFilter as BloomFilterImpl;
+use crate::storage::DamagedData;
 use rkyv::util::AlignedVec;
 use rkyv::{rancor, Archived};
 use anyhow::{Result, bail};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const BLOCK_SIZE_TARGET: usize = 4096; // 4KB target for data blocks
@@ -29,6 +31,15 @@ fn give_up_unless_resident(bytes: &[u8], what: &str) -> Result<()> {
     if coop::in_inline_scope() && !coop::resident(bytes) {
         coop::would_block();
         bail!("{what} not in memory: reading it may wait for the disk");
+    }
+    Ok(())
+}
+
+/// Fails for a table of `len` bytes that cannot hold the footer offset at its
+/// end.
+fn check_length(len: u64) -> Result<()> {
+    if len < 8 {
+        bail!("SSTable data too short");
     }
     Ok(())
 }
@@ -250,9 +261,11 @@ pub struct SSTableReader {
     index: &'static Archived<IndexBlock>,
     bloom_filter: BloomFilterImpl,
     /// SSTable file identifier used as part of the block cache key.
-    /// Set to 0 by default; call `set_file_id` after opening to assign the
+    /// Set to 0 by default; call `set_file` after opening to assign the
     /// correct ID from the manifest.
     pub file_id: u64,
+    /// `None` for a table without a file.
+    path: Option<PathBuf>,
     retired: AtomicBool,
     #[cfg(test)]
     pub(crate) blocks_read: std::sync::atomic::AtomicUsize,
@@ -274,6 +287,10 @@ impl SSTableReader {
     /// holding its reader.
     pub fn open_mmap(path: &std::path::Path) -> Result<Self> {
         let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.is_file() {
+            check_length(metadata.len())?;
+        }
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
         if let Err(e) = mmap.advise(memmap2::Advice::WillNeed) {
             tracing::debug!("madvise(WillNeed) failed for {}: {e}", path.display());
@@ -283,9 +300,7 @@ impl SSTableReader {
 
     fn from_data(data: SSTableData) -> Result<Self> {
         let bytes = data.as_slice();
-        if bytes.len() < 8 {
-            bail!("SSTable data too short");
-        }
+        check_length(bytes.len() as u64)?;
 
         let footer_offset_bytes: [u8; 8] = bytes[bytes.len() - 8..]
             .try_into()
@@ -352,6 +367,7 @@ impl SSTableReader {
             index,
             bloom_filter,
             file_id: 0,
+            path: None,
             retired: AtomicBool::new(false),
             #[cfg(test)]
             blocks_read: std::sync::atomic::AtomicUsize::new(0),
@@ -373,9 +389,11 @@ impl SSTableReader {
         self.index.entries.iter().map(|entry| u64::from(entry.1.size)).sum()
     }
 
-    /// Sets the file ID used as part of the block cache key.
-    pub fn set_file_id(&mut self, file_id: u64) {
+    /// Sets the file ID used as part of the block cache key and the file that
+    /// an unreadable block is reported in.
+    pub fn set_file(&mut self, file_id: u64, path: PathBuf) {
         self.file_id = file_id;
+        self.path = Some(path);
     }
 
     /// Marks the table as out of every current version: readers on an older
@@ -426,8 +444,7 @@ impl SSTableReader {
             let cache_key = BlockCacheKey { file_id: self.file_id, block_offset };
 
             let raw = self.get_or_cache_block(block_handle, &cache_key, cache)?;
-            let data_block = rkyv::access::<Archived<DataBlock>, rancor::Error>(raw.as_bytes())
-                .map_err(|e| anyhow::anyhow!("DataBlock validation failed: {}", e))?;
+            let data_block = self.access_block(raw.as_bytes())?;
 
             for entry in data_block.entries.iter() {
                 if entry.0.as_slice() == key {
@@ -444,10 +461,7 @@ impl SSTableReader {
                     let cache_key = BlockCacheKey { file_id: self.file_id, block_offset: u64::from(handle.offset) };
                     self.get_or_cache_block(handle, &cache_key, cache)
                 },
-                |raw| {
-                    rkyv::access::<Archived<DataBlock>, rancor::Error>(raw.as_bytes())
-                        .map_err(|e| anyhow::anyhow!("DataBlock validation failed: {}", e))
-                },
+                |raw| self.access_block(raw.as_bytes()),
                 |raw, value, ts| (cached_value_from_archived(raw, value), ts),
             );
         }
@@ -525,7 +539,7 @@ impl SSTableReader {
         let end = offset
             .checked_add(size)
             .filter(|&end| end <= self.data.len())
-            .ok_or_else(|| anyhow::anyhow!("Invalid data block offset/size"))?;
+            .ok_or_else(|| self.block_error("Invalid data block offset/size".to_string()))?;
 
         let block = match &self.data {
             SSTableData::Mapped(mmap) => {
@@ -633,11 +647,25 @@ impl SSTableReader {
         let end = offset
             .checked_add(size)
             .filter(|&end| end <= self.data.len())
-            .ok_or_else(|| anyhow::anyhow!("Invalid data block offset/size"))?;
+            .ok_or_else(|| self.block_error("Invalid data block offset/size".to_string()))?;
 
-        let block_slice = &self.data.as_slice()[offset..end];
-        rkyv::access::<Archived<DataBlock>, rancor::Error>(block_slice)
-            .map_err(|e| anyhow::anyhow!("DataBlock validation failed: {}", e))
+        self.access_block(&self.data.as_slice()[offset..end])
+    }
+
+    fn access_block<'b>(&self, bytes: &'b [u8]) -> Result<&'b Archived<DataBlock>> {
+        rkyv::access::<Archived<DataBlock>, rancor::Error>(bytes)
+            .map_err(|e| self.block_error(format!("DataBlock validation failed: {e}")))
+    }
+
+    /// The error of a data block unreadable for `reason`: [`DamagedData`] of
+    /// the table's file, if it has one.
+    fn block_error(&self, reason: String) -> anyhow::Error {
+        match &self.path {
+            Some(path) => {
+                DamagedData::store_file(path, format!("SSTable {} cannot be read ({reason})", self.file_id)).into()
+            }
+            None => anyhow::Error::msg(reason),
+        }
     }
 
     /// Iterates all versions whose user-key starts with `prefix`, without
@@ -1645,6 +1673,76 @@ mod tests {
         Ok(())
     }
 
+    // A block that cannot be read is damage of the table's file, on every
+    // way to the block; a table without a file has none to name, and a read
+    // that gives up for the disk finds no damage.
+    #[tokio::test]
+    async fn damaged_table_block_fails_reads_with_its_path() -> anyhow::Result<()> {
+        let mut builder = SSTableBuilder::new(1);
+        builder.add_inline(encode(b"k", 10), b"v".to_vec(), 0);
+        let intact = builder.finish()?;
+        let table = SSTableReader::open(intact.clone())?;
+        let block = &table.index.entries[0].1;
+        let (offset, size) = (u64::from(block.offset) as usize, u64::from(block.size) as usize);
+        let mut garbled = intact.clone();
+        garbled[offset..offset + size].fill(0xFF);
+
+        let cache = || StripedBlockCache::new(1024 * 1024, 0.1, 100);
+        // At the entry's own stamp and, through the fallback, at a later one.
+        let (exact, later) = (encode(b"k", 10), encode(b"k", 30));
+        let fails = |reader: &SSTableReader, reads: &[&[u8]]| {
+            let mut errors: Vec<anyhow::Error> = Vec::new();
+            for key in reads {
+                errors.push(reader.get(key).unwrap_err());
+                errors.push(reader.get_with_cache_and_ts(key, &cache()).map(drop).unwrap_err());
+            }
+            errors
+        };
+        let cases = [
+            (garbled, [exact.as_slice(), later.as_slice()], "DataBlock validation failed"),
+            (build_sstable_with_corrupt_block_handle()?, [b"key1".as_slice(), b"key1"], "Invalid data block offset/size"),
+        ];
+        for (bytes, keys, reason) in cases {
+            let mut reader = SSTableReader::open(bytes)?;
+            for err in fails(&reader, &keys) {
+                assert!(!err.is::<DamagedData>(), "{err:#}");
+                assert!(err.to_string().starts_with(reason), "{err:#}");
+            }
+            reader.set_file(7, "/data/sstable_000007.sst".into());
+            for err in fails(&reader, &keys) {
+                let damaged = err.downcast_ref::<DamagedData>().expect("DamagedData");
+                assert_eq!(damaged.path, PathBuf::from("/data/sstable_000007.sst"));
+                assert!(damaged.what.starts_with(&format!("SSTable 7 cannot be read ({reason}")), "{err:#}");
+            }
+        }
+
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("sstable_000007.sst");
+        std::fs::write(&path, &intact)?;
+        let mut mapped = SSTableReader::open_mmap(&path)?;
+        mapped.set_file(7, path);
+        let cold = cache();
+        let (read, _) = coop::inline_read(async { mapped.get_with_cache_and_ts(&exact, &cold) }).await;
+        let err = read.map(drop).unwrap_err();
+        assert!(!err.is::<DamagedData>(), "{err:#}");
+        assert!(err.to_string().starts_with("data block not cached"), "{err:#}");
+        Ok(())
+    }
+
+    // Seven bytes hold no footer offset, eight do.
+    #[test]
+    fn damaged_table_length_is_checked_loaded_and_mapped() -> anyhow::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let path = dir.path().join("table.sst");
+        for (len, reason) in [(0, "SSTable data too short"), (7, "SSTable data too short"), (8, "Invalid footer offset")] {
+            std::fs::write(&path, vec![0xFF; len])?;
+            for opened in [SSTableReader::open(vec![0xFF; len]), SSTableReader::open_mmap(&path)] {
+                assert_eq!(opened.map(drop).unwrap_err().to_string(), reason, "{len} bytes");
+            }
+        }
+        Ok(())
+    }
+
     fn spaced_key(n: usize) -> Vec<u8> {
         format!("k:{n:07}").into_bytes()
     }
@@ -1791,9 +1889,9 @@ mod tests {
     #[test]
     fn test_point_read_of_a_key_in_the_older_table_skips_the_newer_one() -> anyhow::Result<()> {
         let mut older = spaced_table(0, 2, 100_000, 10)?;
-        older.set_file_id(1);
+        older.set_file(1, "/data/sstable_000001.sst".into());
         let mut newer = spaced_table(1, 2, 100_000, 20)?;
-        newer.set_file_id(2);
+        newer.set_file(2, "/data/sstable_000002.sst".into());
         let cache = StripedBlockCache::new(64 * 1024 * 1024, 0.1, 100);
         let key = encode(&spaced_key(2_000), 30);
 
@@ -2044,9 +2142,9 @@ mod tests {
     #[ignore]
     fn test_point_read_through_a_newer_table_timing() -> anyhow::Result<()> {
         let mut older = spaced_table(0, 2, 100_000, 10)?;
-        older.set_file_id(1);
+        older.set_file(1, "/data/sstable_000001.sst".into());
         let mut newer = spaced_table(1, 2, 100_000, 20)?;
-        newer.set_file_id(2);
+        newer.set_file(2, "/data/sstable_000002.sst".into());
         let cache = StripedBlockCache::new(256 * 1024 * 1024, 0.1, 100);
         let keys: Vec<Vec<u8>> = (0..1000).map(|i| encode(&spaced_key(i * 200), 30)).collect();
 

@@ -10,7 +10,7 @@ use crate::engines::lsm::memtable::Value;
 use crate::engines::lsm::version::Version;
 use crate::storage::format::{self, CachedValue, VersionState};
 use crate::storage::sstable::SSTableReader;
-use crate::storage::vlog::VLogError;
+use crate::storage::vlog::{read_failure, VLogError};
 use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicUsize};
@@ -187,7 +187,7 @@ impl<'a> LsmReader<'a> {
             .vlog
             .get(&file_id)
             .ok_or(VLogError::UnknownGeneration { id: file_id })?;
-        Ok(vlog.read_async(offset, len).await?)
+        vlog.read_async(offset, len).await.map_err(|e| read_failure(vlog, offset, len, e))
     }
 
     /// Performs a point lookup with MVCC support.
@@ -607,7 +607,8 @@ impl RawScan<'_> {
             Stored::Value(bytes, expire_at) => (RawValue::Bytes(bytes), expire_at),
             Stored::Pointer { file_id, offset, len, expire_at } => {
                 let vlog = self.version.vlog.get(&file_id).ok_or(VLogError::UnknownGeneration { id: file_id })?;
-                (RawValue::Bytes(vlog.read(offset, len)?), expire_at)
+                let bytes = vlog.read(offset, len).map_err(|e| read_failure(vlog, offset, len, e))?;
+                (RawValue::Bytes(bytes), expire_at)
             }
             Stored::Null => (RawValue::Null, 0),
             Stored::Tombstone => (RawValue::Tombstone, 0),

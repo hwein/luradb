@@ -13,6 +13,10 @@
 //! through the generation map of the reader's own engine version.
 
 use crate::core::engine_runtime;
+use crate::storage::manifest::ManifestManager;
+use crate::storage::DamagedData;
+use anyhow::Context;
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -32,6 +36,8 @@ pub enum VLogError {
     Sealed { id: u32 },
     #[error("Unknown value log generation {id}")]
     UnknownGeneration { id: u32 },
+    #[error("cannot open the value log {}: {error}", .path.display())]
+    Open { path: PathBuf, error: std::io::Error },
 }
 
 /// Append-only Value Log — one generation.
@@ -62,7 +68,9 @@ const COLD_READ_LIMIT: usize = 64;
 static COLD_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(COLD_READ_LIMIT);
 
 impl VLog {
-    /// Opens or creates the canonical vLog, which is always generation 1.
+    /// Opens or creates the canonical vLog, which is always generation 1. A
+    /// start creates it only for a new store or after the Janitor deleted it,
+    /// see [`refuse_damaged_store`].
     pub async fn new(path: impl AsRef<Path>) -> Result<Self, VLogError> {
         Self::open(path, 1).await
     }
@@ -73,12 +81,15 @@ impl VLog {
     /// subsequent appends do not overwrite existing data.
     pub async fn open(path: impl AsRef<Path>, id: u32) -> Result<Self, VLogError> {
         let path = path.as_ref().to_path_buf();
-        let mut options = compio::fs::OpenOptions::new();
-        options.write(true).create(true).read(true);
-        let file = engine_runtime::open(path.clone(), options).await?;
-
-        let initial_size = file.metadata()?.len();
-        let reader = std::fs::File::open(&path)?;
+        let opened = async {
+            let mut options = compio::fs::OpenOptions::new();
+            options.write(true).create(true).read(true);
+            let file = engine_runtime::open(path.clone(), options).await?;
+            let initial_size = file.metadata()?.len();
+            Ok((file, initial_size, std::fs::File::open(&path)?))
+        };
+        let (file, initial_size, reader) =
+            opened.await.map_err(|error| VLogError::Open { path: path.clone(), error })?;
 
         Ok(Self {
             file: Arc::new(file),
@@ -147,6 +158,8 @@ impl VLog {
     /// generation's own descriptor. Blocks the calling thread until the
     /// bytes are there; see [`Self::read_async`].
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>, VLogError> {
+        #[cfg(test)]
+        crate::storage::test_fault::check_read(&self.path)?;
         let mut buf = vec![0u8; len];
         self.reader.read_exact_at(&mut buf, offset)?;
         Ok(buf)
@@ -156,6 +169,8 @@ impl VLog {
     /// thread: what the page cache holds is read in place, the rest on the
     /// blocking pool, by at most [`COLD_READ_LIMIT`] reads at a time.
     pub async fn read_async(self: &Arc<Self>, offset: u64, len: usize) -> Result<Vec<u8>, VLogError> {
+        #[cfg(test)]
+        crate::storage::test_fault::check_read(&self.path)?;
         let mut buf = vec![0u8; len];
         let cached = self.read_cached(&mut buf, offset);
         if cached == len {
@@ -220,8 +235,9 @@ pub fn generation_path(base: &Path, id: u32) -> PathBuf {
 }
 
 /// Ids of all generation files present next to `base`, ascending. Generation 1
-/// is always included — [`VLog::new`] creates the canonical file if missing.
-pub async fn discover_generations(base: &Path) -> Result<Vec<u32>, VLogError> {
+/// is always included: [`VLog::new`] creates the canonical file for a new
+/// store and anew after the Janitor deleted it.
+pub fn discover_generations(base: &Path) -> anyhow::Result<Vec<u32>> {
     let mut ids = vec![1u32];
     let dir = match base.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -231,12 +247,14 @@ pub async fn discover_generations(base: &Path) -> Result<Vec<u32>, VLogError> {
         Some(name) => format!("{name}."),
         None => return Ok(ids),
     };
+    let unlistable = || format!("cannot list the value log directory {}", dir.display());
     let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(ids), // no directory yet → only generation 1
+        // No directory yet: only generation 1.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ids),
+        entries => entries.with_context(unlistable)?,
     };
     for entry in entries {
-        let name = entry?.file_name();
+        let name = entry.with_context(unlistable)?.file_name();
         let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
             continue;
         };
@@ -248,6 +266,36 @@ pub async fn discover_generations(base: &Path) -> Result<Vec<u32>, VLogError> {
     }
     ids.sort_unstable();
     Ok(ids)
+}
+
+/// Fails with [`DamagedData`] if the store has SSTables but no manifest, or a
+/// manifest but neither its canonical value log nor a later generation. Call
+/// it before [`VLog::new`], which would create the missing file.
+pub fn refuse_damaged_store(vlog_path: &Path, manifest: &ManifestManager) -> anyhow::Result<()> {
+    if !manifest.exists()? {
+        return manifest.missing_beside_sstables()?.map_or(Ok(()), |damaged| Err(damaged.into()));
+    }
+    let there =
+        vlog_path.try_exists().with_context(|| format!("cannot open the value log {}", vlog_path.display()))?;
+    if there || discover_generations(vlog_path)?.len() > 1 {
+        return Ok(());
+    }
+    Err(DamagedData::store_file(vlog_path, "the value log is missing, but the store has a manifest").into())
+}
+
+/// The error of a failed read of `len` bytes at `offset`: [`DamagedData`] if
+/// they lie beyond the end of `vlog` or the device cannot read them.
+pub(crate) fn read_failure(vlog: &VLog, offset: u64, len: usize, error: VLogError) -> anyhow::Error {
+    let what = match &error {
+        VLogError::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            format!("a value of {len} bytes at offset {offset} lies beyond the end of the value log")
+        }
+        VLogError::Io(e) if e.raw_os_error() == Some(libc::EIO) => {
+            format!("the value of {len} bytes at offset {offset} cannot be read ({e})")
+        }
+        _ => return error.into(),
+    };
+    DamagedData::store_file(vlog.path(), what).into()
 }
 
 #[cfg(test)]
@@ -286,14 +334,123 @@ mod tests {
 
             // Only the canonical file → generation 1 alone.
             VLog::new(&base).await.unwrap();
-            assert_eq!(discover_generations(&base).await.unwrap(), vec![1]);
+            assert_eq!(discover_generations(&base).unwrap(), vec![1]);
 
             VLog::open(generation_path(&base, 2), 2).await.unwrap();
             // Neither an unrelated file nor a non-numeric suffix is a generation.
             VLog::new(dir.path().join("other.vlog")).await.unwrap();
             VLog::new(dir.path().join("luradb.vlog.tmp")).await.unwrap();
-            assert_eq!(discover_generations(&base).await.unwrap(), vec![1, 2]);
+            assert_eq!(discover_generations(&base).unwrap(), vec![1, 2]);
         })
+    }
+
+    // A directory that cannot be listed is an error; one that does not exist
+    // yet holds generation 1 alone.
+    #[test]
+    fn damaged_vlog_unlistable_directory_is_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let err = discover_generations(&file.join("vlog")).unwrap_err();
+        assert!(!err.is::<DamagedData>(), "{err:#}");
+        let text = format!("cannot list the value log directory {}", file.display());
+        assert!(format!("{err:#}").contains(&text), "{err:#}");
+        assert_eq!(discover_generations(&dir.path().join("absent").join("vlog")).unwrap(), [1]);
+    }
+
+    /// The damage [`refuse_damaged_store`] finds.
+    fn refused(vlog_path: &Path, manifest: &ManifestManager) -> DamagedData {
+        let err = refuse_damaged_store(vlog_path, manifest).unwrap_err();
+        err.downcast::<DamagedData>().expect("DamagedData")
+    }
+
+    // A manifest without a value log, and SSTables without a manifest, are
+    // refused before anything is created. A new store passes, and so does
+    // one whose first generation the Janitor deleted.
+    #[test]
+    fn damaged_vlog_lost_files_are_refused_before_the_value_log_is_created() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let (vlog, manifest) = (dir.path().join("vlog"), dir.path().join("MANIFEST"));
+        assert_eq!(manager.path(), manifest);
+        refuse_damaged_store(&vlog, &manager).unwrap();
+        let absent = dir.path().join("absent");
+        refuse_damaged_store(&absent.join("vlog"), &ManifestManager::new(&absent)).unwrap();
+
+        let saved = crate::storage::manifest::Manifest { version: 1, ..Default::default() };
+        engine_runtime::block_on(manager.save(&saved)).unwrap();
+        let damaged = refused(&vlog, &manager);
+        assert_eq!(damaged.path, vlog);
+        let text = damaged.to_string();
+        assert!(text.contains("the value log is missing, but the store has a manifest"), "{text}");
+        assert!(text.ends_with(&format!("; {}", crate::storage::STORE_FILE_REMEDY)), "{text}");
+        assert!(!vlog.exists());
+
+        let second = generation_path(&vlog, 2);
+        std::fs::write(&second, b"").unwrap();
+        refuse_damaged_store(&vlog, &manager).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        std::fs::write(&vlog, b"").unwrap();
+        refuse_damaged_store(&vlog, &manager).unwrap();
+
+        std::fs::remove_file(&vlog).unwrap();
+        let aside = dir.path().join("aside");
+        std::fs::rename(&manifest, &aside).unwrap();
+        std::fs::write(dir.path().join("sstable_000001.sst"), b"x").unwrap();
+        assert_eq!(refused(&vlog, &manager).path, manifest);
+        assert!(!vlog.exists());
+        std::fs::rename(&aside, &manifest).unwrap();
+        assert_eq!(refused(&vlog, &manager).path, vlog);
+    }
+
+    // What the operating system refuses is an error that names the file, not
+    // damage.
+    #[test]
+    fn damaged_vlog_unreachable_files_are_an_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let saved = crate::storage::manifest::Manifest { version: 1, ..Default::default() };
+        engine_runtime::block_on(manager.save(&saved)).unwrap();
+
+        let below_a_file = file.join("vlog");
+        for (manager, what) in [
+            (ManifestManager::new(&file), "cannot read the manifest".to_string()),
+            (manager, format!("cannot open the value log {}", below_a_file.display())),
+        ] {
+            let err = refuse_damaged_store(&below_a_file, &manager).unwrap_err();
+            assert!(!err.is::<DamagedData>(), "{err:#}");
+            assert!(format!("{err:#}").contains(&what), "{err:#}");
+        }
+
+        let err = engine_runtime::block_on(VLog::new(dir.path())).err().expect("a directory is no value log");
+        assert!(err.to_string().starts_with(&format!("cannot open the value log {}: ", dir.path().display())), "{err}");
+    }
+
+    // A value beyond the end and a device error are damage of the value log;
+    // any other failure stays what it is.
+    #[test]
+    fn damaged_vlog_read_failures_tell_damage_from_other_errors() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("vlog");
+        let vlog = engine_runtime::block_on(VLog::new(&path)).unwrap();
+        let text = |error: VLogError| {
+            let failure = read_failure(&vlog, 7, 5, error);
+            let damaged = failure.downcast_ref::<DamagedData>().map(|damaged| damaged.path.clone());
+            (damaged, failure.to_string())
+        };
+        let (damaged, beyond) = text(vlog.read(7, 5).unwrap_err());
+        assert_eq!(damaged.as_deref(), Some(path.as_path()));
+        assert!(beyond.contains("a value of 5 bytes at offset 7 lies beyond the end of the value log"), "{beyond}");
+        let os_error = |errno| VLogError::Io(std::io::Error::from_raw_os_error(errno));
+        let (damaged, unreadable) = text(os_error(libc::EIO));
+        assert_eq!(damaged.as_deref(), Some(path.as_path()));
+        assert!(unreadable.contains("the value of 5 bytes at offset 7 cannot be read (Input/output error"), "{unreadable}");
+        for other in [os_error(libc::ENOMEM), VLogError::UnknownGeneration { id: 7 }] {
+            let expected = other.to_string();
+            assert_eq!(text(other), (None, expected));
+        }
     }
 
     // Reads are positional on the generation's own

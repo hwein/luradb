@@ -2691,6 +2691,29 @@ mod tests {
         })
     }
 
+    // An entry whose value lies beyond the end of the value log stops the
+    // recovery as damage of that file.
+    #[test]
+    fn damaged_table_catalog_value_beyond_the_value_log_stops_the_recover() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, catalog, dir) = make_catalog().await;
+            let mut columns = vec![pk_int("id")];
+            columns.extend((0..40).map(|n| ColumnInput::new(&format!("column_with_a_long_name_{n:02}"), ColumnType::Text)));
+            catalog.create_table(&domains, "default", table("wide", columns)).await.unwrap();
+            let default = domains.require_active("default").unwrap();
+            let entry = engine.get(&cat_key(&default.system_prefix, "wide")).await.unwrap().unwrap();
+            assert!(entry.len() > 1024, "{} bytes", entry.len());
+            engine.flush_all_memtables().await.unwrap();
+            let vlog_path = dir.path().join("vlog.log");
+            std::fs::OpenOptions::new().write(true).open(&vlog_path).unwrap().set_len(0).unwrap();
+
+            let err = try_recover(&engine, &domains).await.err().expect("the recovery must stop");
+            let damaged = err.downcast_ref::<DamagedData>().expect("DamagedData");
+            assert_eq!(damaged.path, vlog_path);
+            assert!(damaged.what.contains("lies beyond the end of the value log"), "{err:#}");
+        })
+    }
+
     // 30. Two columns normalizing to the same name -> InvalidSchema("duplicate
     //     column ..."), before any other column check runs.
     #[test]

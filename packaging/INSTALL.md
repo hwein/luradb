@@ -100,6 +100,7 @@ sudo systemctl start luradb
 - It needs free disk space for a second copy of the data next to the first: the new layout is built in a `migrate_<timestamp>/` directory inside each data directory and only then moved into place. The old layout is removed once the move has finished.
 - Leave `shards = 0` in `[multicore]`, or set it to the new count; any other explicit value refuses the start.
 - If the tool stops while it moves the new layout into place, the service refuses to start with "shard migration incomplete — rerun the migration tool"; running the same command again finishes the change. A tool stopped earlier leaves the old layout untouched.
+- --migrate-shards also opens the stores of a disabled engine that holds data. A missing or damaged file of any store ends the tool with exit code 5 before it moves anything, see "Data the start cannot use"; put the file back, turning the engine off does not help here.
 - Backups are not affected: an archive restores into any shard count. Write-ahead-log positions (`lsn_cut` in a backup manifest) go on across the change.
 
 ## Enabling HTTPS (quickstart)
@@ -186,7 +187,7 @@ The unit allows three starts within five minutes, manual ones included; after th
 
 ## Data the start cannot use
 
-A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Before it stops, the start has only moved the write-ahead logs into the data files, as every start does.
+A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Before it stops, the start has at most moved write-ahead logs into the data files, as every start does, and created the files of new stores.
 
 A relational catalog entry (the description of a table or view, or the counter a domain takes its table and index ids from) that cannot be read stops the whole server, also when only one domain is affected or a newer LuraDB version wrote the entry. The rows of the table stay on disk. There are two ways out. The unit allows three starts within five minutes, failed ones included: if systemd refuses one, run `sudo systemctl reset-failed luradb` and start again.
 
@@ -209,6 +210,16 @@ A relational catalog entry (the description of a table or view, or the counter a
 9. Put the backup schedules back and restart the service. Delete the old data files once you have checked the restored data.
 
 Users, API keys and permissions come along only with `include_auth`, set both for the backup and for the restore; it is off by default. The admins in `[auth]` come from the config.
+
+When the message names a manifest, a value log or an SSTable file, a store has lost that file or the file is damaged. A file the operating system refuses for another reason, such as missing permissions, ends the start with exit code 1 and its path instead.
+
+- Bring the file back first: if it was moved or left out of a copy, put it back; if its disk is not mounted, mount it. Then run `sudo systemctl start luradb`; the start takes over the write-ahead logs as after a crash.
+- The path says which store it is: under `system_dir` of `[storage]` the system store (users, API keys, permissions and the shard count; a restore brings users and permissions back only with `include_auth`), under the other paths of `[storage]` the key-value engine, under the paths of `[json]` or `[rel]` that engine.
+- For a file of `[json]` or `[rel]`, `[json] enabled = false` or `[rel] enabled = false` starts the server without that engine, as in (a) and with the same warnings about schedules and backups; to get the data back, follow (b). For the JSON engine, swap documents and relational data, and `[json]` and `[rel]`, in both.
+- For a file of the system store or the key-value engine there is no start without that store, so (a) and step 1 of (b) do not apply: follow (b) from step 2 with the newest backup from before the damage. What was written since that backup is lost.
+- backup.dir lies in the data directory by default: `luradb_backups` under `/var/lib/luradb`. If you move the data directory away, the backups go with it; let `dir` under `[backup]` point to where they are.
+- Without a backup, the data of that store cannot be brought back: what remains is to leave its engine off, or to start on a new data directory without that data.
+- Never delete the manifest and the SSTable files of a store to force a start: a store directory without both counts as new, and the server starts with that store empty and without a message.
 
 ## Backup and restore
 

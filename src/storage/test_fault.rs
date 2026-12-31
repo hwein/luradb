@@ -1,8 +1,8 @@
 //! Directories in which file creation fails, as in a read-only directory but
 //! for any user, root included, single files whose creation fails, files,
-//! directories and files in a directory whose sync fails, writes that fail
-//! with a given error, and the stops failed syncs and writes caused: tests
-//! share the process.
+//! directories and files in a directory whose sync fails, writes and reads
+//! that fail with a given error, and the stops failed syncs and writes
+//! caused: tests share the process.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -102,17 +102,32 @@ pub(crate) fn fail_next_writes(path: &Path, errno: i32, count: u32) {
 
 pub(crate) fn check_write(path: &Path) -> io::Result<()> {
     let mut writes = failing_writes().lock().unwrap();
-    for key in [Some(path), path.parent()].into_iter().flatten() {
-        if let Some((errno, left)) = writes.get_mut(key) {
-            let (errno, done) = (*errno, *left <= 1);
-            *left = left.saturating_sub(1);
-            if done {
-                writes.remove(key);
-            }
-            return Err(io::Error::from_raw_os_error(errno));
-        }
+    [Some(path), path.parent()].into_iter().flatten().try_for_each(|key| fail_if_due(&mut writes, key))
+}
+
+fn failing_reads() -> &'static Mutex<HashMap<PathBuf, (i32, u32)>> {
+    static READS: OnceLock<Mutex<HashMap<PathBuf, (i32, u32)>>> = OnceLock::new();
+    READS.get_or_init(Default::default)
+}
+
+/// The next `count` reads of the file `path` fail with the OS error `errno`.
+pub(crate) fn fail_next_reads(path: &Path, errno: i32, count: u32) {
+    failing_reads().lock().unwrap().insert(path.to_path_buf(), (errno, count));
+}
+
+pub(crate) fn check_read(path: &Path) -> io::Result<()> {
+    fail_if_due(&mut failing_reads().lock().unwrap(), path)
+}
+
+/// Fails while `failing` holds a count for `key`, and counts it down.
+fn fail_if_due(failing: &mut HashMap<PathBuf, (i32, u32)>, key: &Path) -> io::Result<()> {
+    let Some((errno, left)) = failing.get_mut(key) else { return Ok(()) };
+    let (errno, done) = (*errno, *left <= 1);
+    *left = left.saturating_sub(1);
+    if done {
+        failing.remove(key);
     }
-    Ok(())
+    Err(io::Error::from_raw_os_error(errno))
 }
 
 fn stops() -> &'static Mutex<Vec<PathBuf>> {

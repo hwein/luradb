@@ -100,7 +100,7 @@ async fn legacy_files(config: &LuraConfig) -> anyhow::Result<Vec<(PathBuf, PathB
     for (vlog, sstables) in roots {
         let vlog = Path::new(vlog);
         files.push(vlog.to_path_buf());
-        for id in discover_generations(vlog).await? {
+        for id in discover_generations(vlog)? {
             files.push(generation_path(vlog, id));
         }
         let sstables = Path::new(sstables);

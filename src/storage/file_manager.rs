@@ -24,7 +24,7 @@ pub struct FileManager {
 }
 
 /// Parses an SSTable file name `sstable_NNNNNN.sst` into its numeric ID.
-fn parse_sstable_id(file_name: &str) -> Option<u64> {
+pub(crate) fn parse_sstable_id(file_name: &str) -> Option<u64> {
     file_name.strip_prefix("sstable_")?.strip_suffix(".sst")?.parse().ok()
 }
 
@@ -149,6 +149,8 @@ impl FileManager {
     pub async fn read_sstable(&self, file_id: u64) -> Result<Vec<u8>> {
         let path = self.file_path(file_id);
         let context = format!("Failed to read SSTable file: {:?}", path);
+        #[cfg(test)]
+        crate::storage::test_fault::check_read(&path).context(context.clone())?;
         let data = spawn_io(async move { compio::fs::read(path).await }).await.context(context)?;
         Ok(data)
     }

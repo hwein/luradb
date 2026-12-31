@@ -10,7 +10,7 @@ use crate::core::wal::{WalEntry, WriteAheadLog};
 use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine, Recovery};
 use crate::storage::file_manager::FileManager;
 use crate::storage::manifest::ManifestManager;
-use crate::storage::vlog::VLog;
+use crate::storage::vlog::{refuse_damaged_store, VLog};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,9 +64,10 @@ pub(crate) async fn open_instance(
     if !vlog_dir.as_os_str().is_empty() {
         std::fs::create_dir_all(vlog_dir).with_context(|| format!("create {}", vlog_dir.display()))?;
     }
-    let vlog = Arc::new(VLog::new(&vlog_path).await?);
     let file_manager = Arc::new(FileManager::new(&sstable_dir).await?);
     let manifest_manager = Arc::new(ManifestManager::new(&sstable_dir));
+    refuse_damaged_store(&vlog_path, &manifest_manager)?;
+    let vlog = Arc::new(VLog::new(&vlog_path).await?);
     let options = LsmEngineOptions { recovery: Recovery::External, shard: shard as u16, ..options };
     LsmStorageEngine::new(wal, files.wal.clone(), vlog, vlog_path, file_manager, manifest_manager, options).await
 }

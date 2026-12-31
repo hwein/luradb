@@ -38,7 +38,7 @@ use crate::storage::file_manager::FileManager;
 use crate::storage::format::DataBlockValue;
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata};
 use crate::storage::sstable::{SSTableBuilder, SSTableReader};
-use crate::storage::vlog::{generation_path, VLog};
+use crate::storage::vlog::{generation_path, read_failure, VLog};
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -499,7 +499,8 @@ impl Janitor {
                         continue;
                     }
                 };
-                let reader = SSTableReader::open(data)?;
+                let mut reader = SSTableReader::open(data)?;
+                reader.set_file(meta.file_id, self.file_manager.file_path(meta.file_id));
                 Self::collect_table_pointers(&reader, &mut live)?;
             }
         }
@@ -539,8 +540,10 @@ impl Janitor {
                 anyhow::anyhow!("live pointer references unknown vLog generation {file_id}")
             })?;
             // On the blocking pool: the values a GC copies are mostly cold.
-            let (source, offset, len) = (Arc::clone(source), *old_offset, *len as usize);
-            let value = tokio::task::spawn_blocking(move || source.read(offset, len)).await??;
+            let (vlog, offset, len) = (Arc::clone(source), *old_offset, *len as usize);
+            let value = tokio::task::spawn_blocking(move || vlog.read(offset, len))
+                .await?
+                .map_err(|e| read_failure(source, offset, len, e))?;
             let new_offset = target.append(&value).await?;
             remap.insert((*file_id, *old_offset), new_offset);
         }
@@ -596,7 +599,8 @@ impl Janitor {
         new_id: u32,
     ) -> Result<SSTableMetadata> {
         let data = self.file_manager.read_sstable(meta.file_id).await?;
-        let reader = SSTableReader::open(data)?;
+        let mut reader = SSTableReader::open(data)?;
+        reader.set_file(meta.file_id, self.file_manager.file_path(meta.file_id));
 
         let mut builder = SSTableBuilder::new(reader.iter().count());
         let mut smallest_key: Option<Vec<u8>> = None;

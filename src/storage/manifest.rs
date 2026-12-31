@@ -5,7 +5,10 @@
 
 use crate::core::engine_runtime::spawn_io;
 use crate::engines::lsm::key::{InternalKey, Timestamp};
+use crate::storage::file_manager::parse_sstable_id;
+use crate::storage::DamagedData;
 use serde::{Serialize, Deserialize};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use anyhow::{Result, Context};
@@ -182,26 +185,63 @@ impl ManifestManager {
         self.manifest_path.parent().unwrap_or(Path::new(""))
     }
 
-    /// Loads the manifest from disk.
-    ///
-    /// Returns a new empty manifest if the file doesn't exist. Seeds the
-    /// stale-save guard from the loaded version either way.
-    pub async fn load(&self) -> Result<Manifest> {
-        let manifest = if !self.manifest_path.exists() {
-            Manifest::new()
-        } else {
-            let path = self.manifest_path.clone();
-            let data = spawn_io(async move { compio::fs::read(path).await })
-                .await
-                .context("Failed to read manifest")?;
+    /// The manifest file.
+    pub fn path(&self) -> &Path {
+        &self.manifest_path
+    }
 
-            serde_json::from_slice(&data)
-                .context("Failed to deserialize manifest")?
+    /// Whether the manifest file is there; fails if the operating system
+    /// does not tell.
+    pub fn exists(&self) -> Result<bool> {
+        self.manifest_path.try_exists().with_context(|| self.unreadable())
+    }
+
+    /// The damage of a store whose manifest is gone while its SSTables are
+    /// there; `None` with a manifest and for a new store.
+    pub fn missing_beside_sstables(&self) -> Result<Option<DamagedData>> {
+        if self.exists()? {
+            return Ok(None);
+        }
+        let listed = std::fs::read_dir(self.dir());
+        #[cfg(test)]
+        let listed = crate::storage::test_fault::check_read(self.dir()).and(listed);
+        let entries = match listed {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            entries => entries.with_context(|| self.unreadable())?,
         };
+        for entry in entries {
+            let name = entry.with_context(|| self.unreadable())?.file_name();
+            if name.to_str().and_then(parse_sstable_id).is_some() {
+                let what = "the manifest is missing, but its directory holds SSTable files";
+                return Ok(Some(DamagedData::store_file(&self.manifest_path, what)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn unreadable(&self) -> String {
+        format!("cannot read the manifest {}", self.manifest_path.display())
+    }
+
+    /// Loads the manifest from disk and seeds the stale-save guard from its
+    /// version. `None` is a new store: no manifest and no SSTables. Fails
+    /// with [`DamagedData`] if the manifest is missing beside SSTables or its
+    /// content is none.
+    pub async fn load(&self) -> Result<Option<Manifest>> {
+        let path = self.manifest_path.clone();
+        let data = match spawn_io(async move { compio::fs::read(path).await }).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return self.missing_beside_sstables()?.map_or(Ok(None), |damaged| Err(damaged.into()));
+            }
+            data => data.with_context(|| self.unreadable())?,
+        };
+        let manifest: Manifest = serde_json::from_slice(&data).map_err(|e| {
+            DamagedData::store_file(&self.manifest_path, format!("the manifest cannot be read ({e})"))
+        })?;
 
         *self.last_saved_version.lock().await = manifest.version;
 
-        Ok(manifest)
+        Ok(Some(manifest))
     }
 
     /// Saves the manifest to disk atomically.
@@ -385,7 +425,7 @@ mod tests {
             manager.save(&manifest).await?;
 
             // Load it back
-            let loaded = manager.load().await?;
+            let loaded = manager.load().await?.unwrap();
 
             assert_eq!(loaded.total_sstables(), 1);
             assert_eq!(loaded.get_level(1)[0].file_id, 42);
@@ -424,7 +464,7 @@ mod tests {
             manager.save(&newer).await?;
             manager.save(&stale).await?;
 
-            let on_disk = ManifestManager::new(temp_dir.path()).load().await?;
+            let on_disk = ManifestManager::new(temp_dir.path()).load().await?.unwrap();
             assert_eq!(on_disk.version, newer.version);
             assert_eq!(on_disk.total_sstables(), 2, "the stale save must not have overwritten file 2");
 
@@ -446,7 +486,7 @@ mod tests {
             manager.save(&manifest).await?;
 
             let reopened = ManifestManager::new(temp_dir.path());
-            let loaded = reopened.load().await?;
+            let loaded = reopened.load().await?.unwrap();
             assert_eq!(loaded.version, 1);
 
             // Same version as what's already on disk, but different content --
@@ -455,7 +495,7 @@ mod tests {
             let stale = Manifest { levels: vec![vec![meta(99)]], version: 1, flushed_lsn: 0 };
             reopened.save(&stale).await?;
 
-            let on_disk = ManifestManager::new(temp_dir.path()).load().await?;
+            let on_disk = ManifestManager::new(temp_dir.path()).load().await?.unwrap();
             assert_eq!(on_disk.total_sstables(), 1, "the stale post-reopen save must be a no-op");
             assert_eq!(on_disk.get_level(0)[0].file_id, 1);
 
@@ -483,7 +523,7 @@ mod tests {
             manager.save(&newer).await
         })?;
 
-        let on_disk = crate::core::engine_runtime::block_on(ManifestManager::new(temp_dir.path()).load())?;
+        let on_disk = crate::core::engine_runtime::block_on(ManifestManager::new(temp_dir.path()).load())?.unwrap();
         assert_eq!(on_disk.version, newer.version);
         assert_eq!(on_disk.total_sstables(), 2);
         Ok(())
@@ -511,7 +551,7 @@ mod tests {
             manager.save(&stale).await
         })?;
 
-        let on_disk = crate::core::engine_runtime::block_on(ManifestManager::new(temp_dir.path()).load())?;
+        let on_disk = crate::core::engine_runtime::block_on(ManifestManager::new(temp_dir.path()).load())?.unwrap();
         assert_eq!(on_disk.version, newer.version);
         assert_eq!(on_disk.total_sstables(), 2, "the stale save must have been skipped");
         Ok(())
@@ -535,9 +575,74 @@ mod tests {
             crate::storage::test_fault::allow_syncs_of(&temp_path);
             assert!(saved.is_err());
             assert!(!temp_path.exists());
-            assert_eq!(ManifestManager::new(temp_dir.path()).load().await?.total_sstables(), 1);
+            assert_eq!(ManifestManager::new(temp_dir.path()).load().await?.unwrap().total_sstables(), 1);
             Ok(())
         })
+    }
+
+    /// What [`ManifestManager::load`] finds in `dir`.
+    fn load_from(dir: &Path) -> Result<Option<Manifest>> {
+        crate::core::engine_runtime::block_on(ManifestManager::new(dir).load())
+    }
+
+    // SSTables without the manifest beside them are damage; a temporary file
+    // of an unfinished write is none, and its directory a new store.
+    #[test]
+    fn damaged_manifest_missing_beside_sstables_stops_the_load() {
+        let dir = TempDir::new().unwrap();
+        let temporary = dir.path().join("sstable_000003.sst.tmp");
+        std::fs::write(&temporary, b"x").unwrap();
+        assert!(load_from(dir.path()).unwrap().is_none());
+
+        std::fs::rename(&temporary, dir.path().join("sstable_000003.sst")).unwrap();
+        let err = load_from(dir.path()).unwrap_err();
+        let damaged = err.downcast_ref::<DamagedData>().expect("DamagedData");
+        assert_eq!(damaged.path, dir.path().join("MANIFEST"));
+        let text = damaged.to_string();
+        let what = "the manifest is missing, but its directory holds SSTable files";
+        assert!(text.contains(what), "{text}");
+        assert!(text.ends_with(&format!("; {}", crate::storage::STORE_FILE_REMEDY)), "{text}");
+    }
+
+    #[test]
+    fn damaged_manifest_unparseable_stops_the_load() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("MANIFEST");
+        std::fs::write(&path, b"not json").unwrap();
+        let err = load_from(dir.path()).unwrap_err();
+        assert_eq!(err.downcast_ref::<DamagedData>().expect("DamagedData").path, path);
+        assert!(err.to_string().contains("the manifest cannot be read (expected"), "{err}");
+    }
+
+    // A path the operating system does not resolve is neither damage nor a
+    // new store; a directory that does not exist yet is a new one.
+    #[test]
+    fn damaged_manifest_unreachable_is_an_error_not_a_new_store() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let manager = ManifestManager::new(&file);
+        let failures = [
+            load_from(&file).map(drop).unwrap_err(),
+            manager.exists().map(drop).unwrap_err(),
+            manager.missing_beside_sstables().map(drop).unwrap_err(),
+        ];
+        for err in failures {
+            assert!(!err.is::<DamagedData>(), "{err:#}");
+            let text = format!("cannot read the manifest {}", file.join("MANIFEST").display());
+            assert!(format!("{err:#}").contains(&text), "{err:#}");
+        }
+
+        crate::storage::test_fault::fail_next_reads(dir.path(), libc::EACCES, 1);
+        let unlistable = load_from(dir.path()).unwrap_err();
+        std::fs::create_dir(dir.path().join("MANIFEST")).unwrap();
+        let directory = load_from(dir.path()).unwrap_err();
+        for err in [unlistable, directory] {
+            assert!(!err.is::<DamagedData>(), "{err:#}");
+            let text = format!("cannot read the manifest {}", dir.path().join("MANIFEST").display());
+            assert!(format!("{err:#}").contains(&text), "{err:#}");
+        }
+        assert!(load_from(&dir.path().join("absent")).unwrap().is_none());
     }
 
     // Normal path: sequential, non-racing saves each carry a higher version
@@ -555,7 +660,7 @@ mod tests {
             manifest.add_sstable(meta(2)); // version 2
             manager.save(&manifest).await?;
 
-            let on_disk = manager.load().await?;
+            let on_disk = manager.load().await?.unwrap();
             assert_eq!(on_disk.version, 2);
             assert_eq!(on_disk.total_sstables(), 2);
 

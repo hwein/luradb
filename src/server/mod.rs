@@ -3315,6 +3315,130 @@ mod tests {
         });
     }
 
+    /// Moves `path` out of the way; the returned path is where it waits.
+    fn set_aside(path: &Path) -> PathBuf {
+        let aside = path.with_extension("aside");
+        std::fs::rename(path, &aside).unwrap();
+        aside
+    }
+
+    fn holds_an_sstable(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().any(|entry| entry.unwrap().path().extension().is_some_and(|ext| ext == "sst"))
+    }
+
+    /// Fails unless the start on `cfg` stops with exit code 5 over `path`,
+    /// for `what`.
+    fn assert_stops_over(cfg: LuraConfig, dir: &Path, path: &Path, what: &str) {
+        let err = halted_start(cfg, dir);
+        assert_eq!(exit_code(&err), 5, "{err:#}");
+        let expected = format!("unusable data in {}: {what}; {}", path.display(), crate::storage::STORE_FILE_REMEDY);
+        assert!(format!("{err:#}").contains(&expected), "{err:#}");
+    }
+
+    const LOST_MANIFEST: &str = "the manifest is missing, but its directory holds SSTable files";
+    const LOST_VALUE_LOG: &str = "the value log is missing, but the store has a manifest";
+
+    // A first start leaves every store with a manifest, before any flush,
+    // and the next one starts on them.
+    #[test]
+    fn damaged_store_a_new_data_directory_starts_with_a_manifest_per_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || {
+            let mut cfg = one_shard_config(dir.path(), true);
+            cfg.json.enabled = true;
+            cfg
+        };
+        serve_on(config(), dir.path(), |_| async {
+            for store in ["sys/sstables", "sstables/shard_0", "json_sstables/shard_0", "rel_sstables/shard_0"] {
+                assert!(dir.path().join(store).join("MANIFEST").is_file(), "{store}");
+            }
+        });
+        serve_on(config(), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &get("/health")).await.0, 200);
+        });
+    }
+
+    // Without the manifest and the value log of the relational store the
+    // start stops, also with only one of them back, and creates neither;
+    // without that engine it runs, and with both files back the table is
+    // whole.
+    #[test]
+    fn damaged_store_a_lost_manifest_stops_the_start_until_it_is_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |rel: bool| one_shard_config(dir.path(), rel);
+        serve_on(config(true), dir.path(), fill_table_and_key);
+        let store = dir.path().join("rel_sstables/shard_0");
+        assert!(holds_an_sstable(&store));
+        let (manifest, vlog) = (store.join("MANIFEST"), dir.path().join("shard_0/rel.vlog"));
+        let (manifest_aside, vlog_aside) = (set_aside(&manifest), set_aside(&vlog));
+
+        assert_stops_over(config(true), dir.path(), &manifest, LOST_MANIFEST);
+        assert!(!vlog.exists());
+        std::fs::rename(&manifest_aside, &manifest).unwrap();
+        assert_stops_over(config(true), dir.path(), &vlog, LOST_VALUE_LOG);
+        assert!(!vlog.exists());
+
+        serve_on(config(false), dir.path(), |addr| async move {
+            let key = request(addr, &get("/store-api/kv/default/keys/k")).await;
+            assert_eq!(key, (200, "clé".as_bytes().to_vec()));
+        });
+        std::fs::rename(&vlog_aside, &vlog).unwrap();
+        serve_on(config(true), dir.path(), assert_table_has_three_rows);
+    }
+
+    #[test]
+    fn damaged_store_a_lost_system_manifest_stops_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        serve_on(config(), dir.path(), |_| async {});
+        let store = dir.path().join("sys/sstables");
+        assert!(holds_an_sstable(&store));
+        for (path, what) in [(store.join("MANIFEST"), LOST_MANIFEST), (dir.path().join("sys/vlog"), LOST_VALUE_LOG)] {
+            let aside = set_aside(&path);
+            assert_stops_over(config(), dir.path(), &path, what);
+            assert!(!path.exists(), "{}", path.display());
+            std::fs::rename(&aside, &path).unwrap();
+        }
+        serve_on(config(), dir.path(), |_| async {});
+    }
+
+    #[test]
+    fn damaged_store_a_lost_value_log_stops_the_start_until_it_is_back() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        let big = "clé".repeat(400);
+        let put = with_body("PUT", "/store-api/kv/default/keys/big", &big);
+        serve_on(config(), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &put).await.0, 200);
+        });
+        let vlog = dir.path().join("shard_0/luradb.vlog");
+        let aside = set_aside(&vlog);
+        assert_stops_over(config(), dir.path(), &vlog, LOST_VALUE_LOG);
+        assert!(!vlog.exists());
+
+        std::fs::rename(&aside, &vlog).unwrap();
+        serve_on(config(), dir.path(), |addr| async move {
+            let read = request(addr, &get("/store-api/kv/default/keys/big")).await;
+            assert_eq!(read, (200, big.into_bytes()));
+        });
+    }
+
+    // The migration opens the stores of a disabled engine too, and stops
+    // over a damaged one before it moves anything.
+    #[test]
+    fn damaged_store_migration_stops_on_a_lost_manifest() {
+        let dir = tempfile::TempDir::new().unwrap();
+        serve_on(one_shard_config(dir.path(), true), dir.path(), fill_table_and_key);
+        let manifest = dir.path().join("rel_sstables/shard_0/MANIFEST");
+        set_aside(&manifest);
+        let err = migrate_shards(&one_shard_config(dir.path(), false), 2).unwrap_err();
+        assert_eq!(exit_code(&err), 5, "{err:#}");
+        assert!(format!("{err:#}").contains(&format!("unusable data in {}: {LOST_MANIFEST}", manifest.display())), "{err:#}");
+        for store in ["rel_sstables", "sstables"] {
+            assert!(!dir.path().join(store).join("shard_1").exists(), "{store}");
+        }
+    }
+
     // Shard 1 leaves its pings unanswered: /health answers 503 once the
     // ping times out, with the full report naming shard 1.
     #[test]

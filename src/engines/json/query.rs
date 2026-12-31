@@ -169,7 +169,7 @@ impl JsonEngine {
     }
 
     /// Lists documents of a domain without filters or index requirements,
-    /// in natural LSM key order.
+    /// in natural LSM key order. Keys, documents and `total` are of one state.
     pub async fn list_documents(
         &self,
         domain: &str,
@@ -177,10 +177,12 @@ impl JsonEngine {
     ) -> Result<DocumentListResult, JsonStoreError> {
         let start = std::time::Instant::now();
         let dom = self.domains.require_active(domain)?;
+        let snapshot_guard = self.engine.settled_snapshot().await;
+        let snapshot = snapshot_guard.snapshot();
         let limit = options.limit.min(MAX_LIMIT);
         let lsm_keys = self
             .engine
-            .scan_keys(&doc_scan_prefix(&dom.system_prefix))
+            .scan_keys_with_snapshot(&doc_scan_prefix(&dom.system_prefix), snapshot)
             .await?;
         let mut coop = YieldEvery::new(KEY_YIELD_INTERVAL);
         let mut all_keys: Vec<String> = Vec::with_capacity(lsm_keys.len());
@@ -196,12 +198,19 @@ impl JsonEngine {
             .skip(options.offset as usize)
             .take(limit as usize)
             .collect();
+        #[cfg(test)]
+        {
+            let hook = self.list_parked.lock().take();
+            if let Some(hook) = hook {
+                hook.pause().await;
+            }
+        }
         let mut documents = Vec::new();
         if !options.keys_only {
             let mut coop = YieldEvery::new(DOC_YIELD_INTERVAL);
             for key in &keys {
                 coop.tick().await;
-                if let Some(stored) = self.read_stored(&dom, key).await? {
+                if let Some(stored) = self.read_stored_with_snapshot(&dom, key, snapshot).await? {
                     documents.push(Document {
                         key: key.clone(),
                         domain: dom.name.clone(),
@@ -783,6 +792,80 @@ mod tests {
                 .unwrap();
             assert_eq!(result.keys.len(), 4);
             assert!(result.documents.is_empty());
+        })
+    }
+
+    /// Key, `n` and version of each document.
+    fn states(documents: &[Document]) -> Vec<(&str, i64, u64)> {
+        documents.iter().map(|d| (d.key.as_str(), d.content["n"].as_i64().unwrap(), d.version)).collect()
+    }
+
+    // Writes between the key scan of a listing and its document reads do not
+    // show: keys, documents and total are of one state. The next listing
+    // shows them.
+    #[test]
+    fn json_list_snapshot_pairs_keys_and_documents_under_concurrent_writes() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            for key in ["d1", "d2", "d3"] {
+                json.put_document("default", key, json!({"n": 1})).await.unwrap();
+            }
+            let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
+            *json.list_parked.lock() = Some(Arc::clone(&hook));
+            let mut list = compio::runtime::spawn({
+                let json = Arc::clone(&json);
+                async move { json.list_documents("default", ListOptions::default()).await }
+            });
+            hook.reached_by(&mut list).await;
+            let registered = json.engine().snapshot_registry().active_count();
+            assert!(json.delete_document("default", "d2").await.unwrap());
+            json.put_document("default", "d3", json!({"n": 2})).await.unwrap();
+            json.put_document("default", "d4", json!({"n": 1})).await.unwrap();
+            hook.release.notify_one();
+
+            let listed = list.await.unwrap().unwrap();
+            assert_eq!(listed.keys, ["d1", "d2", "d3"]);
+            assert_eq!(states(&listed.documents), [("d1", 1, 1), ("d2", 1, 1), ("d3", 1, 1)]);
+            assert_eq!(listed.total, 3);
+            assert_eq!(registered, 1, "the parked listing holds its snapshot");
+            assert_eq!(json.engine().snapshot_registry().active_count(), 0, "it released its snapshot");
+
+            let listed = json.list_documents("default", ListOptions::default()).await.unwrap();
+            assert_eq!(listed.keys, ["d1", "d3", "d4"]);
+            assert_eq!(states(&listed.documents), [("d1", 1, 1), ("d3", 2, 2), ("d4", 1, 1)]);
+            assert_eq!(listed.total, 3);
+        })
+    }
+
+    // A listing waits for the writes in flight when it starts and hides the
+    // later ones, which do not wait for it; with and without documents.
+    #[test]
+    fn json_list_snapshot_waits_for_earlier_writes_and_hides_later_ones() {
+        crate::core::engine_runtime::block_on(async {
+            for keys_only in [false, true] {
+                let (json, _dir) = make_engine().await;
+                json.put_document("default", "d1", json!({"n": 1})).await.unwrap();
+                let in_flight = json.engine().write_stamp_for_test().await;
+                let list = compio::runtime::spawn({
+                    let json = Arc::clone(&json);
+                    async move { json.list_documents("default", ListOptions { keys_only, ..Default::default() }).await }
+                });
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!list.is_finished(), "the listing must wait for the write in flight");
+                // Upper bound against hanging only.
+                let put = json.put_document("default", "d9", json!({"n": 9}));
+                compio::time::timeout(std::time::Duration::from_secs(10), put)
+                    .await
+                    .expect("a write waits for the waiting listing")
+                    .unwrap();
+                drop(in_flight);
+
+                let listed = list.await.unwrap().unwrap();
+                assert_eq!((listed.keys, listed.total), (vec!["d1".to_string()], 1));
+                assert_eq!(listed.documents.len(), usize::from(!keys_only));
+            }
         })
     }
 

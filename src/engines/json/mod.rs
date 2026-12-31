@@ -91,6 +91,10 @@ pub struct JsonEngine {
     /// before it reads the page.
     #[cfg(test)]
     search_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+    /// Test-only: parks the next `list_documents` after its key scan, before
+    /// it reads the page.
+    #[cfg(test)]
+    list_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
     /// Test-only: parks the next `bulk_load` between its reads and its write.
     #[cfg(test)]
     import_parked: SyncMutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
@@ -187,6 +191,8 @@ impl JsonEngine {
             metrics,
             #[cfg(test)]
             search_parked: SyncMutex::new(None),
+            #[cfg(test)]
+            list_parked: SyncMutex::new(None),
             #[cfg(test)]
             import_parked: SyncMutex::new(None),
             #[cfg(test)]
@@ -513,7 +519,7 @@ impl JsonEngine {
     }
 
     /// Like [`Self::read_stored`], but against an externally held snapshot
-    /// (backup export, search) instead of one acquired internally.
+    /// (exports, listing, search) instead of the current state.
     async fn read_stored_with_snapshot(
         &self,
         dom: &JsonDomain,

@@ -13,7 +13,7 @@ use crate::storage::sstable::SSTableReader;
 use crate::storage::vlog::VLogError;
 use anyhow::Result;
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicU64};
+use std::sync::atomic::{self, AtomicUsize};
 use std::collections::{BinaryHeap, BTreeSet};
 use std::cmp::{Ordering, Reverse};
 use std::ops::ControlFlow;
@@ -42,14 +42,6 @@ fn hlc_physical_ms(ts: Timestamp) -> u64 {
 fn with_stamp(result: GetResult, expire_at: u64, ts: Timestamp) -> (GetResult, u64, u64) {
     let stamp = if matches!(result, GetResult::Absent) { 0 } else { ts.as_u64() };
     (result, expire_at, stamp)
-}
-
-/// Whether `ts` stamps the batch the engine is applying right now (slot
-/// 0 = none). Call it only once a MemTable version stamped `ts`
-/// was found: the insert's release then covers the slot store before it.
-pub(crate) fn is_applying(applying_batch: &AtomicU64, ts: Timestamp) -> bool {
-    let applying = applying_batch.load(atomic::Ordering::Acquire);
-    applying != 0 && ts.as_u64() == applying
 }
 
 #[cfg(test)]
@@ -110,11 +102,11 @@ pub struct LsmReader<'a> {
     /// Shared S3-FIFO block cache — checked before every SSTable block read.
     cache: Arc<StripedBlockCache>,
 
-    /// The engine's slot for the batch being applied: point
-    /// reads see that batch whole or not at all. `newest_version` ignores
-    /// it — the TTL sweeper runs on the owner thread, which never meets a
-    /// batch half applied.
-    applying_batch: &'a AtomicU64,
+    /// The engine's writes in flight: reads skip the versions of a batch
+    /// being applied. `newest_version` does not — it only tells the TTL
+    /// sweeper and the log replay a key's highest stamp, and such a version
+    /// is in the log already and becomes visible.
+    write_stamps: &'a WriteStamps,
 }
 
 /// Three-valued result of a KV point read: a live value, an
@@ -163,12 +155,12 @@ pub struct ValueWithMetadata {
 
 impl<'a> LsmReader<'a> {
     /// A reader over `version`'s sources.
-    pub(crate) fn new(version: Arc<Version>, cache: Arc<StripedBlockCache>, applying_batch: &'a AtomicU64) -> Self {
-        Self { version, cache, applying_batch }
+    pub(crate) fn new(version: Arc<Version>, cache: Arc<StripedBlockCache>, write_stamps: &'a WriteStamps) -> Self {
+        Self { version, cache, write_stamps }
     }
 
     /// Newest MemTable version of `user_key` at `snapshot`, plus the snapshot
-    /// the SSTables are then read at. A version of the batch being applied
+    /// the SSTables are then read at. A version of a batch being applied
     /// does not count: the key resolves again just below the batch's stamp.
     fn newest_in_memtables(&self, user_key: &[u8], snapshot: &Snapshot) -> (Option<(Value, Timestamp)>, Snapshot) {
         let mut snapshot = snapshot.clone();
@@ -178,7 +170,7 @@ impl<'a> LsmReader<'a> {
                 .memtables_newest_first()
                 .find_map(|memtable| memtable.get_with_ts(user_key, snapshot.timestamp()));
             match newest {
-                Some((_, ts)) if is_applying(self.applying_batch, ts) => {
+                Some((_, ts)) if self.write_stamps.is_applying(ts) => {
                     snapshot = Snapshot::new(Timestamp::new(ts.as_u64() - 1));
                 }
                 newest => return (newest, snapshot),
@@ -203,7 +195,7 @@ impl<'a> LsmReader<'a> {
     /// Sources are searched newest-first ([`Version::memtables_newest_first`]
     /// then [`Version::sstables_newest_first`]); each yields its newest
     /// version <= snapshot timestamp, so the first hit decides for good —
-    /// unless it belongs to the batch being applied, see
+    /// unless it belongs to a batch being applied, see
     /// [`Self::newest_in_memtables`].
     /// Returns None if the key is absent or that version is a tombstone.
     pub async fn get(&self, user_key: &[u8], snapshot: &Snapshot) -> Result<GetResult> {
@@ -387,7 +379,7 @@ impl<'a> LsmReader<'a> {
         snapshot: &'s Snapshot,
         mut emit: impl FnMut(&[u8], ValueWithMetadata) -> ControlFlow<()>,
     ) -> Result<()> {
-        let applying_batch = self.applying_batch;
+        let write_stamps = self.write_stamps;
         let mut sources: Vec<Box<dyn Iterator<Item = Result<ScanVersion>> + 's>> = Vec::new();
         for memtable in self.version.memtables_newest_first() {
             let versions = memtable
@@ -396,10 +388,10 @@ impl<'a> LsmReader<'a> {
                 .filter_map(move |(encoded_key, value)| {
                     let user_key = InternalKey::extract_user_key(&encoded_key)?;
                     let ts = InternalKey::extract_timestamp(&encoded_key)?;
-                    // A version of the batch being applied does not decide, see
+                    // A version of a batch being applied does not decide, see
                     // `newest_in_memtables`.
                     let decides =
-                        user_key.starts_with(prefix) && snapshot.is_visible(ts) && !is_applying(applying_batch, ts);
+                        user_key.starts_with(prefix) && snapshot.is_visible(ts) && !write_stamps.is_applying(ts);
                     decides.then(|| Ok((user_key.to_vec(), ts, Self::meta_from_memtable(value, ts))))
                 });
             sources.push(Box::new(versions));
@@ -442,13 +434,13 @@ impl<'a> LsmReader<'a> {
     /// are, value-log values read in. Synchronous: meant for an instance no
     /// one else uses.
     pub fn export_raw<'s>(&'s self, snapshot: &'s Snapshot) -> Result<RawScan<'s>> {
-        let applying_batch = self.applying_batch;
+        let write_stamps = self.write_stamps;
         let mut sources: Vec<Box<dyn Iterator<Item = Result<ScanVersion<Stored>>> + 's>> = Vec::new();
         for memtable in self.version.memtables_newest_first() {
             let versions = memtable.iter().filter_map(move |(encoded_key, value)| {
                 let user_key = InternalKey::extract_user_key(&encoded_key)?;
                 let ts = InternalKey::extract_timestamp(&encoded_key)?;
-                let decides = snapshot.is_visible(ts) && !is_applying(applying_batch, ts);
+                let decides = snapshot.is_visible(ts) && !write_stamps.is_applying(ts);
                 decides.then(|| Ok((user_key.to_vec(), ts, Stored::from(value))))
             });
             sources.push(Box::new(versions));
@@ -1020,6 +1012,115 @@ mod merge_iterator_tests {
         assert_eq!(entry.value, Some(b"new".to_vec()));
         assert!(merge_iter.next().is_none());
         Ok(())
+    }
+}
+
+/// Stamps of the writes that drew theirs and have not applied yet.
+#[derive(Debug, Default)]
+pub(crate) struct WriteStamps {
+    open: parking_lot::Mutex<BTreeSet<u64>>,
+
+    /// Batches inserting into the MemTable right now; 0 spares the readers
+    /// the look into `open`.
+    applying: AtomicUsize,
+
+    /// Notified whenever a stamp leaves `open`.
+    released: tokio::sync::Notify,
+
+    /// Test-only count of every `register`.
+    #[cfg(test)]
+    registered: AtomicUsize,
+}
+
+impl WriteStamps {
+    /// Registers a write at the stamp `stamp` draws, until the returned guard
+    /// drops. Drawn and registered under one lock, so whoever draws a stamp
+    /// under [`Self::lock`] finds every smaller one registered or done. A
+    /// draw that yields none is retried like in
+    /// [`SnapshotRegistry::acquire_at`].
+    pub async fn register(&self, mut stamp: impl FnMut() -> Option<Timestamp>) -> WriteStamp<'_> {
+        #[cfg(test)]
+        self.registered.fetch_add(1, atomic::Ordering::Relaxed);
+        loop {
+            {
+                let mut open = self.open.lock();
+                if let Some(timestamp) = stamp() {
+                    let fresh = open.insert(timestamp.as_u64());
+                    debug_assert!(fresh, "registered stamps are unique");
+                    return WriteStamp { stamps: self, timestamp, applying: false };
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Keeps writes from drawing a stamp while the guard is held.
+    pub fn lock(&self) -> impl Drop + '_ {
+        self.open.lock()
+    }
+
+    /// Returns once no write stamped below `ts` is registered.
+    pub async fn released_below(&self, ts: Timestamp) {
+        loop {
+            // Enabled before the check: a release in between still wakes it.
+            let mut released = std::pin::pin!(self.released.notified());
+            released.as_mut().enable();
+            if self.open.lock().range(..ts.as_u64()).next().is_none() {
+                return;
+            }
+            #[cfg(test)]
+            let released =
+                crate::engines::lsm::engine::within_hang_limit(released, "a write stamp is never released");
+            released.await;
+        }
+    }
+
+    /// Whether `ts` stamps a batch being applied right now. Call it only once
+    /// a MemTable version stamped `ts` was found: the insert's release then
+    /// covers the count raised before it.
+    pub fn is_applying(&self, ts: Timestamp) -> bool {
+        self.applying.load(atomic::Ordering::Acquire) > 0 && self.open.lock().contains(&ts.as_u64())
+    }
+
+    /// Test-only: writes registered right now.
+    #[cfg(test)]
+    pub fn open_count(&self) -> usize {
+        self.open.lock().len()
+    }
+
+    /// Test-only: `register` calls so far.
+    #[cfg(test)]
+    pub fn registered_count(&self) -> usize {
+        self.registered.load(atomic::Ordering::Relaxed)
+    }
+}
+
+/// RAII guard of a stamp registered in [`WriteStamps`].
+#[derive(Debug)]
+pub(crate) struct WriteStamp<'a> {
+    stamps: &'a WriteStamps,
+    pub timestamp: Timestamp,
+    applying: bool,
+}
+
+impl WriteStamp<'_> {
+    /// Hides the MemTable versions with this stamp from readers until the
+    /// guard drops; call it before the first insert.
+    pub fn begin_apply(&mut self) {
+        self.stamps.applying.fetch_add(1, atomic::Ordering::SeqCst);
+        self.applying = true;
+    }
+}
+
+impl Drop for WriteStamp<'_> {
+    fn drop(&mut self) {
+        // The stamp first: once the count hides this batch no longer, another
+        // batch raising it must not hide this one again.
+        self.stamps.open.lock().remove(&self.timestamp.as_u64());
+        if self.applying {
+            self.stamps.applying.fetch_sub(1, atomic::Ordering::Release);
+        }
+        self.stamps.released.notify_waiters();
     }
 }
 

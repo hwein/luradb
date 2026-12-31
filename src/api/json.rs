@@ -167,7 +167,7 @@ pub struct DocumentListResponse {
     /// Loaded documents incl. `_key`/`_version` (empty when keys_only).
     #[schema(value_type = Vec<DocumentResponse>)]
     pub documents: Vec<Value>,
-    /// Document keys of the page.
+    /// Document keys of the page; without `keys_only`, `documents` holds exactly these documents in the same order.
     pub keys: Vec<String>,
     pub total: u64,
     pub offset: u32,
@@ -393,6 +393,7 @@ pub async fn delete_document(
     tag = "JSON Document Store"
 )]
 /// Lists documents of a domain without filters (natural key order).
+/// `keys`, `documents` and `total` come from one state of the domain, taken when the request starts.
 pub async fn list_documents(
     State(state): State<AppState>,
     Path(domain): Path<String>,
@@ -652,6 +653,8 @@ pub async fn bulk_load(
 /// legacy document that still carries a top-level
 /// `_key`/`_version`/`_content` field exports lossy, same as before — no
 /// migration reshapes existing data.
+/// The stream holds the documents as they were when the export started; later writes do not show.
+/// While the stream is open, the server keeps every version overwritten or deleted since then in the JSON domains of the same data shard, so disk usage grows with the writes until the download ends.
 pub async fn export_documents(
     State(state): State<AppState>,
     Path(domain): Path<String>,

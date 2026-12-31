@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.28.0",
+    "version": "0.28.1",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -1391,7 +1391,7 @@
         "tags": [
           "JSON Document Store"
         ],
-        "summary": "Lists documents of a domain without filters (natural key order).",
+        "summary": "Lists documents of a domain without filters (natural key order).\n`keys`, `documents` and `total` come from one state of the domain, taken when the request starts.",
         "operationId": "list_documents",
         "parameters": [
           {
@@ -2005,7 +2005,7 @@
         "tags": [
           "JSON Document Store"
         ],
-        "summary": "Streams all documents of a domain as NDJSON without full buffering. A\nlegacy document that still carries a top-level\n`_key`/`_version`/`_content` field exports lossy, same as before — no\nmigration reshapes existing data.",
+        "summary": "Streams all documents of a domain as NDJSON without full buffering. A\nlegacy document that still carries a top-level\n`_key`/`_version`/`_content` field exports lossy, same as before — no\nmigration reshapes existing data.\nThe stream holds the documents as they were when the export started; later writes do not show.\nWhile the stream is open, the server keeps every version overwritten or deleted since then in the JSON domains of the same data shard, so disk usage grows with the writes until the download ends.",
         "operationId": "export_documents",
         "parameters": [
           {
@@ -5761,7 +5761,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Document keys of the page."
+            "description": "Document keys of the page; without `keys_only`, `documents` holds exactly these documents in the same order."
           },
           "limit": {
             "type": "integer",

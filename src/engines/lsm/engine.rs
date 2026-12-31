@@ -8,8 +8,8 @@ use crate::control::resources::{Resources, SpaceWait, REPEAT_TICKS};
 use crate::engines::lsm::block_cache::StripedBlockCache;
 use crate::engines::lsm::memtable::{MemTable, Value};
 use crate::engines::lsm::reader::{
-    is_applying, GetResult, LsmReader, RawEntry, RawValue, RegistrySnapshot, Snapshot, SnapshotRegistry,
-    ValueWithMetadata,
+    GetResult, LsmReader, RawEntry, RawValue, RegistrySnapshot, Snapshot, SnapshotRegistry, ValueWithMetadata,
+    WriteStamp, WriteStamps,
 };
 use crate::engines::lsm::key::{InternalKey, Timestamp};
 use crate::engines::lsm::version::{Version, VersionCell};
@@ -155,7 +155,7 @@ fn now_secs() -> u64 {
 /// Callers process sources newest-first, so the first version seen for a
 /// user-key anywhere is its newest and decides for good (`decided`): live
 /// versions land in `live`, tombstoned or TTL-expired ones suppress the key.
-/// A version of the batch `applying_batch` names does not decide; the next
+/// A version of a batch being applied does not decide; the next
 /// older one does. Stops early once `live` holds `limit` keys.
 ///
 /// `snapshot` of `None` matches every version (today's `scan_keys`
@@ -170,7 +170,7 @@ async fn scan_memtable_for_prefix(
     now: u64,
     limit: usize,
     snapshot: Option<&Snapshot>,
-    applying_batch: &AtomicU64,
+    write_stamps: &WriteStamps,
     live: &mut BTreeSet<Vec<u8>>,
     decided: &mut BTreeSet<Vec<u8>>,
     coop: &mut YieldEvery,
@@ -191,7 +191,7 @@ async fn scan_memtable_for_prefix(
                     continue;
                 }
             }
-            if ts.is_some_and(|ts| is_applying(applying_batch, ts)) {
+            if ts.is_some_and(|ts| write_stamps.is_applying(ts)) {
                 continue;
             }
             decided.insert(user_key.to_vec());
@@ -284,8 +284,8 @@ fn push_expired_candidate(candidates: &mut BTreeSet<Vec<u8>>, limit: usize, key:
 /// A batch's resolved ops reduced to each key's last one, in batch order —
 /// the state that applying all of them in order leaves, as WAL replay does.
 /// Phase 2 inserts each key once: a reader on another thread
-/// that found a key's first insert might load the batch slot only after the
-/// batch and keep the superseded value.
+/// that found a key's first insert might check the batch's stamp only after
+/// the batch and keep the superseded value.
 fn last_op_per_key(ops: Vec<(Vec<u8>, Value)>) -> impl Iterator<Item = (Vec<u8>, Value)> {
     let last: Vec<bool> = {
         let mut seen = HashSet::with_capacity(ops.len());
@@ -328,12 +328,44 @@ async fn scan_sstable_for_prefix(
     Ok(false)
 }
 
+/// Test-only: awaits `wait`, but panics with `never` once it takes too long,
+/// so broken code fails a test instead of hanging it. A thread keeps the
+/// time, as the caller may run on any runtime.
+#[cfg(test)]
+pub(crate) async fn within_hang_limit(wait: impl std::future::Future<Output = ()>, never: &str) {
+    let (expire, expired) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        let _ = expire.send(());
+    });
+    tokio::select! {
+        _ = wait => {}
+        _ = expired => panic!("{never}"),
+    }
+}
+
+/// A `Notify` whose [`Self::notified`] does not wait forever.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Arrival(Notify);
+
+#[cfg(test)]
+impl Arrival {
+    pub fn notify_one(&self) {
+        self.0.notify_one();
+    }
+
+    pub async fn notified(&self) {
+        within_hang_limit(self.0.notified(), "the path never parked at its hook").await;
+    }
+}
+
 /// Test-only rendezvous for the install-window tests: the
 /// paused path signals `reached`, then waits for `release`.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestHook {
-    pub reached: Notify,
+    pub reached: Arrival,
     pub release: Notify,
 }
 
@@ -405,6 +437,12 @@ pub(crate) struct TestHooks {
     /// Parks `write_kv_pair` of this key under its in-flight guard, right
     /// before the MemTable insert.
     pub before_kv_pair_apply: Option<(Vec<u8>, Arc<TestHook>)>,
+    /// Like `before_kv_pair_apply`, for every `write_tombstone`.
+    pub before_tombstone_apply: Option<Arc<TestHook>>,
+    /// Like `before_kv_pair_apply`, for every `write_null`.
+    pub before_null_apply: Option<Arc<TestHook>>,
+    /// Like `before_kv_pair_apply`, for every `write_batch`.
+    pub before_batch_apply: Option<Arc<TestHook>>,
     /// Parks `compact_level` between its manifest change in memory and its
     /// own save of the manifest.
     pub before_compaction_save: Option<Arc<TestHook>>,
@@ -502,12 +540,10 @@ pub struct LsmStorageEngine {
     /// the active vLog generation.
     in_flight_writes: Arc<tokio::sync::RwLock<()>>,
 
-    /// Stamp of the batch whose Phase 2 is applying it to the MemTable, 0
-    /// when none: readers skip MemTable versions with this
-    /// stamp, so a reader on another thread sees a batch whole or not at
-    /// all. One slot suffices — Phase 2 is await-free and only the owner
-    /// thread runs it.
-    applying_batch: AtomicU64,
+    /// Stamps of the writes in flight. [`Self::settled_snapshot`] waits for
+    /// those below its own; readers skip MemTable versions of a batch whose
+    /// Phase 2 is running, several at once if several threads write.
+    write_stamps: WriteStamps,
 
     /// Highest LSN of a WAL record whose write reached the MemTable; after
     /// recovery the log's highest one. Never decreases.
@@ -624,7 +660,7 @@ impl LsmStorageEngine {
             flush_notify: Arc::new(Notify::new()),
             change_epoch: AtomicU64::new(0),
             in_flight_writes: Arc::new(tokio::sync::RwLock::new(())),
-            applying_batch: AtomicU64::new(0),
+            write_stamps: WriteStamps::default(),
             last_applied_lsn: Arc::new(AtomicU64::new(0)),
             flush_lock: Arc::new(tokio::sync::Mutex::new(())),
             maintenance_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1203,6 +1239,35 @@ impl LsmStorageEngine {
             .await
     }
 
+    /// Like [`Self::snapshot`], but no write straddles it: returns once every
+    /// write with a smaller stamp has applied or failed; a later one is
+    /// invisible to it and not waited for. The exception is
+    /// [`Self::write_tombstone_at`], whose backdated stamp may still appear
+    /// below it.
+    pub async fn settled_snapshot(&self) -> RegistrySnapshot {
+        let snapshot = self
+            .snapshot_registry
+            .acquire_at(|| {
+                let _no_write_draws = self.write_stamps.lock();
+                self.hlc.try_now().map(|stamp| Timestamp::new(stamp.as_u64()))
+            })
+            .await;
+        self.write_stamps.released_below(snapshot.snapshot().timestamp()).await;
+        snapshot
+    }
+
+    /// Draws and registers the stamp of a write.
+    async fn write_stamp(&self) -> WriteStamp<'_> {
+        self.write_stamps.register(|| self.hlc.try_now().map(|stamp| Timestamp::new(stamp.as_u64()))).await
+    }
+
+    /// Test-only: a write in flight, as far as [`Self::settled_snapshot`] can
+    /// tell.
+    #[cfg(test)]
+    pub(crate) async fn write_stamp_for_test(&self) -> WriteStamp<'_> {
+        self.write_stamp().await
+    }
+
     /// Test-only: the registry `snapshot` registers in.
     #[cfg(test)]
     pub(crate) fn snapshot_registry(&self) -> &SnapshotRegistry {
@@ -1232,7 +1297,7 @@ impl LsmStorageEngine {
 
     /// Reader over the current version.
     pub(crate) fn build_reader(&self) -> LsmReader<'_> {
-        LsmReader::new(self.version(), Arc::clone(&self.block_cache), &self.applying_batch)
+        LsmReader::new(self.version(), Arc::clone(&self.block_cache), &self.write_stamps)
     }
 
     /// Reader and snapshot of an unregistered point read at the current
@@ -1471,7 +1536,8 @@ impl LsmStorageEngine {
         // waited out before the stamp. From the stamp to `send` no `.await` —
         // `send` fixes the record's LSN, so the stamps follow the LSNs.
         let permit = self.wal.reserve().await?;
-        let timestamp = self.next_timestamp().await;
+        let stamp = self.write_stamp().await;
+        let timestamp = stamp.timestamp;
         let expire_at_val = expire_at.unwrap_or(0);
 
         // WAL entry: [type=1][ts:u64][key_len:u32][key][value_len:u32][value][expire_at:u64]
@@ -1498,6 +1564,7 @@ impl LsmStorageEngine {
             }
         }
         self.version().memtable.set(key.to_vec(), timestamp, resolved);
+        drop(stamp);
         self.applied(lsn);
         self.raise_change_epoch();
 
@@ -1535,12 +1602,18 @@ impl LsmStorageEngine {
 
         // Reserve, then stamp, no `.await` up to `send` — see `write_kv_pair_admitted`.
         let permit = self.wal.reserve().await?;
-        let timestamp = self.next_timestamp().await;
+        let stamp = self.write_stamp().await;
+        let timestamp = stamp.timestamp;
         let (_, lsn) = permit.send(Self::encode_tombstone_wal_record(timestamp, key)).await?;
 
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.before_tombstone_apply {
+            hook.pause().await;
+        }
         // Still pinned after the WAL append; the guard above now closes the
         // inversion window this placement only narrowed.
         self.version().memtable.set(key.to_vec(), timestamp, Value::Tombstone);
+        drop(stamp);
         self.applied(lsn);
         self.raise_change_epoch();
 
@@ -1616,7 +1689,8 @@ impl LsmStorageEngine {
 
         // Reserve, then stamp, no `.await` up to `send` — see `write_kv_pair_admitted`.
         let permit = self.wal.reserve().await?;
-        let timestamp = self.next_timestamp().await;
+        let stamp = self.write_stamp().await;
+        let timestamp = stamp.timestamp;
 
         // WAL entry: [type=4][ts:u64][key_len:u32][key] — type 3 is already
         // the batch record, so SetNull uses 4.
@@ -1627,7 +1701,12 @@ impl LsmStorageEngine {
         log_entry.extend_from_slice(key);
         let (_, lsn) = permit.send(log_entry).await?;
 
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.before_null_apply {
+            hook.pause().await;
+        }
         self.version().memtable.set(key.to_vec(), timestamp, Value::Null);
+        drop(stamp);
         self.applied(lsn);
         self.raise_change_epoch();
 
@@ -1724,8 +1803,8 @@ impl LsmStorageEngine {
     /// Writes all `ops` as ONE WAL record (type 3, single fsync) sharing one
     /// timestamp, then applies them to the MemTable. Recovery replays the
     /// record all-or-nothing, so the batch is atomic; while
-    /// the apply runs, `applying_batch` hides it from readers on other
-    /// threads.
+    /// the apply runs, its stamp hides it from readers on other threads,
+    /// whatever other batches do meanwhile.
     pub async fn write_batch(&self, ops: Vec<BatchOp>) -> Result<()> {
         self.write_batch_admitted(ops, || Ok(())).await
     }
@@ -1765,7 +1844,8 @@ impl LsmStorageEngine {
 
         // Reserve, then stamp, no `.await` up to `send` — see `write_kv_pair_admitted`.
         let permit = self.wal.reserve().await?;
-        let timestamp = self.next_timestamp().await;
+        let mut stamp = self.write_stamp().await;
+        let timestamp = stamp.timestamp;
         let (_, lsn) = permit.send(Self::encode_batch_wal_record(timestamp, &ops, &expiries)).await?;
 
         // Captured before `resolve_batch_values` below consumes `ops` — the
@@ -1783,12 +1863,16 @@ impl LsmStorageEngine {
         // half-applied (the WAL replays it fully after restart).
         let resolved = self.resolve_batch_values(ops, expiries).await?;
 
-        // Phase 2 (infallible): apply the whole batch to the MemTable. The
-        // slot is set before the first insert and cleared before the batch
-        // counts as visible.
+        #[cfg(test)]
+        if let Some(hook) = &self.hooks.before_batch_apply {
+            hook.pause().await;
+        }
+        // Phase 2 (infallible): apply the whole batch to the MemTable. Its
+        // stamp hides it from before the first insert until it is released,
+        // before the batch counts as visible.
         let applied = last_op_per_key(resolved);
         let memtable = Arc::clone(&self.version().memtable);
-        self.applying_batch.store(timestamp.as_u64(), Ordering::SeqCst);
+        stamp.begin_apply();
         for (key, value) in applied {
             memtable.set(key, timestamp, value);
             #[cfg(test)]
@@ -1796,7 +1880,7 @@ impl LsmStorageEngine {
                 hook.pause();
             }
         }
-        self.applying_batch.store(0, Ordering::Release);
+        drop(stamp);
         self.applied(lsn);
         self.raise_change_epoch();
 
@@ -1953,7 +2037,7 @@ impl LsmStorageEngine {
                 now,
                 limit,
                 snapshot,
-                &self.applying_batch,
+                &self.write_stamps,
                 &mut live,
                 &mut decided,
                 &mut coop,
@@ -3292,6 +3376,24 @@ mod tests {
         })
     }
 
+    // A raw export at a snapshot holds no version written after it.
+    #[test]
+    fn test_export_raw_hides_versions_newer_than_its_snapshot() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _dir) = make_engine().await;
+            engine.put(b"k", b"old").await.unwrap();
+            let snapshot = engine.snapshot().await;
+            engine.put(b"k", b"new").await.unwrap();
+            engine.put(b"later", b"v").await.unwrap();
+
+            let reader = engine.build_reader();
+            let entries: Vec<RawEntry> =
+                reader.export_raw(snapshot.snapshot()).unwrap().collect::<Result<_>>().unwrap();
+            let entries: Vec<_> = entries.into_iter().map(|entry| (entry.key, entry.value)).collect();
+            assert_eq!(entries, [(b"k".to_vec(), RawValue::Bytes(b"old".to_vec()))]);
+        })
+    }
+
     /// `engine` on a clock that reads `now`, its logical counter saturated
     /// at `now`'s millisecond.
     fn saturate_clock(engine: &mut LsmStorageEngine, now: &Arc<AtomicU64>) {
@@ -4319,7 +4421,7 @@ mod tests {
             let (engine, _dir) = make_engine().await;
             let mut rx = engine.watch_subscribe();
             engine.put(b"watch_key", b"val").await.unwrap();
-            let event = rx.recv().await.unwrap();
+            let event = rx.try_recv().unwrap();
             assert_eq!(event.key, b"watch_key");
             assert!(matches!(event.op, OpType::Set));
         })
@@ -4332,7 +4434,7 @@ mod tests {
             let (engine, _dir) = make_engine().await;
             let mut rx = engine.watch_subscribe();
             engine.set_null(b"null_key").await.unwrap();
-            let event = rx.recv().await.unwrap();
+            let event = rx.try_recv().unwrap();
             assert_eq!(event.key, b"null_key");
             assert!(matches!(event.op, OpType::Set));
         })
@@ -4345,7 +4447,7 @@ mod tests {
             engine.put(b"del_key", b"v").await.unwrap();
             let mut rx = engine.watch_subscribe();
             engine.delete(b"del_key").await.unwrap();
-            let event = rx.recv().await.unwrap();
+            let event = rx.try_recv().unwrap();
             assert_eq!(event.key, b"del_key");
             assert!(matches!(event.op, OpType::Delete));
         })
@@ -5586,7 +5688,8 @@ mod tests {
                 let del_handle = compio::runtime::spawn(async move { e2.delete(k2.as_bytes()).await.unwrap() });
 
                 for _ in 0..2 {
-                    let event = rx.recv().await.unwrap();
+                    let event =
+                        compio::time::timeout(HANG_LIMIT, rx.recv()).await.expect("a write sent no event").unwrap();
                     assert_eq!(event.key, key.as_bytes());
                     let (seen_ts, _) = engine.newest_version(key.as_bytes()).await.unwrap().unwrap();
                     assert!(
@@ -6579,7 +6682,7 @@ mod tests {
             reached_rx.recv().unwrap();
 
             assert_eq!(source_count(&before), 2, "the old version is untouched mid-install");
-            let reader = LsmReader::new(Arc::clone(&before), Arc::clone(&engine.block_cache), &engine.applying_batch);
+            let reader = LsmReader::new(Arc::clone(&before), Arc::clone(&engine.block_cache), &engine.write_stamps);
             let snapshot = Snapshot::new(engine.next_timestamp().await);
             for i in 0..100u32 {
                 assert_eq!(
@@ -6755,7 +6858,7 @@ mod tests {
             assert!(janitor.run_gc().await.unwrap().ran);
             assert!(!engine.version().vlog.contains_key(&1), "generation 1 is retired");
             assert!(gen1_path.exists(), "a version still holds generation 1");
-            let reader = LsmReader::new(Arc::clone(&held), Arc::clone(&engine.block_cache), &engine.applying_batch);
+            let reader = LsmReader::new(Arc::clone(&held), Arc::clone(&engine.block_cache), &engine.write_stamps);
             let snapshot = Snapshot::new(engine.read_timestamp());
             assert_eq!(reader.get(b"held", &snapshot).await.unwrap(), GetResult::Present(big.clone()));
 
@@ -6787,7 +6890,7 @@ mod tests {
 
             for (version, job) in [(before_compaction, "compaction"), (before_gc, "GC")] {
                 let retired = version.sstables_newest_first().next().unwrap().file_id;
-                let reader = LsmReader::new(Arc::clone(&version), Arc::clone(&engine.block_cache), &engine.applying_batch);
+                let reader = LsmReader::new(Arc::clone(&version), Arc::clone(&engine.block_cache), &engine.write_stamps);
                 let snapshot = Snapshot::new(engine.read_timestamp());
                 assert_eq!(reader.get(b"k", &snapshot).await.unwrap(), GetResult::Present(b"v".to_vec()));
                 let block = BlockCacheKey { file_id: retired, block_offset: 0 };
@@ -6821,7 +6924,7 @@ mod tests {
             assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
             assert!(engine.version().level(1).iter().all(|t| t.file_id != table), "the GC retired the table");
 
-            let reader = LsmReader::new(Arc::clone(&held), Arc::clone(&engine.block_cache), &engine.applying_batch);
+            let reader = LsmReader::new(Arc::clone(&held), Arc::clone(&engine.block_cache), &engine.write_stamps);
             let snapshot = Snapshot::new(engine.read_timestamp());
             assert_eq!(reader.get(b"a", &snapshot).await.unwrap(), GetResult::Present(b"v".to_vec()));
             let block = BlockCacheKey { file_id: table, block_offset: 0 };
@@ -7096,7 +7199,7 @@ mod tests {
             engine.install(|v| v.with_active_vlog(gen2, engine.last_applied_lsn()));
             engine.put(b"late", &big).await.unwrap();
 
-            let reader = LsmReader::new(before, Arc::clone(&engine.block_cache), &engine.applying_batch);
+            let reader = LsmReader::new(before, Arc::clone(&engine.block_cache), &engine.write_stamps);
             let snapshot = Snapshot::new(engine.read_timestamp());
             assert_eq!(reader.get(b"late", &snapshot).await.unwrap(), GetResult::Absent);
             assert_eq!(engine.get(b"late").await.unwrap(), Some(big));
@@ -7248,7 +7351,7 @@ mod tests {
 
     // Phase 2 parked after `a` -- a reader on another
     // thread reads `a` and `b` old through the point-read entries, although a
-    // reader blind to the batch slot already meets the new `a`; once the
+    // reader blind to the batch's stamp already meets the new `a`; once the
     // batch is through, both are new.
     #[test]
     fn test_point_reads_on_another_thread_see_a_batch_whole_or_not_at_all() {
@@ -7260,7 +7363,7 @@ mod tests {
 
             let ops = vec![put_op(b"a", b"new"), put_op(b"b", b"new")];
             let seen = read_mid_batch(&engine, hook, ops, |engine| async move {
-                let no_batch = AtomicU64::new(0);
+                let no_batch = WriteStamps::default();
                 let blind = LsmReader::new(engine.version(), Arc::clone(&engine.block_cache), &no_batch);
                 let registered = engine.snapshot().await;
                 let mut seen = Vec::new();
@@ -7319,8 +7422,8 @@ mod tests {
 
     // A key the batch writes twice never shows its first
     // value -- neither to a reader while Phase 2 is parked nor to one blind
-    // to the slot, which stands for a reader that found the key mid-batch but
-    // loaded the slot only after the batch.
+    // to its stamp, which stands for a reader that found the key mid-batch but
+    // checked the stamp only after the batch.
     #[test]
     fn test_a_key_written_twice_in_a_batch_never_shows_its_first_value() {
         crate::core::engine_runtime::block_on(async {
@@ -7329,7 +7432,7 @@ mod tests {
 
             let ops = vec![put_op(b"k", b"first"), put_op(b"k", b"last")];
             let seen = read_mid_batch(&engine, hook, ops, |engine| async move {
-                let no_batch = AtomicU64::new(0);
+                let no_batch = WriteStamps::default();
                 let blind = LsmReader::new(engine.version(), Arc::clone(&engine.block_cache), &no_batch);
                 (
                     engine.get_latest_with_expiry(b"k").await.unwrap().0,
@@ -7375,8 +7478,8 @@ mod tests {
     }
 
     // A batch confirmed on thread A is whole for the
-    // point reads and the scan that follow on thread B -- the slot no longer
-    // names it once the batch is confirmed.
+    // point reads and the scan that follow on thread B -- its stamp no longer
+    // hides it once the batch is confirmed.
     #[test]
     fn test_a_batch_confirmed_on_one_thread_is_whole_for_reads_on_another() {
         crate::core::engine_runtime::block_on(async {
@@ -7416,6 +7519,277 @@ mod tests {
 
             assert_eq!(read, (Some(b"v".to_vec()), Some(b"v".to_vec()), vec![b"a".to_vec(), b"b".to_vec()]));
         })
+    }
+
+    /// Upper bound against hanging only.
+    const HANG_LIMIT: Duration = Duration::from_secs(10);
+
+    /// Lets the other tasks run until each waits for something.
+    async fn yield_to_tasks() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    type SnapshotTask = compio::runtime::JoinHandle<RegistrySnapshot>;
+
+    /// Starts a settled snapshot in a task of its own and lets it run until
+    /// it waits; fails if it does not.
+    async fn waiting_snapshot(engine: &Arc<LsmStorageEngine>) -> SnapshotTask {
+        let engine = Arc::clone(engine);
+        let task = compio::runtime::spawn(async move { engine.settled_snapshot().await });
+        yield_to_tasks().await;
+        assert!(!task.is_finished(), "the snapshot must wait for the write in flight");
+        task
+    }
+
+    // On every write path a write whose record is in the log but not in the
+    // MemTable holds a settled snapshot back, which then shows its effect.
+    #[test]
+    fn write_stamps_snapshot_waits_for_a_parked_write_on_every_path() {
+        crate::core::engine_runtime::block_on(async {
+            let (mut engine, _dir) = make_engine().await;
+            for key in [b"gone", b"null"] {
+                engine.put(key, b"old").await.unwrap();
+            }
+            let [put, delete, null, batch] = std::array::from_fn(|_| Arc::new(TestHook::default()));
+            engine.hooks = TestHooks {
+                before_kv_pair_apply: Some((b"set".to_vec(), Arc::clone(&put))),
+                before_tombstone_apply: Some(Arc::clone(&delete)),
+                before_null_apply: Some(Arc::clone(&null)),
+                before_batch_apply: Some(Arc::clone(&batch)),
+                ..Default::default()
+            };
+            let engine = Arc::new(engine);
+
+            let new = || GetResult::Present(b"new".to_vec());
+            let paths = [
+                (put, "set", vec![(&b"set"[..], new())]),
+                (delete, "delete", vec![(b"gone", GetResult::Absent)]),
+                (null, "null", vec![(b"null", GetResult::Null)]),
+                (batch, "batch", vec![(b"b1", new()), (b"b2", new())]),
+            ];
+            for (hook, path, effect) in paths {
+                let writer = Arc::clone(&engine);
+                let mut write = compio::runtime::spawn(async move {
+                    match path {
+                        "set" => writer.put(b"set", b"new").await,
+                        "delete" => writer.delete(b"gone").await,
+                        "null" => writer.set_null(b"null").await,
+                        _ => writer.write_batch(vec![put_op(b"b1", b"new"), put_op(b"b2", b"new")]).await,
+                    }
+                });
+                hook.reached_by(&mut write).await;
+                assert_eq!(engine.write_stamps.open_count(), 1, "{path}");
+                let snapshot = waiting_snapshot(&engine).await;
+                hook.release.notify_one();
+                write.await.unwrap().unwrap();
+                let snapshot = snapshot.await.unwrap();
+                assert_eq!(engine.write_stamps.open_count(), 0, "{path}");
+                for (key, expected) in effect {
+                    assert_eq!(engine.get_with_snapshot(key, snapshot.snapshot()).await.unwrap(), expected, "{path}");
+                }
+            }
+        })
+    }
+
+    // A settled snapshot waits for the stamps below its own only: not for
+    // one drawn after it, and no write waits for it.
+    #[test]
+    fn write_stamps_snapshot_waits_for_earlier_stamps_only() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _dir) = make_engine().await;
+            let engine = Arc::new(engine);
+            engine.put(b"before", b"v").await.unwrap();
+
+            let a = engine.write_stamp_for_test().await;
+            let snapshot = waiting_snapshot(&engine).await;
+            let b = engine.write_stamp_for_test().await;
+            for (key, stamp) in [(b"early", &a), (b"later", &b)] {
+                engine.version().memtable.set(key.to_vec(), stamp.timestamp, Value::Inline(b"v".to_vec(), None));
+            }
+            compio::time::timeout(HANG_LIMIT, engine.put(b"free", b"v"))
+                .await
+                .expect("a write waits for the waiting snapshot")
+                .unwrap();
+            assert!(!snapshot.is_finished(), "the first stamp is still held");
+
+            let first = a.timestamp.as_u64();
+            drop(a);
+            let snapshot = snapshot.await.unwrap();
+            let own = snapshot.snapshot().timestamp().as_u64();
+            assert!(first < own && own < b.timestamp.as_u64());
+            let mut seen = Vec::new();
+            for key in [&b"before"[..], b"early", b"later", b"free"] {
+                seen.push(engine.get_with_snapshot(key, snapshot.snapshot()).await.unwrap() != GetResult::Absent);
+            }
+            assert_eq!(seen, [true, true, false, false]);
+            assert_eq!(engine.get(b"free").await.unwrap(), Some(b"v".to_vec()));
+        })
+    }
+
+    // One released stamp wakes every snapshot that waited for it.
+    #[test]
+    fn write_stamps_wake_every_waiting_snapshot() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _dir) = make_engine().await;
+            let engine = Arc::new(engine);
+            let held = engine.write_stamp_for_test().await;
+            let waiting = [waiting_snapshot(&engine).await, waiting_snapshot(&engine).await];
+            assert_eq!(engine.snapshot_registry().active_count(), 2, "both are registered while they wait");
+            drop(held);
+            for snapshot in waiting {
+                snapshot.await.unwrap();
+            }
+        })
+    }
+
+    // Every write registers its stamp once and gives it back however it ends;
+    // a refused one never draws a stamp.
+    #[test]
+    fn write_stamps_are_released_on_every_way_out() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut engine = engine_split(dir.path()).await.unwrap();
+            let hook = Arc::new(TestHook::default());
+            engine.hooks.before_kv_pair_apply = Some((b"parked".to_vec(), Arc::clone(&hook)));
+            let engine = Arc::new(engine);
+            let counts = || (engine.write_stamps.registered_count(), engine.write_stamps.open_count());
+
+            let (start, _) = counts();
+            engine.put(b"k", b"v").await.unwrap();
+            assert_eq!(counts(), (start + 1, 0), "set");
+            engine.delete(b"k").await.unwrap();
+            assert_eq!(counts(), (start + 2, 0), "delete");
+            engine.set_null(b"k").await.unwrap();
+            assert_eq!(counts(), (start + 3, 0), "null");
+            engine.write_batch(vec![put_op(b"a", b"v"), put_op(b"b", b"v")]).await.unwrap();
+            assert_eq!(counts(), (start + 4, 0), "batch");
+
+            test_fault::fail_next_writes(&dir.path().join("vlog").join("vlog.log"), libc::ENOSPC, 2);
+            assert!(engine.write_kv_pair(b"k", &vlog_value(b'k'), None).await.is_err());
+            assert_eq!(counts(), (start + 5, 0), "failed set");
+            assert!(engine.write_batch(vec![put_op(b"k", &vlog_value(b'k'))]).await.is_err());
+            assert_eq!(counts(), (start + 6, 0), "failed batch");
+            drop(engine.settled_snapshot().await);
+
+            let mut parked = compio::runtime::spawn({
+                let engine = Arc::clone(&engine);
+                async move { engine.put(b"parked", b"v").await }
+            });
+            hook.reached_by(&mut parked).await;
+            assert_eq!(counts(), (start + 7, 1), "parked set");
+            // Dropping the handle cancels the task on the runtime's next round.
+            drop(parked);
+            yield_to_tasks().await;
+            assert_eq!(counts(), (start + 7, 0), "cancelled set");
+
+            let refuse = || Err(anyhow::anyhow!("refused"));
+            assert!(engine.write_kv_pair_admitted(b"k", b"v", None, refuse).await.is_err());
+            assert!(engine.write_tombstone_admitted(b"k", refuse).await.is_err());
+            assert!(engine.write_null_admitted(b"k", refuse).await.is_err());
+            assert!(engine.write_batch_admitted(vec![put_op(b"k", b"v")], refuse).await.is_err());
+            assert_eq!(counts(), (start + 7, 0), "refused writes");
+        })
+    }
+
+    // Without a smaller stamp in flight a settled snapshot is there at once;
+    // a stamp drawn after it does not disturb it.
+    #[test]
+    fn write_stamps_snapshot_returns_at_once_without_earlier_stamps() {
+        use futures::FutureExt;
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _dir) = make_engine().await;
+            engine.put(b"k", b"v").await.unwrap();
+            let snapshot = engine.settled_snapshot().now_or_never().expect("nothing to wait for");
+            assert_eq!(engine.snapshot_registry().active_count(), 1);
+
+            let later = engine.write_stamp_for_test().await;
+            assert!(snapshot.snapshot().timestamp().as_u64() < later.timestamp.as_u64());
+            assert_eq!(
+                engine.get_with_snapshot(b"k", snapshot.snapshot()).await.unwrap(),
+                GetResult::Present(b"v".to_vec())
+            );
+            drop(snapshot);
+            assert_eq!(engine.snapshot_registry().active_count(), 0);
+        })
+    }
+
+    /// Runs `f` on a thread and an engine runtime of its own; panics if that
+    /// thread does. The engine's WAL committer stays on the caller's runtime.
+    async fn on_own_thread<T: Send + 'static, F: std::future::Future<Output = T>>(
+        f: impl FnOnce() -> F + Send + 'static,
+    ) -> T {
+        let (done, result) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(crate::core::engine_runtime::block_on(f()));
+        });
+        result.await.expect("the thread panicked")
+    }
+
+    // A batch parked halfway through its MemTable inserts stays hidden from
+    // readers after a batch of another thread went all the way through.
+    #[test]
+    fn batch_slot_keeps_a_parked_batch_hidden_after_another_batch_finished() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, (reached, release), _dir) = engine_with_batch_hook().await;
+            engine.put(b"a", b"old").await.unwrap();
+            async fn read(engine: Arc<LsmStorageEngine>) -> ([Option<Vec<u8>>; 3], Vec<Vec<u8>>) {
+                let mut values = [const { None }; 3];
+                for (value, key) in values.iter_mut().zip([b"n", b"a", b"c"]) {
+                    *value = engine.get(key).await.unwrap();
+                }
+                (values, engine.scan_keys(b"").await.unwrap())
+            }
+
+            let writer = Arc::clone(&engine);
+            let parked = compio::runtime::spawn(on_own_thread(move || async move {
+                let written = writer.write_batch(vec![put_op(b"n", b"new"), put_op(b"a", b"new")]).await;
+                writer.hooks.batch_first_applied.as_ref().unwrap().ended();
+                written
+            }));
+            // Off this runtime: the WAL committer runs on it.
+            tokio::task::spawn_blocking(move || reached.recv().expect("the batch ended before it parked")).await.unwrap();
+            let writer = Arc::clone(&engine);
+            on_own_thread(move || async move { writer.write_batch(vec![put_op(b"c", b"new")]).await }).await.unwrap();
+
+            let reader = Arc::clone(&engine);
+            let seen = on_own_thread(move || read(reader)).await;
+            let [old, new] = [b"old", b"new"].map(|value| Some(value.to_vec()));
+            assert_eq!(seen, ([None, old, new.clone()], vec![b"a".to_vec(), b"c".to_vec()]));
+
+            release.send(()).unwrap();
+            parked.await.unwrap().unwrap();
+            let all = vec![b"a".to_vec(), b"c".to_vec(), b"n".to_vec()];
+            assert_eq!(read(Arc::clone(&engine)).await, ([new.clone(), new.clone(), new], all));
+            assert_eq!(engine.write_stamps.open_count(), 0);
+        })
+    }
+
+    // Of two batches being applied, the one that finishes leaves the other
+    // hidden, in either order; a stamp counts only while a batch applies.
+    #[test]
+    fn batch_slot_tracks_each_stamp_on_its_own() {
+        let stamps = WriteStamps::default();
+        let register = |stamp| futures::executor::block_on(stamps.register(move || Some(Timestamp::new(stamp))));
+        let applying = || [0, 5, 6, 7].map(|stamp| stamps.is_applying(Timestamp::new(stamp)));
+        let (none, five, seven) = ([false; 4], [false, true, false, false], [false, false, false, true]);
+
+        for (first, second, left) in [(7, 5, five), (5, 7, seven)] {
+            let (mut first, mut second) = (register(first), register(second));
+            assert_eq!(applying(), none, "registered alone hides nothing");
+            first.begin_apply();
+            second.begin_apply();
+            assert_eq!(applying(), [false, true, false, true]);
+            drop(first);
+            assert_eq!(applying(), left);
+            drop(register(6));
+            assert_eq!(applying(), left, "a write that is no batch ends no batch");
+            drop(second);
+            assert_eq!(applying(), none);
+        }
+        let _registered = register(5);
+        assert_eq!(applying(), none, "no batch applies any more");
     }
 
     use crate::storage::test_trace;

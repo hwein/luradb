@@ -55,6 +55,8 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `CREATE INDEX` answers 409 when its column was dropped or renamed or its table was replaced during the build.
 - **BREAKING** API: a row statement no longer answers 409 because the table its REFERENCES column points to is renamed meanwhile.
 - On the MCP listener, an OAuth authorization code or refresh token stays usable after a server error while redeeming it, and a revoked grant leaves no valid token behind.
+- **BREAKING** API: `GET /store-api/json/{domain}/documents` returns keys, documents and total from one state of the domain, taken when the request starts.
+- **BREAKING** API: `GET /store-api/json/{domain}/export` streams the documents as they were when the export started.
 
 ### Security
 

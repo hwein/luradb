@@ -287,32 +287,35 @@ impl JsonEngine {
         Ok(result)
     }
 
-    /// Streams all documents of a domain. The key list is scanned upfront
-    /// (the LSM has no public streaming scan); document values are fetched
-    /// lazily one at a time. Tombstoned/corrupt entries are skipped. The
-    /// stream owns an engine Arc, so it can outlive the caller (HTTP body).
+    /// Streams all documents of a domain as they are now. The key list is
+    /// scanned upfront (the LSM has no public streaming scan); document
+    /// values are fetched lazily one at a time, at the same snapshot, which
+    /// stays registered until the stream ends or is dropped. Corrupt entries
+    /// are skipped. The stream owns an engine Arc, so it can outlive the
+    /// caller (HTTP body).
     pub async fn bulk_export(
         self: &Arc<Self>,
         domain: &str,
     ) -> Result<impl Stream<Item = Document> + Send + 'static, JsonStoreError> {
         let start = std::time::Instant::now();
         let dom = self.domains.require_active(domain)?;
+        let snapshot = self.engine.settled_snapshot().await;
         let keys = self
             .engine
-            .scan_keys(&doc_scan_prefix(&dom.system_prefix))
+            .scan_keys_with_snapshot(&doc_scan_prefix(&dom.system_prefix), snapshot.snapshot())
             .await?;
         self.metrics.record_engine_read(EngineKind::Json, start.elapsed().as_micros() as u64);
         let engine = Arc::clone(self);
         Ok(futures::stream::unfold(
-            (engine, keys.into_iter(), dom),
-            move |(engine, mut iter, dom)| async move {
+            (engine, keys.into_iter(), dom, snapshot),
+            move |(engine, mut iter, dom, snapshot)| async move {
                 loop {
                     let lsm_key = iter.next()?;
                     let Some((_, document_key)) = parse_doc_key(&lsm_key) else {
                         tracing::warn!("[bulk_export] unparseable doc key {:?}, skipping", lsm_key);
                         continue;
                     };
-                    match engine.read_stored(&dom, &document_key).await {
+                    match engine.read_stored_with_snapshot(&dom, &document_key, snapshot.snapshot()).await {
                         Ok(Some(stored)) => {
                             let doc = Document {
                                 key: document_key,
@@ -321,7 +324,7 @@ impl JsonEngine {
                                 version: stored.version,
                                 generation: stored.generation,
                             };
-                            return Some((doc, (engine, iter, dom)));
+                            return Some((doc, (engine, iter, dom, snapshot)));
                         }
                         Ok(None) => continue,
                         Err(e) => {
@@ -537,6 +540,88 @@ mod tests {
             let stream = json.bulk_export("empty").await.unwrap();
             let docs: Vec<Document> = stream.collect().await;
             assert!(docs.is_empty());
+        })
+    }
+
+    /// Reads `stream` to its end: key, `n` and version of each document.
+    async fn states(stream: impl Stream<Item = Document>) -> Vec<(String, i64, u64)> {
+        stream.map(|d| (d.key, d.content["n"].as_i64().unwrap(), d.version)).collect().await
+    }
+
+    fn state(key: &str, n: i64, version: u64) -> (String, i64, u64) {
+        (key.to_string(), n, version)
+    }
+
+    // Writes after the start of an export do not show in its stream; the next
+    // export shows them.
+    #[test]
+    fn json_export_snapshot_streams_the_state_at_its_start() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            for key in ["d1", "d2", "d3"] {
+                json.put_document("default", key, json!({"n": 1})).await.unwrap();
+            }
+            let stream = json.bulk_export("default").await.unwrap();
+            json.put_document("default", "d3", json!({"n": 2})).await.unwrap();
+            assert!(json.delete_document("default", "d2").await.unwrap());
+            json.put_document("default", "d4", json!({"n": 1})).await.unwrap();
+            assert_eq!(states(stream).await, [state("d1", 1, 1), state("d2", 1, 1), state("d3", 1, 1)]);
+
+            let stream = json.bulk_export("default").await.unwrap();
+            assert_eq!(states(stream).await, [state("d1", 1, 1), state("d3", 2, 2), state("d4", 1, 1)]);
+        })
+    }
+
+    // An export holds its snapshot until its stream was read to the end or
+    // dropped.
+    #[test]
+    fn json_export_snapshot_is_released_when_the_stream_ends_or_is_dropped() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            for key in ["d1", "d2"] {
+                json.put_document("default", key, json!({"n": 1})).await.unwrap();
+            }
+            let registered = || json.engine().snapshot_registry().active_count();
+            for to_the_end in [true, false] {
+                let mut stream = Box::pin(json.bulk_export("default").await.unwrap());
+                assert_eq!(registered(), 1);
+                assert_eq!(stream.next().await.unwrap().key, "d1");
+                assert_eq!(registered(), 1, "the stream is still open");
+                if to_the_end {
+                    assert_eq!(stream.next().await.unwrap().key, "d2");
+                    assert!(stream.next().await.is_none());
+                    assert_eq!(registered(), 0, "the stream was read to its end");
+                }
+                drop(stream);
+                assert_eq!(registered(), 0);
+            }
+        })
+    }
+
+    // An export waits for the writes in flight when it starts and hides the
+    // later ones, which do not wait for it.
+    #[test]
+    fn json_export_snapshot_waits_for_earlier_writes_and_hides_later_ones() {
+        crate::core::engine_runtime::block_on(async {
+            let (json, _dir) = make_engine().await;
+            json.put_document("default", "d1", json!({"n": 1})).await.unwrap();
+            let in_flight = json.engine().write_stamp_for_test().await;
+            let export = compio::runtime::spawn({
+                let json = Arc::clone(&json);
+                async move { states(json.bulk_export("default").await.unwrap()).await }
+            });
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!export.is_finished(), "the export must wait for the write in flight");
+            // Upper bound against hanging only.
+            let put = json.put_document("default", "d9", json!({"n": 9}));
+            compio::time::timeout(std::time::Duration::from_secs(10), put)
+                .await
+                .expect("a write waits for the waiting export")
+                .unwrap();
+            drop(in_flight);
+            assert_eq!(export.await.unwrap(), [state("d1", 1, 1)]);
         })
     }
 

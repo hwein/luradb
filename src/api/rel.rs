@@ -1747,4 +1747,46 @@ mod tests {
             assert!(!text.contains(r#""ix""#), "{text}");
         })
     }
+
+    #[test]
+    fn link_column_references_answer_400() {
+        use crate::engines::rel::{ColumnInput, TableInput};
+        crate::core::engine_runtime::block_on(async {
+            let (state, _dir) = make_state(Some(RelStoreConfig::default()), false).await;
+            let engine = state.rel_engine.clone().unwrap();
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            assert_all_ok(&app, &["CREATE TABLE parent (id INTEGER PRIMARY KEY)"]).await;
+
+            // A stored table keeps its clause and shows it.
+            let mut id = ColumnInput::new("id", ColumnType::Integer);
+            id.primary_key = true;
+            let mut k = ColumnInput::new("k", ColumnType::KvRef);
+            k.references = Some("parent".to_string());
+            let old = TableInput { name: "old".to_string(), columns: vec![id, k] };
+            engine.restore_table("default", old, vec![]).await.unwrap();
+            let (status, text) = request(&app, Method::GET, "/store-api/rel/default/tables/old", None).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert!(text.contains(r#""references":"parent""#), "{text}");
+
+            for stmt in [
+                "CREATE TABLE child (id INTEGER PRIMARY KEY, k KVREF REFERENCES parent)",
+                "ALTER TABLE parent ADD COLUMN k KVREF REFERENCES parent",
+            ] {
+                let (status, text) = run_sql(&app, stmt).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{stmt}: {text}");
+                assert_eq!(
+                    text,
+                    "invalid schema: column 'k' is a KVREF and points to a key-value entry, not to a table row; leave \
+                     out REFERENCES, or link the table from a second column of its primary key's type, INTEGER or TEXT",
+                    "{stmt}"
+                );
+            }
+            let (status, _) = request(&app, Method::GET, "/store-api/rel/default/tables/child", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            // The JSON engine is off here, which is reported first.
+            let stmt = "CREATE TABLE child (id INTEGER PRIMARY KEY, d JSONREF REFERENCES parent)";
+            let (status, text) = run_sql(&app, stmt).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+        })
+    }
 }

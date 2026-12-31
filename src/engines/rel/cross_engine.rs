@@ -1120,4 +1120,42 @@ mod tests {
             }
         })
     }
+
+    // REFERENCES on a KVREF or JSONREF column is refused before its target is
+    // looked up, in CREATE TABLE and in ADD COLUMN, and changes nothing.
+    #[test]
+    fn link_column_references_are_refused_whatever_the_target() {
+        crate::core::engine_runtime::block_on(async {
+            let e = env().await;
+            ok(&e.rel, "default", "CREATE TABLE parent (id INTEGER PRIMARY KEY)").await;
+            ok(&e.rel, "default", "CREATE TABLE named (name TEXT PRIMARY KEY)").await;
+            ok(&e.rel, "default", "CREATE VIEW v AS SELECT id FROM parent").await;
+            ok(&e.rel, "default", "CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+            for (ty, linked) in [("KVREF", "a key-value entry"), ("JSONREF", "a JSON document")] {
+                let expected = format!(
+                    "invalid schema: column 'c' is a {ty} and points to {linked}, not to a table row; leave out \
+                     REFERENCES, or link the table from a second column of its primary key's type, INTEGER or TEXT"
+                );
+                for target in ["named", "Named", "parent", "v", "ghost"] {
+                    for sql in [
+                        format!("CREATE TABLE x (id INTEGER PRIMARY KEY, c {ty} NOT NULL REFERENCES {target})"),
+                        format!("ALTER TABLE t ADD COLUMN c {ty} REFERENCES {target}"),
+                    ] {
+                        match e.rel.execute("default", &sql, &[]).await {
+                            Err(err) => assert_eq!(err.to_string(), expected, "{sql}"),
+                            Ok(_) => panic!("accepted: {sql}"),
+                        }
+                    }
+                }
+            }
+            assert!(e.rel.get_object("default", "x").is_err());
+            let (_, t) = table_of(&e.rel, "default", "t");
+            assert_eq!((t.columns.len(), t.schema_version), (1, 1));
+
+            // Both ways out the message names.
+            ok(&e.rel, "default", "CREATE TABLE x (id INTEGER PRIMARY KEY, k KVREF, d JSONREF)").await;
+            ok(&e.rel, "default", "ALTER TABLE x ADD COLUMN n TEXT REFERENCES named").await;
+            ok(&e.rel, "default", "ALTER TABLE x ADD COLUMN p INTEGER REFERENCES parent").await;
+        })
+    }
 }

@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.35.0",
+    "version": "0.36.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {

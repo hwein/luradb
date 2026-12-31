@@ -16,7 +16,7 @@ use crate::engines::lsm::rate_limiter::DomainQuota;
 use crate::engines::lsm::reader::GetResult;
 use crate::engines::rel::{
     CatalogEntry, CrossEngineResolver, ExecOutcome, FileFormat, LinkAuth, RelDomainPurger, RelEngine,
-    ScalarValue, SqlOutcome,
+    RelStoreError, ScalarValue, SqlOutcome,
 };
 use crate::engines::StorageEngine;
 use crate::metrics::{MetricsConfig, MetricsStore};
@@ -2557,5 +2557,65 @@ fn restore_abort_deletes_a_created_domain_only_after_its_journal_line() {
                 assert_eq!(dst.state("y"), Some(Lifecycle::Deleting));
             }
         }
+    })
+}
+
+// REFERENCES on a KVREF or JSONREF column, which CREATE TABLE refuses, stays
+// where an archive or a data directory holds it: the table comes back, its
+// links work, and it takes further columns.
+#[test]
+fn link_column_references_in_stored_tables_stay() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        link_targets(&src).await;
+        src.sql("d", "CREATE TABLE parent (id INTEGER PRIMARY KEY)", &[]).await;
+        src.sql("d", "CREATE TABLE links (id INTEGER PRIMARY KEY, kv KVREF, doc JSONREF)", &[]).await;
+        src.sql("d", "INSERT INTO links VALUES (1, 'k1', 'doc1')", &[]).await;
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_old", BackupScope::Domain("d".to_string())).await;
+        edit_archive(&path, |lines| {
+            let table = line_of(lines, "rel-table", "d", "name", "links");
+            table["columns"][1]["references"] = json!("parent");
+            table["columns"][2]["references"] = json!("Ghost");
+        });
+
+        let rel_root = tempfile::TempDir::new().unwrap();
+        let dst = server_on(tempfile::TempDir::new().unwrap(), Some(rel_root.path()), 1, true).await;
+        dst.restore(out.path(), "bk_old", RestoreMode::FailIfExists, None).await.unwrap();
+        let references = |server: &Server| {
+            let links = server.catalog("d").into_iter().find(|entry| entry["name"] == "links").unwrap();
+            [links["columns"][1]["references"].clone(), links["columns"][2]["references"].clone()]
+        };
+        assert_eq!(references(&dst), [json!("parent"), json!("Ghost")]);
+        dst.sql("d", "INSERT INTO links VALUES (2, 'k1', NULL)", &[]).await;
+        let insert = "INSERT INTO links VALUES (3, 'gone', NULL)";
+        let err = dst.rel("d").execute("d", insert, &[]).await.unwrap_err();
+        assert!(matches!(err, RelStoreError::CrossEngineLinkMissing { .. }), "{err}");
+        assert_eq!(expanded(&dst, "d", "links", "doc").await[0], json!({"exists": true, "document": {"n": 1}}));
+        dst.sql("d", "ALTER TABLE links ADD COLUMN n INTEGER", &[]).await;
+        let add = "ALTER TABLE links ADD COLUMN k2 KVREF REFERENCES parent";
+        let err = dst.rel("d").execute("d", add, &[]).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid schema: column 'k2' is a KVREF and points to a key-value entry, not to a table row; leave out \
+             REFERENCES, or link the table from a second column of its primary key's type, INTEGER or TEXT"
+        );
+
+        // The clause is no link: a rename leaves it, and it holds up no drop.
+        dst.sql("d", "ALTER TABLE parent RENAME TO renamed", &[]).await;
+        assert_eq!(references(&dst), [json!("parent"), json!("Ghost")]);
+        dst.sql("d", "DROP TABLE renamed", &[]).await;
+
+        dst.backup(out.path(), "bk_new", BackupScope::Domain("d".to_string())).await;
+        let again = server(1, true, true).await;
+        again.restore(out.path(), "bk_new", RestoreMode::FailIfExists, None).await.unwrap();
+        assert_eq!(again.catalog("d"), dst.catalog("d"));
+
+        let before = dst.catalog("d");
+        // Upper bound against hanging only.
+        let shutdown = compio::time::timeout(Duration::from_secs(10), dst.rel("d").shutdown());
+        shutdown.await.expect("the engine never shuts down");
+        let restarted = server_on(tempfile::TempDir::new().unwrap(), Some(rel_root.path()), 1, true).await;
+        assert_eq!(restarted.catalog("d"), before);
     })
 }

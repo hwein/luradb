@@ -109,6 +109,7 @@ pub struct ColumnDef {
     pub unique: bool,
     pub default: DefaultValue,
     /// Target table name of a `REFERENCES` clause (rel-internal smart link).
+    /// Without effect on a `KVREF`/`JSONREF` column, where older tables may hold one.
     pub references: Option<String>,
 }
 
@@ -1200,8 +1201,8 @@ impl RelCatalog {
     }
 
     /// Resolves and type-checks a `REFERENCES` target — shared by `CREATE
-    /// TABLE` and `ALTER TABLE ADD COLUMN`. `KVREF`/`JSONREF` columns skip
-    /// target validation (their existence is checked at DML time).
+    /// TABLE` and `ALTER TABLE ADD COLUMN`.
+    /// `KVREF`/`JSONREF` columns take none: they point to a key or a document.
     fn resolve_references(
         &self,
         prefix: &[u8],
@@ -1213,8 +1214,16 @@ impl RelCatalog {
         let Some(target) = references else {
             return Ok(None);
         };
-        if matches!(col_type, ColumnType::KvRef | ColumnType::JsonRef) {
-            return Ok(Some(target.clone()));
+        let link = match col_type {
+            ColumnType::KvRef => Some(("KVREF", "a key-value entry")),
+            ColumnType::JsonRef => Some(("JSONREF", "a JSON document")),
+            _ => None,
+        };
+        if let Some((type_name, linked)) = link {
+            return Err(RelStoreError::InvalidSchema(format!(
+                "column '{cname}' is a {type_name} and points to {linked}, not to a table row; leave out \
+                 REFERENCES, or link the table from a second column of its primary key's type, INTEGER or TEXT"
+            )));
         }
         let target = target.to_ascii_lowercase();
         match self.entries.read().get(prefix).and_then(|m| m.get(&target)) {
@@ -2078,7 +2087,7 @@ mod tests {
     }
 
     // 8. REFERENCES: valid + type match ok; unknown target; type mismatch;
-    //    KVREF accepted without target validation; reference to a view rejected.
+    //    a KVREF column needs none; reference to a view rejected.
     #[test]
     fn test_references() {
         crate::core::engine_runtime::block_on(async {
@@ -2109,7 +2118,7 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, RelStoreError::TypeMismatch { .. }), "got: {err}");
 
-            // KVREF column: accepted, no target validation.
+            // A KVREF column needs no REFERENCES.
             c.create_table(
                 &d,
                 "default",
@@ -3111,13 +3120,13 @@ mod tests {
                 ("default", table("other", vec![pk_int("id")])),
                 ("default", table("child_a", vec![pk_int("id"), link("p", "parent"), link("o", "other")])),
                 ("default", table("child_b", vec![pk_int("id"), link("x", "parent"), link("y", "parent")])),
-                ("default", table("loner", loner)),
                 ("two", table("parent", vec![pk_int("id")])),
                 ("two", table("child_a", vec![pk_int("id"), link("p", "parent")])),
             ];
             for (domain, input) in tables {
                 c.create_table(&d, domain, input).await.unwrap();
             }
+            c.restore_table(&d, "default", table("loner", loner), vec![]).await.unwrap();
             c.add_column(&d, "default", "parent", link("up", "parent")).await.unwrap();
             let version = |name: &str| schema_of(&c, &d, "default", name).schema_version;
             let before = [version("parent"), version("child_a"), version("child_b")];
@@ -3197,10 +3206,10 @@ mod tests {
                 table("idx", vec![pk_int("id"), link("p", "parent")]),
                 table("uq", vec![pk_int("id"), unique]),
                 table("own", vec![own]),
-                table("loner", loner),
             ] {
                 c.create_table(&d, "default", input).await.unwrap();
             }
+            c.restore_table(&d, "default", table("loner", loner), vec![]).await.unwrap();
             add_index(&c, &d, "idx", "idx_p_a", "p", false).await;
             add_index(&c, &d, "idx", "idx_p_b", "p", true).await;
             let lsn = e.wal_head_lsn().await.unwrap();

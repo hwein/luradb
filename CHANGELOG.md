@@ -71,6 +71,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: CREATE VIEW rejects a condition with such a TIMESTAMP, and a stored view with one answers every query with a type mismatch until it is dropped and created again with a valid value.
 - **BREAKING** API: a restore checks the whole archive before its first write, and a refused table, view, row or AUTOINCREMENT state, an invalid or taken domain name or refused writes fail the job without changing any domain.
 - **BREAKING** API: a restore that fails after its first write deletes the domains it created and lists the domains it emptied or created under _affected_ and the next steps under _next_ in errors; after a crash, the next start reports the interrupted job as failed.
+- **BREAKING** API: backups and uploads each get an id of their own and clean up after a failed finish, and POST /store-api/backups answers 507 or 500 when backup.dir accepts no new file.
 
 ### Security
 

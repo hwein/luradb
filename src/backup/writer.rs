@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use crate::core::engine_runtime::{self, spawn_io};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Version 2 adds `shards` and `lsn_cut` to the manifest, version 3
@@ -344,6 +344,8 @@ pub(crate) fn resolve_scope(scope: &BackupScope, control: &ControlPlane) -> Resu
 pub(crate) struct BackupParams<'a> {
     pub dir: &'a Path,
     pub id: &'a str,
+    /// The claim of `id`, from [`create_part`].
+    pub part: std::fs::File,
     pub scope: &'a BackupScope,
     pub include_auth: bool,
     pub schedule: Option<&'a str>,
@@ -355,31 +357,93 @@ pub(crate) struct BackupParams<'a> {
     pub scan_pause_ms: u64,
 }
 
-/// Runs the full export: `<id>.ndjson.part` -> fsync -> rename to
-/// `<id>.ndjson` -> fsync of the directory. On any error the `.part` file is
-/// removed and the error propagates for
-/// the caller to log.
-pub(crate) async fn run_backup(params: BackupParams<'_>) -> anyhow::Result<()> {
-    let part_path = params.dir.join(format!("{}.ndjson.part", params.id));
-    let final_path = params.dir.join(format!("{}.ndjson", params.id));
+/// The file a backup or an upload grows in until it is published.
+pub(crate) fn part_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(format!("{id}.ndjson.part"))
+}
 
-    match write_backup_file(&part_path, &params).await {
-        Ok(()) => {
-            let dir = params.dir.to_path_buf();
-            spawn_io(async move {
-                compio::fs::rename(&part_path, &final_path).await?;
-                // The rename must be durable too: success here lets retention
-                // delete an older generation right away.
-                compio::fs::File::open(&dir).await?.sync_all().await
-            })
-            .await?;
-            Ok(())
+/// Claims `id` with a new empty `.part` file; never opens a file or link that
+/// is already there.
+pub(crate) fn create_part(dir: &Path, id: &str) -> std::io::Result<std::fs::File> {
+    let path = part_path(dir, id);
+    #[cfg(test)]
+    crate::storage::test_fault::check_write(&path)?;
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+/// Runs the full export into `params.part`: write -> fsync ->
+/// [`publish_part`], which keeps the archive if only the directory sync
+/// fails. On an earlier error the `.part` file is removed. The error
+/// propagates for the caller to log.
+pub(crate) async fn run_backup(params: BackupParams<'_>) -> anyhow::Result<()> {
+    let (dir, id) = (params.dir.to_path_buf(), params.id.to_string());
+    let written = write_backup_file(&params).await;
+    let (result, left) = spawn_io(async move {
+        match written {
+            Ok(()) => publish_part(dir, id, OnSyncFailure::KeepArchive).await,
+            Err(e) => (Err(e), remove_after_failure(&part_path(&dir, &id)).await.into_iter().collect()),
         }
-        Err(e) => {
-            let _ = spawn_io(async move { compio::fs::remove_file(part_path).await }).await;
-            Err(e)
-        }
+    })
+    .await;
+    for message in left {
+        tracing::warn!("[Backup] {message}");
     }
+    result
+}
+
+/// What becomes of an archive whose directory sync failed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OnSyncFailure {
+    KeepArchive,
+    RemoveArchive,
+}
+
+/// Renames the claimed and synced `<id>.ndjson.part` to `<id>.ndjson` and
+/// syncs the directory: success lets retention delete an older generation
+/// right away. Also returns a message for each file a failure left behind.
+pub(crate) async fn publish_part(
+    dir: PathBuf,
+    id: String,
+    on_sync_failure: OnSyncFailure,
+) -> (anyhow::Result<()>, Vec<String>) {
+    let part = part_path(&dir, &id);
+    let archive = dir.join(format!("{id}.ndjson"));
+    if let Err(e) = move_file(&part, &archive).await {
+        return (Err(e), remove_after_failure(&part).await.into_iter().collect());
+    }
+    let synced = async {
+        #[cfg(test)]
+        crate::storage::test_fault::check_sync(&dir)?;
+        compio::fs::File::open(&dir).await?.sync_all().await
+    };
+    match (synced.await, on_sync_failure) {
+        (Ok(()), _) => (Ok(()), Vec::new()),
+        (Err(e), OnSyncFailure::KeepArchive) => {
+            (Err(anyhow::Error::new(e).context("archive kept, directory sync failed")), Vec::new())
+        }
+        (Err(e), OnSyncFailure::RemoveArchive) => (
+            Err(anyhow::Error::new(e).context("directory sync failed")),
+            remove_after_failure(&archive).await.into_iter().collect(),
+        ),
+    }
+}
+
+pub(crate) async fn move_file(from: &Path, to: &Path) -> anyhow::Result<()> {
+    compio::fs::rename(from, to)
+        .await
+        .with_context(|| format!("cannot move '{}' to '{}'", from.display(), to.display()))
+}
+
+/// Removes `path`; the message for the log if it stays.
+pub(crate) async fn remove_after_failure(path: &Path) -> Option<String> {
+    removal_failure(path, compio::fs::remove_file(path).await)
+}
+
+/// The message for the log if removing `path` failed; a missing file is as
+/// good as removed.
+pub(crate) fn removal_failure(path: &Path, removed: std::io::Result<()>) -> Option<String> {
+    let e = removed.err().filter(|e| e.kind() != std::io::ErrorKind::NotFound)?;
+    Some(format!("cannot remove '{}' after a failed finish: {e}; remove the file by hand", path.display()))
 }
 
 /// The `.part` file, appended to through a buffer on the engine ring.
@@ -393,11 +457,8 @@ struct PartFile {
 const PART_BUFFER: usize = 8 * 1024;
 
 impl PartFile {
-    async fn create(path: &Path) -> std::io::Result<Self> {
-        let mut options = compio::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        let file = engine_runtime::open(path.to_path_buf(), options).await?;
-        Ok(Self { file: Arc::new(file), buf: Vec::with_capacity(PART_BUFFER), pos: 0 })
+    fn new(file: std::fs::File) -> Self {
+        Self { file: Arc::new(file), buf: Vec::with_capacity(PART_BUFFER), pos: 0 }
     }
 
     async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -421,7 +482,7 @@ impl PartFile {
     }
 }
 
-async fn write_backup_file(part_path: &Path, params: &BackupParams<'_>) -> anyhow::Result<()> {
+async fn write_backup_file(params: &BackupParams<'_>) -> anyhow::Result<()> {
     // include_auth only ever applies to all/kv -- other scopes silently
     // ignore the flag.
     let export_auth = params.include_auth && matches!(params.scope, BackupScope::All | BackupScope::Kv);
@@ -447,7 +508,7 @@ async fn write_backup_file(part_path: &Path, params: &BackupParams<'_>) -> anyho
         None
     };
 
-    let mut out = PartFile::create(part_path).await?;
+    let mut out = PartFile::new(params.part.try_clone()?);
     let mut hasher = Sha256::new();
     let mut lines: u64 = 0;
 
@@ -791,6 +852,7 @@ mod tests {
         let params = BackupParams {
             dir: out,
             id,
+            part: create_part(out, id).unwrap(),
             scope: &scope,
             include_auth,
             schedule: None,
@@ -898,6 +960,7 @@ mod tests {
                 let params = BackupParams {
                     dir: &out,
                     id: "bk_racing",
+                    part: create_part(&out, "bk_racing").unwrap(),
                     scope: &scope,
                     include_auth: false,
                     schedule: None,
@@ -1059,6 +1122,7 @@ mod tests {
                 let params = BackupParams {
                     dir: &out_path,
                     id: "bk_snap",
+                    part: create_part(&out_path, "bk_snap").unwrap(),
                     scope: &scope,
                     include_auth: false,
                     schedule: None,
@@ -1280,6 +1344,7 @@ mod tests {
             let params = BackupParams {
                 dir: out_dir.path(),
                 id: "bk_fail",
+                part: create_part(out_dir.path(), "bk_fail").unwrap(),
                 scope: &scope,
                 include_auth: false,
                 schedule: None,
@@ -1440,5 +1505,62 @@ mod tests {
             let ScalarValue::Real(back) = back else { panic!("{f:e}: got {back:?}") };
             assert_eq!(back.to_bits(), f.to_bits(), "{f:e} came back as {back:e} via {line}");
         }
+    }
+
+    // A file that cannot be removed is named for the log.
+    #[test]
+    fn backup_finish_returns_a_removal_that_fails() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::create_dir_all(dir.path().join("x.ndjson.part/a")).unwrap();
+            std::fs::create_dir_all(dir.path().join("x.ndjson/b")).unwrap();
+
+            let (published, left) =
+                publish_part(dir.path().to_path_buf(), "x".to_string(), OnSyncFailure::KeepArchive).await;
+            let error = published.unwrap_err().to_string();
+            assert!(error.starts_with("cannot move '"), "{error}");
+            let part = dir.path().join("x.ndjson.part");
+            assert_eq!(
+                left,
+                [format!(
+                    "cannot remove '{}' after a failed finish: Is a directory (os error 21); remove the file by hand",
+                    part.display()
+                )]
+            );
+        })
+    }
+
+    #[test]
+    fn backup_finish_removal_of_a_missing_file_is_done() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("x.ndjson");
+            assert_eq!(remove_after_failure(&path).await, None);
+            std::fs::write(&path, "").unwrap();
+            assert_eq!(remove_after_failure(&path).await, None);
+            assert!(!path.exists());
+        })
+    }
+
+    // The log tells whether the archive stayed.
+    #[test]
+    fn backup_finish_failed_directory_sync_says_what_became_of_the_archive() {
+        crate::core::engine_runtime::block_on(async {
+            for (on_sync_failure, context, stays) in [
+                (OnSyncFailure::KeepArchive, "archive kept, directory sync failed: ", true),
+                (OnSyncFailure::RemoveArchive, "directory sync failed: ", false),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                std::fs::write(dir.path().join("x.ndjson.part"), "").unwrap();
+                crate::storage::test_fault::fail_syncs_of(dir.path());
+                let (published, left) = publish_part(dir.path().to_path_buf(), "x".to_string(), on_sync_failure).await;
+                crate::storage::test_fault::allow_syncs_of(dir.path());
+
+                let error = format!("{:#}", published.unwrap_err());
+                assert!(error.starts_with(context), "{error}");
+                assert_eq!(left, Vec::<String>::new());
+                assert_eq!(dir.path().join("x.ndjson").exists(), stays);
+            }
+        })
     }
 }

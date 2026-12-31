@@ -1231,7 +1231,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthCache, PREFIX_PERM};
     use crate::backup::rel_tests::{restore_during, run_bounded, while_parked, ARCHIVE_CHANGED};
-    use crate::backup::writer::{resolve_scope, run_backup, BackupParams};
+    use crate::backup::writer::{create_part, resolve_scope, run_backup, BackupParams};
     use crate::backup::{BackupManager, BackupScope, RestoreState};
     use crate::config::{BackupConfig, JsonStoreConfig};
     use crate::control::testing;
@@ -1310,6 +1310,7 @@ mod tests {
             let params = BackupParams {
                 dir: out,
                 id,
+                part: create_part(out, id).unwrap(),
                 scope: &scope,
                 include_auth,
                 schedule: None,

@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.32.0",
+    "version": "0.33.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -476,6 +476,16 @@
               }
             }
           },
+          "500": {
+            "description": "backup.dir accepts no new file; no job starts",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Backup is disabled, or scope requires the JSON or relational engine, which is disabled",
             "content": {
@@ -537,6 +547,16 @@
           },
           "400": {
             "description": "Invalid backup file — checksum/manifest verification failed",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Storing the archive failed; the server removes it again",
             "content": {
               "text/plain": {
                 "schema": {

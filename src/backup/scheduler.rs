@@ -136,8 +136,13 @@ impl BackupScheduler {
                 // A schedule pointing at a missing domain (or any other
                 // synchronous rejection) fails at runtime and is logged —
                 // the scheduler itself must never abort on one bad schedule.
+                // It counts as a failed backup; `start_backup` has counted a
+                // failed claim (`Other`, `NoSpace`) already.
                 Err(e) => {
-                    tracing::warn!("[Backup Scheduler] schedule '{}' failed to start: {e}", entry.name);
+                    if !matches!(e, BackupError::Other(_) | BackupError::NoSpace(_)) {
+                        self.manager.metrics.record_failure();
+                    }
+                    tracing::warn!("[Backup Scheduler] schedule '{}' failed to start: {e:#}", entry.name);
                 }
             }
         }
@@ -145,18 +150,17 @@ impl BackupScheduler {
 }
 
 /// Waits for a scheduled backup job to finish, then applies retention
-/// if — and only if — it actually
-/// produced a complete backup. Split out from `tick` so tests can await it
+/// if — and only if — it succeeded and its backup is complete. Split out from `tick` so tests can await it
 /// directly instead of racing a detached task.
 async fn retain_after_success(
     manager: Arc<BackupManager>,
     id: String,
     schedule_name: String,
     keep_last: usize,
-    handle: compio::runtime::JoinHandle<()>,
+    handle: compio::runtime::JoinHandle<bool>,
 ) {
-    let _ = handle.await;
-    let succeeded = manager.get_backup(&id).is_ok_and(|b| b.state == BackupState::Complete);
+    let succeeded = matches!(handle.await, Ok(true))
+        && manager.get_backup(&id).is_ok_and(|b| b.state == BackupState::Complete);
     if succeeded {
         if let Err(e) = manager.apply_retention(&schedule_name, keep_last) {
             tracing::warn!("[Backup Scheduler] retention for '{schedule_name}' failed: {e:#}");
@@ -336,9 +340,14 @@ mod tests {
 
     async fn tick_and_finish(scheduler: &BackupScheduler, now: u64) {
         scheduler.tick(now).await;
-        while scheduler.manager.running_job().is_some() {
+        // Bounded against hanging only.
+        for _ in 0..2000 {
+            if scheduler.manager.running_job().is_none() {
+                return;
+            }
             compio::time::sleep(Duration::from_millis(5)).await;
         }
+        panic!("the backup never ends");
     }
 
     fn scheduler_with_one_schedule(manager: &Arc<BackupManager>) -> BackupScheduler {
@@ -475,7 +484,7 @@ mod tests {
             // (BackupError::NotFound) -- simulate the "job never produced a file"
             // case directly against retain_after_success with a fabricated id
             // and an already-finished no-op handle.
-            let handle = compio::runtime::spawn(async {});
+            let handle = compio::runtime::spawn(async { false });
             retain_after_success(Arc::clone(&manager), "bk_never_existed".to_string(), "nightly".to_string(), 1, handle)
                 .await;
 
@@ -504,6 +513,65 @@ mod tests {
             scheduler.run().await;
 
             assert!(manager.running_job().is_none(), "a shutting-down scheduler must not start a backup");
+        })
+    }
+
+    // The new archive is complete, but may not survive a crash: the older
+    // ones stay.
+    #[test]
+    fn backup_finish_failed_sync_runs_no_retention() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            write_fake_backup(backup_dir.path(), "bk_nightly_0", "all", 1000, Some("nightly"), true);
+            write_fake_backup(backup_dir.path(), "bk_nightly_1", "all", 2000, Some("nightly"), true);
+
+            crate::storage::test_fault::fail_syncs_of(backup_dir.path());
+            let (id, handle) = manager.start_backup(BackupScope::All, false, Some("nightly".to_string())).await.unwrap();
+            let retention = retain_after_success(Arc::clone(&manager), id.clone(), "nightly".to_string(), 1, handle);
+            let ended = compio::time::timeout(Duration::from_secs(10), retention).await;
+            crate::storage::test_fault::allow_syncs_of(backup_dir.path());
+            ended.expect("the backup never ends");
+
+            let mut remaining: Vec<String> = manager.list_backups().unwrap().into_iter().map(|b| b.id).collect();
+            remaining.sort();
+            let mut expected = ["bk_nightly_0".to_string(), "bk_nightly_1".to_string(), id];
+            expected.sort();
+            assert_eq!(remaining, expected);
+        })
+    }
+
+    // Each start the server refuses counts as one failed backup, whoever
+    // refuses it; a tick skipped for a busy slot does not count.
+    #[test]
+    fn backup_id_claim_schedule_counts_each_refused_start_once() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            let failed_after_tick = async |schedule: BackupScheduleConfig| {
+                BackupScheduler::new(Arc::clone(&manager), &[schedule], Arc::new(AtomicBool::new(false)))
+                    .unwrap()
+                    .tick(now_secs())
+                    .await;
+                manager.metrics_snapshot().failed_total
+            };
+
+            crate::storage::test_fault::fail_next_writes(backup_dir.path(), libc::EACCES, 1);
+            assert_eq!(failed_after_tick(always_matching_schedule("nightly")).await, 1);
+            assert!(manager.running_job().is_none());
+
+            let missing = BackupScheduleConfig { scope: "kv:nope".to_string(), ..always_matching_schedule("nope") };
+            assert_eq!(failed_after_tick(missing).await, 2);
+
+            *manager.slot.lock() = Some(RunningJobInfo {
+                id: "bk_manual".to_string(),
+                kind: JobKind::Backup,
+                scope: "all".to_string(),
+                started_at: now_secs(),
+            });
+            assert_eq!(failed_after_tick(always_matching_schedule("nightly")).await, 2);
+            *manager.slot.lock() = None;
+
+            crate::storage::test_fault::fail_next_writes(backup_dir.path(), libc::ENOSPC, 1);
+            assert_eq!(failed_after_tick(always_matching_schedule("nightly")).await, 3);
         })
     }
 

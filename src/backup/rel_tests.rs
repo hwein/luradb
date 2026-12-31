@@ -4,7 +4,7 @@
 
 use super::journal::{next_steps, read_interrupted_restores, RestoreFailed};
 use super::restore::{run_restore, RestoreMode, RestoreOutcome, RestoreParams};
-use super::writer::{resolve_scope, run_backup, BackupParams};
+use super::writer::{create_part, resolve_scope, run_backup, BackupParams};
 use super::{log_interrupted_restores, BackupError, BackupManager, BackupScope, RestoreState, RestoreStatus};
 use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelLsmConfig, RelStoreConfig};
 use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
@@ -162,6 +162,7 @@ impl Server {
         let params = BackupParams {
             dir: out,
             id,
+            part: create_part(out, id).unwrap(),
             scope: &scope,
             include_auth: false,
             schedule: None,

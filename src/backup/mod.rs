@@ -19,8 +19,11 @@ pub use journal::log_interrupted_restores;
 
 use crate::config::BackupConfig;
 use crate::control::ControlPlane;
+use crate::core::engine_runtime::spawn_io;
 use crate::engines::lsm::domain::now_secs;
+use anyhow::Context;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -144,6 +147,9 @@ pub enum BackupError {
     RelEngineDisabled,
     #[error("invalid backup id '{0}'")]
     InvalidId(String),
+    /// `backup.dir` took no new archive because its volume or quota is full.
+    #[error(transparent)]
+    NoSpace(anyhow::Error),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -291,12 +297,10 @@ pub struct BackupManager {
     control: Arc<ControlPlane>,
     slot: parking_lot::Mutex<Option<RunningJobInfo>>,
     restores: parking_lot::RwLock<HashMap<String, RestoreStatus>>,
-    /// Serializes upload id-allocation + finalize-rename (POST
-    /// /backups/upload) — uploads don't take the job `slot` (pure file
-    /// I/O, no engine access), so this narrower lock is the only thing
-    /// preventing two concurrent uploads from racing onto the same id.
-    upload_lock: parking_lot::Mutex<()>,
     metrics: BackupMetrics,
+    /// The second new backup ids are made of, instead of the clock's.
+    #[cfg(test)]
+    id_clock: parking_lot::Mutex<Option<u64>>,
     /// [`restore::RestoreParams::apply_parked`] of the restores started here.
     #[cfg(test)]
     apply_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
@@ -324,8 +328,9 @@ impl BackupManager {
             control,
             slot: parking_lot::Mutex::new(None),
             restores: parking_lot::RwLock::new(restores),
-            upload_lock: parking_lot::Mutex::new(()),
             metrics: BackupMetrics::default(),
+            #[cfg(test)]
+            id_clock: parking_lot::Mutex::new(None),
             #[cfg(test)]
             apply_parked: None,
             #[cfg(test)]
@@ -357,6 +362,19 @@ impl BackupManager {
         self.scan_pause_ms = pause_ms;
     }
 
+    #[cfg(test)]
+    pub(crate) fn fix_id_clock(&self, secs: u64) {
+        *self.id_clock.lock() = Some(secs);
+    }
+
+    fn id_secs(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(secs) = *self.id_clock.lock() {
+            return secs;
+        }
+        now_secs()
+    }
+
     /// `GET /store-api/metrics` "backup" block.
     pub fn metrics_snapshot(&self) -> BackupMetricsSnapshot {
         BackupMetricsSnapshot {
@@ -381,32 +399,33 @@ impl BackupManager {
         self.slot.lock().clone()
     }
 
-    /// Validates the scope, allocates an id, marks the slot busy, and spawns
-    /// the export. Scope validation is synchronous (unlike restore) because
-    /// a rejected backup never produces any artifact or status entry — this
-    /// is the only chance to tell the caller why.
+    /// Validates the scope, claims an id, marks the slot busy, and spawns
+    /// the export, whose handle tells whether it succeeded. Scope validation
+    /// is synchronous (unlike restore) because a rejected backup never
+    /// produces any artifact or status entry — this is the only chance to
+    /// tell the caller why. A failed claim counts as a failed backup.
     pub async fn start_backup(
         self: &Arc<Self>,
         scope: BackupScope,
         include_auth: bool,
         schedule: Option<String>,
-    ) -> Result<(String, compio::runtime::JoinHandle<()>), BackupError> {
+    ) -> Result<(String, compio::runtime::JoinHandle<bool>), BackupError> {
         let resolved = writer::resolve_scope(&scope, &self.control)?;
 
-        let id = {
+        let (id, part) = {
             let mut slot = self.slot.lock();
             if slot.is_some() {
                 return Err(BackupError::Busy);
             }
             let suffix = schedule.clone().unwrap_or_else(|| scope.slug());
-            let id = self.allocate_backup_id(&suffix);
+            let (id, part) = self.claim_backup_id(&suffix).inspect_err(|_| self.metrics.record_failure())?;
             *slot = Some(RunningJobInfo {
                 id: id.clone(),
                 kind: JobKind::Backup,
                 scope: scope.as_string(),
                 started_at: now_secs(),
             });
-            id
+            (id, part)
         };
 
         let manager = Arc::clone(self);
@@ -417,6 +436,7 @@ impl BackupManager {
             let params = writer::BackupParams {
                 dir: &manager.dir,
                 id: &job_id,
+                part,
                 scope: &scope,
                 include_auth,
                 schedule: schedule.as_deref(),
@@ -431,10 +451,12 @@ impl BackupManager {
                     let duration_ms = started.elapsed().as_millis() as u64;
                     let size_bytes = std::fs::metadata(manager.ndjson_path(&job_id)).map(|m| m.len()).unwrap_or(0);
                     manager.metrics.record_success(schedule.as_deref(), now_secs(), duration_ms, size_bytes);
+                    true
                 }
                 Err(e) => {
                     tracing::warn!("[Backup] job '{job_id}' failed: {e:#}");
                     manager.metrics.record_failure();
+                    false
                 }
             }
         });
@@ -442,22 +464,39 @@ impl BackupManager {
         Ok((id, handle))
     }
 
-    pub(crate) fn allocate_backup_id(&self, suffix: &str) -> String {
-        let base = format!("bk_{}_{suffix}", cron::format_utc_timestamp(now_secs()));
-        if !self.backup_id_taken(&base) {
-            return base;
-        }
-        for n in 2.. {
-            let candidate = format!("{base}_{n}");
-            if !self.backup_id_taken(&candidate) {
-                return candidate;
+    /// Claims the first free id of `bk_<now>_<suffix>`, `…_2`, `…_3` and so on
+    /// with its `.part` file, returned open. The holder keeps that file until
+    /// the archive is there, so no one else gets the id.
+    pub(crate) fn claim_backup_id(&self, suffix: &str) -> Result<(String, std::fs::File), BackupError> {
+        let base = format!("bk_{}_{suffix}", cron::format_utc_timestamp(self.id_secs()));
+        let further = (2..).map(|n| format!("{base}_{n}"));
+        // A test with a broken claim fails instead of hanging.
+        #[cfg(test)]
+        let further = further.take(100);
+        for id in std::iter::once(base.clone()).chain(further) {
+            let claimed = self.try_claim(&id).with_context(|| {
+                format!("cannot create '{}' in backup.dir", writer::part_path(&self.dir, &id).display())
+            });
+            if let Some(part) = claimed.map_err(space_or_other)? {
+                return Ok((id, part));
             }
         }
         unreachable!("directories are finite")
     }
 
-    fn backup_id_taken(&self, id: &str) -> bool {
-        self.dir.join(format!("{id}.ndjson")).exists() || self.dir.join(format!("{id}.ndjson.part")).exists()
+    /// `None` if `id` is taken. Looks for the archive only after the claim:
+    /// before, another job could still publish it.
+    fn try_claim(&self, id: &str) -> std::io::Result<Option<std::fs::File>> {
+        let part = match writer::create_part(&self.dir, id) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(None),
+            created => created?,
+        };
+        let archive = std::fs::symlink_metadata(self.ndjson_path(id));
+        if archive.as_ref().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return Ok(Some(part));
+        }
+        std::fs::remove_file(writer::part_path(&self.dir, id))?;
+        archive.map(|_| None)
     }
 
     /// Marks the slot busy, records a `running` status entry, and spawns the
@@ -601,28 +640,46 @@ impl BackupManager {
     /// Collision-safe scratch path for a streamed upload, before its
     /// identity (checksum-verified manifest -> allocated id) is known. Named
     /// outside the `bk_*.ndjson`/`bk_*.ndjson.part` address space so it is
-    /// invisible to `list_backups`/`backup_id_taken` while streaming.
+    /// invisible to `list_backups`/`claim_backup_id` while streaming.
     pub(crate) fn upload_scratch_path(&self) -> PathBuf {
         self.dir.join(format!("upload-{:016x}.part", rand::random::<u64>()))
     }
 
-    /// Allocates the server-assigned `bk_..._upload[_N]` id and atomically
-    /// renames the validated scratch file onto it (the manifest's own
-    /// id is never adopted). Locked so two concurrent uploads can never race
-    /// onto the same id (uploads don't take the job `slot`).
-    pub(crate) fn finalize_upload(&self, temp_path: &Path) -> Result<String, BackupError> {
-        let _guard = self.upload_lock.lock();
-        let id = self.allocate_backup_id("upload");
-        std::fs::rename(temp_path, self.ndjson_path(&id)).map_err(|e| BackupError::Other(e.into()))?;
-        // The rename itself must survive power loss, not just a clean shutdown.
-        std::fs::File::open(&self.dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| BackupError::Other(e.into()))?;
+    /// Takes over the validated scratch file `temp_path`: claims a
+    /// `bk_..._upload[_N]` id (the manifest's own id is never adopted), moves
+    /// the file onto the claim and publishes it. The moves are one I/O task,
+    /// so they run to their end even if the caller is dropped. On an error the
+    /// scratch file, the claim and the archive are removed.
+    pub(crate) async fn finalize_upload(&self, temp_path: PathBuf) -> Result<String, BackupError> {
+        let id = match self.claim_backup_id("upload") {
+            Ok((id, _)) => id,
+            Err(e) => {
+                if let Some(message) = writer::removal_failure(&temp_path, std::fs::remove_file(&temp_path)) {
+                    tracing::warn!("[Backup] {message}");
+                }
+                return Err(e);
+            }
+        };
+        let (dir, claimed) = (self.dir.clone(), id.clone());
+        let finished = spawn_io(async move {
+            let part = writer::part_path(&dir, &claimed);
+            let (result, left) = match writer::move_file(&temp_path, &part).await {
+                Ok(()) => writer::publish_part(dir, claimed, writer::OnSyncFailure::RemoveArchive).await,
+                Err(e) => {
+                    let left = [writer::remove_after_failure(&temp_path).await, writer::remove_after_failure(&part).await];
+                    (Err(e), left.into_iter().flatten().collect())
+                }
+            };
+            for message in left {
+                tracing::warn!("[Backup] {message}");
+            }
+            result
+        });
+        finished.await.map_err(space_or_other)?;
         Ok(id)
     }
 
-    /// Full manifest-line read for `GET /backups/{id}` and the upload
-    /// response (full manifest fields), alongside the same
+    /// Full manifest-line read for `GET /backups/{id}`, alongside the same
     /// cheap Complete/Incomplete classification `list_backups`/`get_backup`
     /// use (no full SHA-256 pass).
     pub(crate) fn get_backup_manifest(&self, id: &str) -> Result<(writer::ManifestLine, BackupState, u64), BackupError> {
@@ -789,6 +846,17 @@ fn take_interrupted_restores(dir: &Path) -> HashMap<String, RestoreStatus> {
         statuses.insert(status.restore_id.clone(), status);
     }
     statuses
+}
+
+/// The error of a claim or finish in `backup.dir`: [`BackupError::NoSpace`]
+/// if a full volume or quota caused it.
+pub(crate) fn space_or_other(error: anyhow::Error) -> BackupError {
+    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
+    if causes.any(|e| matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))) {
+        BackupError::NoSpace(error)
+    } else {
+        BackupError::Other(error)
+    }
 }
 
 /// Drops the oldest **finished** statuses until one more entry fits under
@@ -1092,7 +1160,7 @@ mod manager_tests {
             let (manager, _e, backup_dir) = make_manager().await;
             // Occupy the base id for this second AND the next, so the assertion
             // holds even when the wall clock rolls over between this now_secs()
-            // call and the one inside allocate_backup_id (no time-flaky
+            // call and the one inside claim_backup_id (no time-flaky
             // tests).
             let now = now_secs();
             for ts in [now, now + 1] {
@@ -1417,6 +1485,205 @@ mod manager_tests {
             assert!(restores.contains_key(&id), "the new restore must never evict itself");
             assert!(!restores.contains_key("rs_old_0"), "the oldest finished status goes first");
             assert!(restores.contains_key(&format!("rs_old_{}", MAX_RESTORE_STATUSES + 4)));
+        })
+    }
+
+    /// A second new backup ids are made of, and its form in them.
+    const CLAIM_SECS: u64 = 1_800_000_000;
+
+    fn claim_id(suffix: &str) -> String {
+        format!("bk_{}_{suffix}", cron::format_utc_timestamp(CLAIM_SECS))
+    }
+
+    /// What a backup job reports, bounded against hanging only.
+    async fn finished(job: compio::runtime::JoinHandle<bool>) -> bool {
+        compio::time::timeout(std::time::Duration::from_secs(10), job).await.expect("the backup never ends").unwrap()
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    // A scheduled backup named like an upload and two uploads of the same
+    // second end up in three archives, none replacing another.
+    #[test]
+    fn backup_id_claim_keeps_uploads_and_a_job_of_the_same_second_apart() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            manager.fix_id_clock(CLAIM_SECS);
+            let store = manager.control.owners_of("default").kv.store("default").await.unwrap();
+            store.put(b"k", b"v").await.unwrap();
+
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, Some("upload".to_string())).await.unwrap();
+            assert_eq!(id, claim_id("upload"));
+            let markers = ["{\"marker\":1}\n", "{\"marker\":2}\n"];
+            let [first, second] = markers.map(|marker| {
+                let path = manager.upload_scratch_path();
+                std::fs::write(&path, marker).unwrap();
+                path
+            });
+            let uploads = futures::future::join(manager.finalize_upload(first), manager.finalize_upload(second));
+            let uploads = compio::time::timeout(std::time::Duration::from_secs(10), uploads).await;
+            let (first, second) = uploads.expect("the uploads never end");
+            assert_eq!([first.unwrap(), second.unwrap()], [claim_id("upload_2"), claim_id("upload_3")]);
+            assert!(finished(job).await);
+
+            let archive = std::fs::read_to_string(manager.ndjson_path(&id)).unwrap();
+            let manifest: writer::ManifestLine = serde_json::from_str(archive.lines().next().unwrap()).unwrap();
+            assert_eq!((manifest.id, manifest.schedule.as_deref()), (id.clone(), Some("upload")));
+            for (upload, marker) in ["upload_2", "upload_3"].into_iter().zip(markers) {
+                assert_eq!(std::fs::read_to_string(manager.ndjson_path(&claim_id(upload))).unwrap(), marker);
+            }
+            assert_eq!(file_names(backup_dir.path()).len(), 3);
+            assert_eq!(manager.metrics_snapshot().failed_total, 0);
+        })
+    }
+
+    #[test]
+    fn backup_id_claim_does_not_write_through_a_link() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            manager.fix_id_clock(CLAIM_SECS);
+            let elsewhere = tempfile::TempDir::new().unwrap();
+            let victim = elsewhere.path().join("victim");
+            let link = backup_dir.path().join(format!("{}.ndjson.part", claim_id("kv")));
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, None).await.unwrap();
+            assert_eq!(id, claim_id("kv_2"));
+            assert!(finished(job).await);
+            assert!(!victim.exists());
+            assert!(link.is_symlink());
+            assert_eq!(manager.get_backup(&id).unwrap().state, BackupState::Complete);
+        })
+    }
+
+    #[test]
+    fn backup_id_claim_skips_a_finished_archive_and_leaves_no_claim() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            manager.fix_id_clock(CLAIM_SECS);
+            write_fake_backup(backup_dir.path(), &claim_id("kv"), "kv", 1000, None, true);
+
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, None).await.unwrap();
+            assert_eq!(id, claim_id("kv_2"));
+            assert_eq!(
+                file_names(backup_dir.path()),
+                [format!("{}.ndjson", claim_id("kv")), format!("{}.ndjson.part", claim_id("kv_2"))]
+            );
+            assert!(finished(job).await);
+        })
+    }
+
+    // A link whose target is gone still holds its name.
+    #[test]
+    fn backup_id_claim_does_not_replace_a_dangling_link() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            manager.fix_id_clock(CLAIM_SECS);
+            let link = manager.ndjson_path(&claim_id("kv"));
+            std::os::unix::fs::symlink(backup_dir.path().join("gone"), &link).unwrap();
+
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, None).await.unwrap();
+            assert_eq!(id, claim_id("kv_2"));
+            assert!(finished(job).await);
+            assert!(link.is_symlink());
+        })
+    }
+
+    #[test]
+    fn backup_id_claim_failure_fails_the_start_with_context() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            manager.fix_id_clock(CLAIM_SECS);
+            crate::storage::test_fault::fail_next_writes(backup_dir.path(), libc::EACCES, 1);
+
+            let error = match manager.start_backup(BackupScope::Kv, false, None).await {
+                Err(BackupError::Other(error)) => format!("{error:#}"),
+                other => panic!("expected an untyped error, got {:?}", other.map(|(id, _)| id)),
+            };
+            let part = backup_dir.path().join(format!("{}.ndjson.part", claim_id("kv")));
+            assert_eq!(
+                error,
+                format!("cannot create '{}' in backup.dir: Permission denied (os error 13)", part.display())
+            );
+            assert!(manager.running_job().is_none());
+            assert_eq!(manager.metrics_snapshot().failed_total, 1);
+
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, None).await.unwrap();
+            assert!(finished(job).await);
+            assert_eq!(manager.get_backup(&id).unwrap().state, BackupState::Complete);
+        })
+    }
+
+    #[test]
+    fn backup_finish_removes_the_part_file_when_the_rename_fails() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, None).await.unwrap();
+            let in_the_way = manager.ndjson_path(&id);
+            std::fs::create_dir(&in_the_way).unwrap();
+            std::fs::write(in_the_way.join("keep"), "").unwrap();
+
+            assert!(!finished(job).await);
+            assert_eq!(file_names(backup_dir.path()), [format!("{id}.ndjson")]);
+            assert!(in_the_way.join("keep").exists());
+            let metrics = manager.metrics_snapshot();
+            assert_eq!((metrics.failed_total, metrics.last_success_at), (1, 0));
+            assert!(manager.running_job().is_none());
+        })
+    }
+
+    // The content of the archive is on disk, so it stays.
+    #[test]
+    fn backup_finish_keeps_the_job_archive_when_the_directory_sync_fails() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            crate::storage::test_fault::fail_syncs_of(backup_dir.path());
+            let (id, job) = manager.start_backup(BackupScope::Kv, false, None).await.unwrap();
+            let succeeded = finished(job).await;
+            crate::storage::test_fault::allow_syncs_of(backup_dir.path());
+
+            assert!(!succeeded);
+            assert_eq!(manager.get_backup(&id).unwrap().state, BackupState::Complete);
+            assert_eq!(file_names(backup_dir.path()), [format!("{id}.ndjson")]);
+            let metrics = manager.metrics_snapshot();
+            assert_eq!((metrics.failed_total, metrics.last_success_at), (1, 0));
+        })
+    }
+
+    #[test]
+    fn backup_finish_upload_that_cannot_be_moved_leaves_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            let missing = backup_dir.path().join("upload-missing.part");
+            let stored = manager.finalize_upload(missing);
+            let stored = compio::time::timeout(std::time::Duration::from_secs(10), stored).await;
+            assert!(stored.expect("the upload never ends").is_err());
+            assert!(file_names(backup_dir.path()).is_empty());
+        })
+    }
+
+    // Something else took the place of the claim: the upload itself goes.
+    #[test]
+    fn backup_finish_upload_that_cannot_replace_its_claim_is_removed() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, backup_dir) = make_manager().await;
+            manager.fix_id_clock(CLAIM_SECS);
+            let path = manager.upload_scratch_path();
+            std::fs::write(&path, "").unwrap();
+            let mut upload = std::pin::pin!(manager.finalize_upload(path));
+            assert!(futures::poll!(upload.as_mut()).is_pending());
+            let claim = backup_dir.path().join(format!("{}.ndjson.part", claim_id("upload")));
+            std::fs::remove_file(&claim).unwrap();
+            std::fs::create_dir(&claim).unwrap();
+
+            let stored = compio::time::timeout(std::time::Duration::from_secs(10), upload).await;
+            assert!(stored.expect("the upload never ends").is_err());
+            assert_eq!(file_names(backup_dir.path()), [format!("{}.ndjson.part", claim_id("upload"))]);
         })
     }
 }

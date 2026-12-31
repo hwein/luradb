@@ -78,6 +78,13 @@ impl From<BackupError> for ApiError {
             BackupError::InvalidId(id) => {
                 ApiError::new(StatusCode::BAD_REQUEST, format!("400 Bad Request: invalid backup id '{id}'"))
             }
+            BackupError::NoSpace(inner) => {
+                tracing::warn!("[Backup API] {inner:#}");
+                ApiError::new(
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    "507 Insufficient Storage: no space left in backup.dir",
+                )
+            }
             BackupError::Other(inner) => {
                 tracing::error!("[Backup API] internal error: {inner:#}");
                 ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "500 Internal Server Error: internal error")
@@ -370,6 +377,7 @@ fn parse_restore_mode(s: &str) -> Result<restore::RestoreMode, ApiError> {
         (status = 400, description = "Invalid scope", body = String, content_type = "text/plain"),
         (status = 404, description = "Scope targets a missing domain", body = String, content_type = "text/plain"),
         (status = 409, description = "A backup or restore job is already running", body = String, content_type = "text/plain"),
+        (status = 500, description = "backup.dir accepts no new file; no job starts", body = String, content_type = "text/plain"),
         (status = 413, description = "The request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 503, description = "Backup is disabled, or scope requires the JSON or relational engine, which is disabled", body = String, content_type = "text/plain"),
     ),
@@ -547,6 +555,7 @@ pub async fn delete_backup(
     responses(
         (status = 201, description = "Archive accepted", body = BackupDetailResponse),
         (status = 400, description = "Invalid backup file — checksum/manifest verification failed", body = String, content_type = "text/plain"),
+        (status = 500, description = "Storing the archive failed; the server removes it again", body = String, content_type = "text/plain"),
         (status = 503, description = "Backup is disabled", body = String, content_type = "text/plain"),
     ),
     tag = "Backup"
@@ -560,9 +569,9 @@ pub async fn upload_backup(
     body: Body,
 ) -> Result<(StatusCode, Json<BackupDetailResponse>), ApiError> {
     let manager = backup_manager(&state)?;
-    let mut scratch = ScratchGuard { path: manager.upload_scratch_path(), keep: false };
+    let scratch = ScratchGuard { path: manager.upload_scratch_path(), keep: false };
 
-    stream_body_to_file(&scratch.path, body).await?;
+    let size_bytes = stream_body_to_file(&scratch.path, body).await?;
 
     let verified = async {
         let archive = restore::Archive::open(&scratch.path).await?;
@@ -584,17 +593,24 @@ pub async fn upload_backup(
         }
     };
 
-    let id = manager.finalize_upload(&scratch.path)?;
-    scratch.keep = true;
+    let id = store_upload(manager, scratch).await?;
 
     log_audit(&admin_name(&state, &headers).await, "backup uploaded", &id);
-    let (_, backup_state, size_bytes) = manager.get_backup_manifest(&id)?;
-    Ok((StatusCode::CREATED, Json(BackupDetailResponse::from_manifest(id, backup_state, size_bytes, manifest))))
+    let response = BackupDetailResponse::from_manifest(id, BackupState::Complete, size_bytes, manifest);
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+/// Hands the scratch file over to `finalize_upload`, which moves or removes
+/// it. The guard lets go first: if the client disconnects meanwhile, the
+/// finish goes on and still needs the file.
+async fn store_upload(manager: &BackupManager, mut scratch: ScratchGuard) -> Result<String, BackupError> {
+    scratch.keep = true;
+    manager.finalize_upload(scratch.path.clone()).await
 }
 
 /// Deletes the upload scratch file on every exit path, including the handler
 /// future being dropped mid-stream (client disconnect) — no error arm sees
-/// that one. Defused once `finalize_upload` renamed the file away. `Drop`
+/// that one. Defused when `store_upload` hands the file over. `Drop`
 /// cannot await, hence the blocking remove.
 struct ScratchGuard {
     path: std::path::PathBuf,
@@ -610,8 +626,8 @@ impl Drop for ScratchGuard {
 }
 
 /// Writes the request body to `path` as it arrives — no full-body buffering
-/// (no RAM copy).
-async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<(), ApiError> {
+/// (no RAM copy). Returns its size.
+async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<u64, ApiError> {
     let mut options = compio::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     let file = engine_runtime::open(path.to_path_buf(), options).await.map_err(|e| BackupError::Other(e.into()))?;
@@ -626,7 +642,7 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<(), A
         pos += chunk.len() as u64;
     }
     engine_runtime::sync(&file, false).await.map_err(|e| BackupError::Other(e.into()))?;
-    Ok(())
+    Ok(pos)
 }
 
 #[utoipa::path(
@@ -1208,6 +1224,151 @@ mod tests {
             assert_eq!(status, StatusCode::OK);
             let list: serde_json::Value = serde_json::from_str(&list_body).unwrap();
             assert!(list["backups"].as_array().unwrap().iter().any(|b| b["id"] == json!(uploaded_id)));
+        })
+    }
+
+    fn file_names(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    /// Backs everything up through `manager`; the id and bytes of the archive.
+    async fn source_backup(manager: &Arc<BackupManager>) -> (String, Vec<u8>) {
+        let (id, job) = manager.start_backup(BackupScope::All, false, None).await.unwrap();
+        let ended = compio::time::timeout(std::time::Duration::from_secs(10), job).await;
+        assert!(ended.expect("the backup never ends").unwrap());
+        let bytes = std::fs::read(manager.ndjson_path(&id)).unwrap();
+        (id, bytes)
+    }
+
+    async fn post(app: &Router, uri: &str, body: impl Into<Body>) -> (StatusCode, HeaderMap, String) {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(body.into())
+            .unwrap();
+        let response = compio::time::timeout(std::time::Duration::from_secs(10), app.clone().oneshot(request)).await;
+        let response = response.expect("the request never ends").unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, headers, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    const NO_SPACE: &str = "507 Insufficient Storage: no space left in backup.dir";
+
+    #[test]
+    fn backup_id_claim_failure_answers_500_or_507() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, dir) = make_state(Some(enabled_backup_config()), false).await;
+            let backup_dir = dir.path().join("backups");
+            let manager = Arc::clone(state.backup_manager.as_ref().unwrap());
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            let (source, archive) = source_backup(&manager).await;
+
+            for (errno, status, text) in [
+                (libc::EACCES, StatusCode::INTERNAL_SERVER_ERROR, "500 Internal Server Error: internal error"),
+                (libc::ENOSPC, StatusCode::INSUFFICIENT_STORAGE, NO_SPACE),
+                (libc::EDQUOT, StatusCode::INSUFFICIENT_STORAGE, NO_SPACE),
+            ] {
+                crate::storage::test_fault::fail_next_writes(&backup_dir, errno, 1);
+                let (got, headers, body) = post(&app, "/store-api/backups", r#"{"scope":"kv:default"}"#).await;
+                assert_eq!((got, body.as_str()), (status, text), "errno {errno}");
+                let retry_after = headers.get(header::RETRY_AFTER).map(|value| value.to_str().unwrap());
+                assert_eq!(retry_after, (status == StatusCode::INSUFFICIENT_STORAGE).then_some("5"), "errno {errno}");
+            }
+            let (_, metrics) = request(&app, Method::GET, "/store-api/metrics", None, None).await;
+            let metrics: serde_json::Value = serde_json::from_str(&metrics).unwrap();
+            assert_eq!(metrics["backup"]["failed_total"], json!(3));
+            assert_eq!(metrics["backup"]["running"], serde_json::Value::Null);
+
+            crate::storage::test_fault::fail_next_writes(&backup_dir, libc::ENOSPC, 1);
+            let (status, _, body) = post(&app, "/store-api/backups/upload", archive).await;
+            assert_eq!((status, body.as_str()), (StatusCode::INSUFFICIENT_STORAGE, NO_SPACE));
+            assert_eq!(file_names(&backup_dir), [format!("{source}.ndjson")]);
+        })
+    }
+
+    // A failed upload takes its archive back, and the same upload works later.
+    #[test]
+    fn backup_finish_failed_upload_keeps_no_archive() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, dir) = make_state(Some(enabled_backup_config()), false).await;
+            let backup_dir = dir.path().join("backups");
+            let manager = Arc::clone(state.backup_manager.as_ref().unwrap());
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            let (source, archive) = source_backup(&manager).await;
+            let listed = async || {
+                let (status, body) = request(&app, Method::GET, "/store-api/backups", None, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+                list["backups"].as_array().unwrap().iter().map(|b| b["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            };
+
+            crate::storage::test_fault::fail_syncs_of(&backup_dir);
+            let (status, _, body) = post(&app, "/store-api/backups/upload", archive.clone()).await;
+            crate::storage::test_fault::allow_syncs_of(&backup_dir);
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+            assert_eq!(listed().await, [source.as_str()]);
+            assert_eq!(file_names(&backup_dir), [format!("{source}.ndjson")]);
+
+            let (status, _, body) = post(&app, "/store-api/backups/upload", archive.clone()).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let stored: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!((&stored["state"], &stored["size_bytes"]), (&json!("complete"), &json!(archive.len())));
+            assert_eq!(listed().await.len(), 2);
+        })
+    }
+
+    // A client that disconnects once the finish has begun does not stop it.
+    #[test]
+    fn backup_finish_dropped_upload_still_finishes() {
+        crate::core::engine_runtime::block_on(async {
+            const SECS: u64 = 1_800_000_000;
+            let (state, dir) = make_state(Some(enabled_backup_config()), false).await;
+            let backup_dir = dir.path().join("backups");
+            let manager = Arc::clone(state.backup_manager.as_ref().unwrap());
+            manager.fix_id_clock(SECS);
+            let path = manager.upload_scratch_path();
+            std::fs::write(&path, "{\"marker\":1}\n").unwrap();
+
+            let first_poll = futures::FutureExt::now_or_never(store_upload(&manager, ScratchGuard { path, keep: false }));
+            assert!(first_poll.is_none(), "the finish must wait for its I/O");
+
+            let id = format!("bk_{}_upload", crate::backup::cron::format_utc_timestamp(SECS));
+            let archive = manager.ndjson_path(&id);
+            for _ in 0..500 {
+                if archive.exists() {
+                    break;
+                }
+                compio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(file_names(&backup_dir), [format!("{id}.ndjson")]);
+            assert_eq!(std::fs::read_to_string(&archive).unwrap(), "{\"marker\":1}\n");
+        })
+    }
+
+    #[test]
+    fn backup_finish_full_directory_answers_507() {
+        crate::core::engine_runtime::block_on(async {
+            let failed = |errno| anyhow::Error::new(std::io::Error::from_raw_os_error(errno));
+            let answer = async |error: BackupError| {
+                let response = axum::response::IntoResponse::into_response(ApiError::from(error));
+                let status = response.status();
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            };
+            let finish = |errno| crate::backup::space_or_other(failed(errno).context("cannot move 'a' to 'b'"));
+            for errno in [libc::ENOSPC, libc::EDQUOT] {
+                let full = (StatusCode::INSUFFICIENT_STORAGE, NO_SPACE.to_string());
+                assert_eq!(answer(finish(errno)).await, full, "errno {errno}");
+            }
+            assert_eq!(answer(finish(libc::EIO)).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+            // Only the claim and the finish of an archive speak of backup.dir.
+            let elsewhere = BackupError::Other(failed(libc::ENOSPC));
+            assert_eq!(answer(elsewhere).await.0, StatusCode::INTERNAL_SERVER_ERROR);
         })
     }
 

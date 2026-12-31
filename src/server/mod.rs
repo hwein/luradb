@@ -2629,6 +2629,48 @@ mod tests {
         }
     }
 
+    // The upload of a started server takes lines up to the limit its own size
+    // settings give, not the one of the default settings.
+    #[test]
+    fn archive_line_limit_reaches_the_server_start() {
+        use crate::backup::restore::tests::{body_of, kv_line_of_length, reseal, too_long_text};
+        const MAX_VALUE: usize = 2_097_152;
+        let mut cfg = LuraConfig::default();
+        cfg.lsm.max_value_size = MAX_VALUE;
+        let limit = crate::backup::archive_line_limit(&cfg);
+        with_tuned_server(
+            |cfg| cfg.lsm.max_value_size = MAX_VALUE,
+            |addr| async move {
+                assert!(limit > 3_212_800, "{limit}");
+                let (status, body) = request(addr, &with_body("POST", "/store-api/backups", r#"{"scope": "all"}"#)).await;
+                assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+                let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
+                assert_eq!(when_finished(addr, &format!("/store-api/backups/{id}")).await["state"], json!("complete"));
+                let (status, archive) = request(addr, &get(&format!("/store-api/backups/{id}/download"))).await;
+                assert_eq!(status, 200);
+
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = dir.path().join("archive");
+                std::fs::write(&path, archive).unwrap();
+                let body = body_of(&path);
+                let upload = async |len: usize| {
+                    reseal(&path, &[body.as_slice(), &[kv_line_of_length(len)]].concat());
+                    let archive = std::fs::read(&path).unwrap();
+                    let head = format!(
+                        "POST /store-api/backups/upload HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        archive.len()
+                    );
+                    let (status, answer) = request(addr, &[head.as_bytes(), &archive].concat()).await;
+                    (status, String::from_utf8(answer).unwrap())
+                };
+                let (status, answer) = upload(limit).await;
+                assert_eq!(status, 201, "{answer}");
+                let refused = too_long_text(body.len() + 1, limit + 1, limit);
+                assert_eq!(upload(limit + 1).await, (400, format!("400 Bad Request: invalid backup file: {refused}")));
+            },
+        );
+    }
+
     /// The `shards` list of a `/health` body.
     fn shard_statuses(body: &[u8]) -> Value {
         serde_json::from_slice::<Value>(body).unwrap()["shards"].clone()

@@ -683,7 +683,7 @@ fn init_backup(
             "backup.enabled is true but auth.enabled is false — any client that reaches this port can create and download full backups."
         );
     }
-    let manager = backup::BackupManager::new(&cfg.backup, Arc::clone(control))?;
+    let manager = backup::BackupManager::new(&cfg.backup, Arc::clone(control), backup::archive_line_limit(cfg))?;
     #[cfg(test)]
     super::test_hook::register_backup(&cfg.storage.system_dir, &manager);
     let scheduler = Arc::new(backup::scheduler::BackupScheduler::new(Arc::clone(&manager), &cfg.backup.schedule)?);

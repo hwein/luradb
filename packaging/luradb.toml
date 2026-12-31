@@ -136,9 +136,11 @@ reader_queue_capacity = 4096
 vlog_inline_threshold = 1024
 # MemTable size in bytes (keys plus stored values) at which it is written to disk.
 memtable_size_threshold = 4194304
+# Also sets the longest backup archive line this server restores (see [backup]).
 # Longest stored key in bytes, including the internal domain prefix. Must leave
 # room for domains.max_user_key_length plus the 19-byte prefix.
 max_key_length = 512
+# Also sets the longest backup archive line this server restores (see [backup]).
 # Largest value in bytes; larger writes are rejected.
 # A value written over REST arrives in one request body of at most
 # 2097152 bytes (2 MiB); a higher limit has no effect there.
@@ -235,11 +237,13 @@ sstable_dir = "luradb_json_sstables"
 bulk_body_limit_bytes = 67108864
 
 [json.lsm]
+# Also sets the longest backup archive line this server restores (see [backup]).
 # Longest document key in bytes plus the 21-byte internal prefix; document
 # keys get at most 256 bytes. Index entries take keys of up to 696 bytes
 # whatever this value is. Raised at the start, with a warning, below
 # 19 + domains.max_name_length.
 max_key_length = 256
+# Also sets the longest backup archive line this server restores (see [backup]).
 # Largest stored document in bytes.
 # A single document arrives in one request body of at most 2097152 bytes (2 MiB);
 # a bulk load takes larger ones.
@@ -266,6 +270,7 @@ sstable_dir = "luradb_rel_sstables"
 # Catalog entries are held in memory.
 # A restore fails at the first table or view beyond it.
 max_tables_per_domain = 256
+# Also sets the longest backup archive line this server restores (see [backup]).
 # Largest encoded row in bytes; the storage accepts values up to this or
 # 512 KiB, whichever is larger.
 # A row written through the row endpoints arrives in one request body of at most
@@ -285,6 +290,7 @@ allow_unindexed_joins = false
 import_body_limit_bytes = 67108864
 
 [rel.lsm]
+# Also sets the longest backup archive line this server restores (see [backup]).
 # Longest stored key in bytes; it bounds primary-key and index values. Raised at
 # the start, with a warning, below 23 + domains.max_name_length.
 max_key_length = 256
@@ -389,6 +395,9 @@ snapshot_interval_ms = 100
 kick_blocking_client_after_secs = 0
 
 # Backups on demand and by schedule.
+# The size limits of [lsm], [json.lsm], [rel] and [rel.lsm] also set the longest line of
+# a backup archive this server restores (3212800 bytes with the values shipped here);
+# a backup with a longer line warns, and an upload or restore refuses the archive.
 [backup]
 # Enables backups; while off, the backup endpoints answer 503.
 enabled = false

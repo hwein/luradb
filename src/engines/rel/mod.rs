@@ -73,7 +73,7 @@ use std::sync::{Arc, OnceLock};
 
 /// The storage value limit is the larger of this and `rel.max_row_size`:
 /// catalog entries keep their room, and rows may grow past it.
-const LSM_MIN_VALUE_SIZE_LIMIT: usize = 512 * 1024;
+pub(crate) const LSM_MIN_VALUE_SIZE_LIMIT: usize = 512 * 1024;
 
 /// Catalog limits.
 const MAX_COLUMNS: usize = 128;

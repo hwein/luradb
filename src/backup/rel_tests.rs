@@ -3,10 +3,14 @@
 //! `restore` into fresh servers and compared through SQL and the catalog.
 
 use super::journal::{next_steps, read_interrupted_restores, RestoreFailed};
+use super::restore::tests::{body_of, line_with, longest_line_of};
 use super::restore::{run_restore, RestoreMode, RestoreOutcome, RestoreParams};
 use super::writer::{create_part, resolve_scope, run_backup, BackupParams};
-use super::{log_interrupted_restores, BackupError, BackupManager, BackupScope, JobStop, RestoreState, RestoreStatus};
-use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelLsmConfig, RelStoreConfig};
+use super::{
+    archive_line_limit, log_interrupted_restores, BackupError, BackupManager, BackupScope, JobStop, RestoreState,
+    RestoreStatus, RESTORE_BATCH_BYTES,
+};
+use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, LuraConfig, RelLsmConfig, RelStoreConfig};
 use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
 use crate::core::wal::WriteAheadLog;
 use crate::engines::json::{JsonDomainPurger, JsonEngine};
@@ -175,6 +179,7 @@ impl Server {
             stop: &self.stop,
             scan_batch_size: 7,
             scan_pause_ms: 0,
+            line_limit: archive_line_limit(&LuraConfig::default()),
         };
         run_backup(params).await.unwrap();
         out.join(format!("{id}.ndjson"))
@@ -201,6 +206,8 @@ impl Server {
             stop: &self.stop,
             scan_batch_size: 7,
             scan_pause_ms: 0,
+            line_limit: archive_line_limit(&LuraConfig::default()),
+            batch_bytes: RESTORE_BATCH_BYTES,
             journal: None,
             prepare_parked: None,
             step_parked: None,
@@ -894,8 +901,7 @@ fn a_refused_relational_row_fails_the_restore_job() {
         reseal(&path, &body);
 
         let dst = server(1, false, true).await;
-        let config = BackupConfig { enabled: true, dir: dir.path().to_string_lossy().into_owned(), schedule: Vec::new() };
-        let manager = BackupManager::new(&config, Arc::clone(&dst.control)).unwrap();
+        let manager = manager_over(&dst, dir.path());
         let (id, job) = manager.start_restore("bk_bad_row", RestoreMode::FailIfExists, None, false).await.unwrap();
         job.await.unwrap();
 
@@ -935,8 +941,7 @@ fn restore_checks_archive_with_a_refused_table_fails_the_job_naming_domain_and_t
         reseal(&path, &body);
 
         let dst = server(1, false, true).await;
-        let config = BackupConfig { enabled: true, dir: dir.path().to_string_lossy().into_owned(), schedule: Vec::new() };
-        let manager = BackupManager::new(&config, Arc::clone(&dst.control)).unwrap();
+        let manager = manager_over(&dst, dir.path());
         let (id, job) = manager.start_restore("bk_bad_table", RestoreMode::FailIfExists, None, false).await.unwrap();
         compio::time::timeout(Duration::from_secs(10), job).await.expect("the job never ends").unwrap();
 
@@ -1036,11 +1041,13 @@ fn restore_changed_archive_reports_the_change_instead_of_a_table_error() {
                 line["columns"][1]["type"] = json!("TEXX");
             }
         });
+        // Sealed like the change, so that both have the same size.
+        reseal(&path, &edited_body(&path, |_| {}));
         let size = std::fs::metadata(&path).unwrap().len();
 
         let dst = server(1, false, true).await;
         dst.create("f").await;
-        dst.sql("f", "CREATE TABLE old_t (id INTEGER PRIMARY KEY)", &[]).await;
+        dst.sql("f", "CREATE TABLE old_t(id INTEGER PRIMARY KEY)", &[]).await;
         let _purging = dst.purging();
         let params = dst.params(dir.path(), "bk_src", RestoreMode::Replace);
         let err = restore_during(params, || reseal(&path, &changed)).await.unwrap_err();
@@ -2011,7 +2018,7 @@ fn restore_abort_lists_a_created_domain_it_could_not_delete() {
 
 fn manager_over(dst: &Server, dir: &Path) -> Arc<BackupManager> {
     let config = BackupConfig { enabled: true, dir: dir.to_string_lossy().into_owned(), schedule: Vec::new() };
-    BackupManager::new(&config, Arc::clone(&dst.control)).unwrap()
+    BackupManager::new(&config, Arc::clone(&dst.control), archive_line_limit(&LuraConfig::default())).unwrap()
 }
 
 /// The status of a restore of `backup` through `manager` once it ended.
@@ -2972,6 +2979,77 @@ fn shutdown_jobs_restore_reads_on_with_one_checkpoint_per_batch() {
         beside(run_bounded(params), act).await.unwrap_err();
         // One in the three lines up to the error, three in the six after it.
         assert_eq!(dst.stop.reached.lock()["apply"], 1 + 3);
+    })
+}
+
+#[test]
+fn archive_line_backup_records_a_long_view_line() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT)", &[]).await;
+        src.sql("f", "INSERT INTO t VALUES (1, 'short')", &[]).await;
+        let view = format!("CREATE VIEW v AS SELECT id FROM t WHERE n <> '{}'", "x".repeat(2_000));
+        src.sql("f", &view, &[]).await;
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_f", BackupScope::RelDomain("f".to_string())).await;
+
+        let body = body_of(&path);
+        let (number, len) = line_with(&body, r#""t":"rel-view""#);
+        for (i, line) in body.iter().enumerate().skip(1) {
+            assert!(i + 1 == number || line.len() + 1 < len, "{line}");
+        }
+        assert_eq!(longest_line_of(&path), len);
+    })
+}
+
+// `s1` goes out ahead of a line that holds no row, `t1` with the change of
+// the table, `u1` and `u2` as a full batch, each of which starts the count again.
+#[test]
+fn restore_batch_bytes_flushes_table_rows_at_the_limit() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE s (id INTEGER PRIMARY KEY AUTOINCREMENT, n TEXT)", &[]).await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT)", &[]).await;
+        src.sql("f", "CREATE TABLE u (id INTEGER PRIMARY KEY, n TEXT)", &[]).await;
+        let text = |name: &str, len: usize| format!("{name}{}", "-".repeat(len - name.len()));
+        src.sql("f", "INSERT INTO s (n) VALUES (?)", &[json!(text("s1", 100))]).await;
+        for (table, id, name) in [("t", 1, "t1"), ("u", 1, "u1"), ("u", 2, "u2"), ("u", 3, "u3")] {
+            let insert = format!("INSERT INTO {table} VALUES (?, ?)");
+            src.sql("f", &insert, &[json!(id), json!(text(name, 1_000))]).await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::RelDomain("f".to_string())).await;
+        let original = std::fs::read(&path).unwrap();
+        let mut body = body_of(&path);
+        let [s1, t1, u1, u2, u3] = ["s1-", "t1-", "u1-", "u2-", "u3-"].map(|part| line_with(&body, part));
+        let seq = line_with(&body, r#""t":"rel-seq""#);
+        assert_eq!([seq.0, t1.0, u1.0, u2.0, u3.0], [1, 2, 3, 4, 5].map(|i| s1.0 + i));
+        let b = u1.1 + u2.1;
+        assert!(t1.1 == u2.1 && s1.1 + t1.1 < b);
+        body[u3.0 - 1] = body[u3.0 - 1].replace("u3-", "w3-");
+
+        for (batch_bytes, u) in [(b, vec!["u1", "u2"]), (b + 1, vec!["u1", "u2", "w3"])] {
+            std::fs::write(&path, &original).unwrap();
+            let dst = server(1, false, true).await;
+            dst.create("f").await;
+            let _purging = dst.purging();
+            let params = RestoreParams { batch_bytes, ..dst.params(out.path(), "bk_src", RestoreMode::Replace) };
+            let err = restore_during(params, || reseal(&path, &body)).await.unwrap_err();
+            assert_eq!(err.to_string(), ARCHIVE_CHANGED);
+            for (table, expected) in [("s", vec!["s1"]), ("t", vec!["t1"]), ("u", u)] {
+                let rows = dst.rows("f", &format!("SELECT n FROM {table} ORDER BY id")).await;
+                let names: Vec<_> = rows
+                    .iter()
+                    .map(|row| match &row[0] {
+                        ScalarValue::Text(n) => &n[..2],
+                        other => panic!("expected text, got {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(names, expected, "{table} at {batch_bytes} bytes");
+            }
+        }
     })
 }
 

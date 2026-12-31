@@ -214,7 +214,8 @@ mod tests {
             dir: backup_dir.path().to_string_lossy().into_owned(),
             schedule: Vec::new(),
         };
-        let manager = BackupManager::new(&config, control).unwrap();
+        let line_limit = crate::backup::archive_line_limit(&crate::config::LuraConfig::default());
+        let manager = BackupManager::new(&config, control, line_limit).unwrap();
         (manager, engine_dir, backup_dir)
     }
 
@@ -639,7 +640,12 @@ mod tests {
         let mut content = serde_json::to_string(&manifest).unwrap();
         content.push('\n');
         if complete {
-            let checksum = writer::ChecksumLine { t: "checksum".to_string(), sha256: "deadbeef".to_string(), lines: 1 };
+            let checksum = writer::ChecksumLine {
+                t: "checksum".to_string(),
+                sha256: "deadbeef".to_string(),
+                lines: 1,
+                longest_line: 0,
+            };
             content.push_str(&serde_json::to_string(&checksum).unwrap());
             content.push('\n');
         }

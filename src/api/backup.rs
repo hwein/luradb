@@ -427,7 +427,7 @@ pub async fn list_backups(State(state): State<AppState>) -> Result<Json<BackupLi
     params(("id" = String, Path, description = "Backup id")),
     responses(
         (status = 200, description = "Backup details", body = BackupDetailResponse),
-        (status = 400, description = "Invalid backup id", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid backup id, or a manifest line over 64 KiB", body = String, content_type = "text/plain"),
         (status = 404, description = "Backup not found", body = String, content_type = "text/plain"),
         (status = 503, description = "Backup is disabled", body = String, content_type = "text/plain"),
     ),
@@ -558,7 +558,7 @@ pub async fn delete_backup(
     request_body(content = String, description = "NDJSON backup archive, raw bytes streamed to disk (no multipart)"),
     responses(
         (status = 201, description = "Archive accepted", body = BackupDetailResponse),
-        (status = 400, description = "Invalid backup file — checksum/manifest verification failed", body = String, content_type = "text/plain"),
+        (status = 400, description = "Invalid backup file — checksum, manifest or line length verification failed", body = String, content_type = "text/plain"),
         (status = 500, description = "Storing the archive failed; the server removes it again", body = String, content_type = "text/plain"),
         (status = 503, description = "Backup is disabled", body = String, content_type = "text/plain"),
     ),
@@ -567,6 +567,8 @@ pub async fn delete_backup(
 /// Streams the request body to `backup.dir`, verifies its checksum and
 /// manifest, then assigns it a fresh server-side id (`bk_..._upload[_N]`) —
 /// the id in the manifest is never adopted. Invalid archives are discarded.
+/// An archive whose manifest line is over 64 KiB, or with a line longer than
+/// this server's key and value size limits allow, is rejected with 400.
 pub async fn upload_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -579,7 +581,7 @@ pub async fn upload_backup(
 
     let verified = async {
         let archive = restore::Archive::open(&scratch.path).await?;
-        restore::verify_and_scan(&archive, None).await
+        restore::verify_and_scan(&archive, manager.line_limit, None).await
     };
     let manifest = match verified.await {
         Ok(scan) => scan.manifest,
@@ -686,6 +688,8 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<u64, 
 /// _next_. After a crash, the next start lists the domains it may have changed.
 /// Back up the current state before a restore with mode replace, and do not
 /// write to its target domains while it runs.
+/// A restore fails before it writes anything when a line of the archive is
+/// longer than this server's key and value size limits allow.
 pub async fn restore_backup(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -749,6 +753,9 @@ pub async fn get_restore_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backup::restore::tests::{
+        body_of, kv_line_of_length, manifest_of_length, reseal, too_long_text, MANIFEST_TOO_LONG,
+    };
     use crate::config::BackupConfig;
     use crate::engines::lsm::domain::now_secs;
     use axum::body::to_bytes;
@@ -805,7 +812,8 @@ mod tests {
             None => None,
             Some(cfg) => {
                 let cfg = BackupConfig { dir: dir.path().join("backups").to_string_lossy().into_owned(), ..cfg };
-                Some(BackupManager::new(&cfg, Arc::clone(&control)).unwrap())
+                let line_limit = crate::backup::archive_line_limit(&crate::config::LuraConfig::default());
+                Some(BackupManager::new(&cfg, Arc::clone(&control), line_limit).unwrap())
             }
         };
 
@@ -1481,6 +1489,62 @@ mod tests {
         })
     }
 
+    fn refused(text: &str) -> (StatusCode, String) {
+        (StatusCode::BAD_REQUEST, format!("400 Bad Request: invalid backup file: {text}"))
+    }
+
+    #[test]
+    fn archive_line_read_upload_refuses_an_oversized_manifest() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, dir) = make_state(Some(enabled_backup_config()), false).await;
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            // The length counts before the format version.
+            for format_version in [3, 99] {
+                let path = dir.path().join("archive");
+                reseal(&path, &[manifest_of_length("bk_x", format_version, 65_537)]);
+                let (status, _, body) = post(&app, "/store-api/backups/upload", std::fs::read(&path).unwrap()).await;
+                assert_eq!((status, body), refused(MANIFEST_TOO_LONG), "version {format_version}");
+                assert!(file_names(&dir.path().join("backups")).is_empty());
+            }
+        })
+    }
+
+    #[test]
+    fn archive_line_read_upload_refuses_a_longer_line() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, dir) = make_state(Some(enabled_backup_config()), false).await;
+            state.registry.store("default").await.unwrap().put(b"k1", b"v1").await.unwrap();
+            let manager = Arc::clone(state.backup_manager.as_ref().unwrap());
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            let scope = BackupScope::KvDomain("default".to_string());
+            let (id, job) = manager.start_backup(scope, false, None).await.unwrap();
+            assert!(job.await.unwrap());
+            let mut body = body_of(&manager.ndjson_path(&id));
+            manager.delete_backup(&id).unwrap();
+            body.push(kv_line_of_length(3_212_801));
+            let path = dir.path().join("archive");
+            reseal(&path, &body);
+
+            let (status, _, answer) = post(&app, "/store-api/backups/upload", std::fs::read(&path).unwrap()).await;
+            assert_eq!((status, answer), refused(&too_long_text(body.len(), 3_212_801, 3_212_800)));
+            assert!(file_names(&dir.path().join("backups")).is_empty());
+        })
+    }
+
+    #[test]
+    fn archive_line_read_details_and_restore_refuse_an_oversized_manifest() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, dir) = make_state(Some(enabled_backup_config()), false).await;
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            reseal(&dir.path().join("backups/bk_b.ndjson"), &[manifest_of_length("bk_b", 3, 65_537)]);
+
+            let details = request(&app, Method::GET, "/store-api/backups/bk_b", None, None).await;
+            assert_eq!(details, refused(MANIFEST_TOO_LONG));
+            let restore = request(&app, Method::POST, "/store-api/backups/bk_b/restore", Some("{}"), None).await;
+            assert_eq!(restore, refused(MANIFEST_TOO_LONG));
+        })
+    }
+
     // Happy-path wiring proof: restore with into_domain remap -> status
     // polling reaches "complete" with the expected counts.
     #[test]
@@ -1655,7 +1719,12 @@ mod tests {
         let mut content = serde_json::to_string(&manifest).unwrap();
         content.push('\n');
         if complete {
-            let checksum = writer::ChecksumLine { t: "checksum".to_string(), sha256: "deadbeef".to_string(), lines: 1 };
+            let checksum = writer::ChecksumLine {
+                t: "checksum".to_string(),
+                sha256: "deadbeef".to_string(),
+                lines: 1,
+                longest_line: 0,
+            };
             content.push_str(&serde_json::to_string(&checksum).unwrap());
             content.push('\n');
         }

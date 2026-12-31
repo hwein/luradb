@@ -8,7 +8,7 @@ use super::writer::{
     is_supported_format, maybe_pause, ChecksumLine, DocLine, JsonDomainLine, JsonIndexLine, KvDomainLine, KvLine,
     ManifestLine, RelDefault, RelDomainLine, RelRowLine, RelSeqLine, RelTableLine, RelViewLine,
 };
-use super::{BackupError, JobStop, MAX_LINE_BYTES};
+use super::{manifest_too_long, BackupError, JobStop, LINE_LIMIT_KEYS, MANIFEST_LINE_BYTES};
 use crate::auth::handlers::{bad_request, valid_name, INVALID_USER_NAME, USER_NOT_FOUND};
 use crate::auth::middleware::split_permission_domain;
 use crate::auth::{DomainPermission, UserRecord};
@@ -68,6 +68,11 @@ pub(crate) struct RestoreParams<'a> {
     pub stop: &'a JobStop,
     pub scan_batch_size: usize,
     pub scan_pause_ms: u64,
+    /// The longest line after the manifest it reads.
+    pub line_limit: usize,
+    /// Raw line bytes at which gathered documents or rows are written, however
+    /// few they are.
+    pub batch_bytes: usize,
     /// `<restore_id>.restore`, created with the first step that changes a
     /// domain; the caller removes it once the restore has ended, unless the
     /// server's stop ended it.
@@ -138,7 +143,7 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
         stop: params.stop,
         scan_batch_size: params.scan_batch_size,
     };
-    let mut scan = verify_and_scan(&archive, Some(&checks)).await?;
+    let mut scan = verify_and_scan(&archive, params.line_limit, Some(&checks)).await?;
     // An archive with JSON or relational data cannot be applied without that
     // engine — silently dropping it would be data loss. Its domain lines
     // alone need no engine.
@@ -255,6 +260,16 @@ pub(crate) struct ArchiveChecks<'a> {
     pub scan_batch_size: usize,
 }
 
+impl ArchiveChecks<'_> {
+    /// The checkpoint after the `line_count`-th line, if one is due.
+    async fn checkpoint(&self, line_count: u64) -> Result<(), BackupError> {
+        if line_count.is_multiple_of(self.scan_batch_size as u64) {
+            self.stop.check("scan").await?;
+        }
+        Ok(())
+    }
+}
+
 /// Checks the relational lines of an archive in order, without writing, as
 /// the apply pass will find them: every target domain starts out empty there.
 struct RelPrecheck<'a> {
@@ -335,11 +350,13 @@ pub(crate) struct ArchiveScan {
 /// the data line, so an archive could otherwise write past those checks into
 /// a live domain. With `checks`, the first relational line the apply pass
 /// would fail at goes into [`ArchiveScan::refusal`]; a wrong checksum or
-/// format fails the scan itself. The upload endpoint
-/// (`crate::api::backup`) passes no `checks`: an archive need not fit this
-/// server.
+/// format fails the scan itself, and so does a line longer than `line_limit`,
+/// reported only once the checksum has shown the archive to be intact. The
+/// upload endpoint (`crate::api::backup`) passes no `checks`: beyond the
+/// length of its lines, an archive need not fit this server.
 pub(crate) async fn verify_and_scan(
     archive: &Archive,
+    line_limit: usize,
     checks: Option<&ArchiveChecks<'_>>,
 ) -> anyhow::Result<ArchiveScan> {
     let mut reader = ArchiveReader::new(archive);
@@ -361,9 +378,29 @@ pub(crate) async fn verify_and_scan(
     let mut sha256: Option<String> = None;
     let mut manifest_line: Option<ManifestLine> = None;
     let mut raw: Vec<u8> = Vec::new();
+    let mut too_long: Option<BackupError> = None;
 
-    while read_line_capped(&mut reader, &mut raw, MAX_LINE_BYTES, line_too_long).await? > 0 {
-        bytes += raw.len() as u64;
+    loop {
+        let line = if line_count == 0 {
+            match read_line_capped(&mut reader, &mut raw, MANIFEST_LINE_BYTES, manifest_too_long).await? {
+                0 => ScanLine::End,
+                len => ScanLine::Line(len),
+            }
+        } else {
+            read_scan_line(&mut reader, &mut raw, line_limit, &mut hasher).await?
+        };
+        match line {
+            ScanLine::End => break,
+            ScanLine::Line(len) => bytes += len as u64,
+            ScanLine::TooLong(len) => {
+                line_count += 1;
+                too_long.get_or_insert_with(|| line_too_long(line_count, len, line_limit));
+                if let Some(checks) = checks {
+                    checks.checkpoint(line_count).await?;
+                }
+                continue;
+            }
+        }
         // The writer never emits blank lines; rejecting them keeps the
         // guarantee exact that every file byte before the checksum line went
         // into the hash.
@@ -398,17 +435,20 @@ pub(crate) async fn verify_and_scan(
                 ))
                 .into());
             }
-            let computed = hex::encode(hasher.finalize());
+            let computed = hex::encode(hasher.finalize_reset());
             if computed != checksum.sha256 {
                 return Err(BackupError::InvalidBackupFile("checksum mismatch".to_string()).into());
             }
             // Anything after the checksum line is outside the verified
             // range and would otherwise reach the apply pass unchecked.
-            if read_line_capped(&mut reader, &mut raw, MAX_LINE_BYTES, line_too_long).await? > 0 {
+            if !matches!(read_scan_line(&mut reader, &mut raw, line_limit, &mut hasher).await?, ScanLine::End) {
                 return Err(BackupError::InvalidBackupFile(
                     "data after the checksum line".to_string(),
                 )
                 .into());
+            }
+            if let Some(too_long) = too_long {
+                return Err(too_long.into());
             }
             sha256 = Some(computed);
             break;
@@ -444,9 +484,7 @@ pub(crate) async fn verify_and_scan(
         hasher.update(&raw);
         line_count += 1;
         if let Some(checks) = checks {
-            if line_count.is_multiple_of(checks.scan_batch_size as u64) {
-                checks.stop.check("scan").await?;
-            }
+            checks.checkpoint(line_count).await?;
         }
     }
 
@@ -624,8 +662,61 @@ async fn read_line_capped(
     Ok(buf.len())
 }
 
-fn line_too_long() -> BackupError {
-    BackupError::InvalidBackupFile(format!("line in backup archive exceeds {MAX_LINE_BYTES} bytes"))
+/// What [`read_scan_line`] found; lengths include the `\n`.
+#[derive(Debug, PartialEq, Eq)]
+enum ScanLine {
+    Line(usize),
+    TooLong(usize),
+    End,
+}
+
+/// Reads one line into `buf` like [`read_line_capped`]. A line longer than
+/// `limit` goes into `hasher` instead, all of it, and leaves `buf` empty.
+async fn read_scan_line(
+    reader: &mut ArchiveReader,
+    buf: &mut Vec<u8>,
+    limit: usize,
+    hasher: &mut Sha256,
+) -> std::io::Result<ScanLine> {
+    buf.clear();
+    let mut len = 0;
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            break;
+        }
+        let newline = available.iter().position(|b| *b == b'\n');
+        let read = newline.map_or(available.len(), |i| i + 1);
+        if too_long {
+            hasher.update(&available[..read]);
+        } else {
+            buf.extend_from_slice(&available[..read]);
+            if buf.len() > limit {
+                too_long = true;
+                hasher.update(&*buf);
+                buf.clear();
+            }
+        }
+        reader.consume(read);
+        len += read;
+        if newline.is_some() {
+            break;
+        }
+    }
+    Ok(match len {
+        0 => ScanLine::End,
+        _ if too_long => ScanLine::TooLong(len),
+        _ => ScanLine::Line(len),
+    })
+}
+
+/// The error for line `number`, the manifest being line 1.
+fn line_too_long(number: u64, len: usize, limit: usize) -> BackupError {
+    BackupError::InvalidBackupFile(format!(
+        "line {number} of the backup archive takes {len} bytes, more than the {limit} bytes this server's key and \
+         value size limits allow; restore the archive on a server whose limits allow it ({LINE_LIMIT_KEYS})"
+    ))
 }
 
 /// The error of an apply pass that reads something else than was verified.
@@ -636,10 +727,10 @@ fn archive_changed() -> BackupError {
     )
 }
 
-/// The longest line the apply pass accepts with `rest` bytes of the verified
-/// archive left to read.
-fn second_pass_cap(rest: u64) -> usize {
-    rest.min(MAX_LINE_BYTES as u64) as usize
+/// The longest line the apply pass accepts under `limit` with `rest` bytes of
+/// the verified archive left to read.
+fn second_pass_cap(rest: u64, limit: usize) -> usize {
+    rest.min(limit as u64) as usize
 }
 
 /// The lines of the apply pass, checked against the verified archive.
@@ -647,6 +738,7 @@ struct VerifiedLines<'a> {
     reader: ArchiveReader,
     scan: &'a ArchiveScan,
     hasher: Sha256,
+    line_limit: usize,
     /// Bytes of the verified archive not read yet.
     rest: u64,
     raw: Vec<u8>,
@@ -657,12 +749,14 @@ struct VerifiedLines<'a> {
 struct Line {
     t: String,
     value: Value,
+    /// Its length in the archive.
+    len: usize,
 }
 
 impl<'a> VerifiedLines<'a> {
-    fn new(archive: &Archive, scan: &'a ArchiveScan) -> Self {
+    fn new(archive: &Archive, scan: &'a ArchiveScan, line_limit: usize) -> Self {
         let reader = ArchiveReader::new(archive);
-        Self { reader, scan, hasher: Sha256::new(), rest: scan.bytes, raw: Vec::new(), ended: false }
+        Self { reader, scan, hasher: Sha256::new(), line_limit, rest: scan.bytes, raw: Vec::new(), ended: false }
     }
 
     /// Reads on to the checksum line, if the pass has not ended yet; every
@@ -685,7 +779,7 @@ impl<'a> VerifiedLines<'a> {
     /// than the verified one, whatever the checksum line itself says.
     async fn next(&mut self) -> anyhow::Result<Option<Line>> {
         self.ended = true;
-        let cap = second_pass_cap(self.rest);
+        let cap = second_pass_cap(self.rest, self.line_limit);
         self.rest -= read_line_capped(&mut self.reader, &mut self.raw, cap, archive_changed).await? as u64;
         // Fails for a blank line and at the end of the file, too.
         let value: Value = serde_json::from_slice(&self.raw).map_err(|_| archive_changed())?;
@@ -703,7 +797,7 @@ impl<'a> VerifiedLines<'a> {
             }
         }
         self.ended = false;
-        Ok(Some(Line { t, value }))
+        Ok(Some(Line { t, value, len: self.raw.len() }))
     }
 }
 
@@ -922,7 +1016,7 @@ async fn apply_pass(
     if let Some(hook) = &params.apply_parked {
         hook.pause().await;
     }
-    let mut lines = VerifiedLines::new(archive, scan);
+    let mut lines = VerifiedLines::new(archive, scan, params.line_limit);
     #[cfg(test)]
     {
         lines.reader.refill_parked = params.refill_parked.clone();
@@ -943,7 +1037,8 @@ async fn apply_pass(
 /// throttled individually (a pause every `scan_batch_size` entries); JSON
 /// documents are grouped into per-domain batches and imported via
 /// [`JsonEngine::bulk_load`], one atomic write per batch with its index
-/// entries, flushed on a domain change, a full batch, or once the checksum is
+/// entries, flushed on a domain change, a full batch (`scan_batch_size`
+/// entries or `batch_bytes` of raw lines), or once the checksum is
 /// confirmed. Relational rows are grouped the same way per table; relational
 /// tables, views and AUTOINCREMENT marks apply one by one. Users and
 /// permissions apply last, after the confirmed checksum. Every
@@ -953,7 +1048,7 @@ async fn apply_lines(
     remap: &Option<(String, String)>,
     params: &RestoreParams<'_>,
 ) -> anyhow::Result<RestoreOutcome> {
-    let RestoreParams { include_auth, control, stop, scan_batch_size, scan_pause_ms, .. } = *params;
+    let RestoreParams { include_auth, control, stop, scan_batch_size, scan_pause_ms, batch_bytes, .. } = *params;
 
     let mut outcome = RestoreOutcome::default();
     let now = now_secs();
@@ -961,15 +1056,13 @@ async fn apply_lines(
     let mut kv_stores: HashMap<String, DomainStore> = HashMap::new();
     let mut kv_count: usize = 0;
 
-    let mut doc_domain: Option<String> = None;
-    let mut doc_batch: Vec<(Option<String>, Value)> = Vec::new();
-
+    let mut docs = DocBatch::default();
     let mut rel_rows = RelRowBatch::default();
 
     let mut auth: Vec<AuthRecord> = Vec::new();
     let mut line_count: usize = 0;
 
-    while let Some(Line { t, value }) = lines.next().await? {
+    while let Some(Line { t, value, len }) = lines.next().await? {
         line_count += 1;
         if line_count.is_multiple_of(scan_batch_size) {
             stop.check("apply").await?;
@@ -994,7 +1087,7 @@ async fn apply_lines(
                 kv_count += 1;
             }
             "json-index" => {
-                flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+                flush_doc_batch(&mut docs, params, &mut outcome).await?;
                 let line: JsonIndexLine = match serde_json::from_value(value) {
                     Ok(l) => l,
                     Err(e) => {
@@ -1016,18 +1109,19 @@ async fn apply_lines(
                     }
                 };
                 let target = remapped(remap, &line.domain).to_string();
-                if doc_domain.as_deref() != Some(target.as_str()) {
-                    flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
-                    doc_domain = Some(target);
+                if docs.domain.as_deref() != Some(target.as_str()) {
+                    flush_doc_batch(&mut docs, params, &mut outcome).await?;
+                    docs.domain = Some(target);
                 }
-                doc_batch.push((Some(line.key), line.content));
-                if doc_batch.len() >= scan_batch_size.max(1) {
-                    flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+                docs.items.push((Some(line.key), line.content));
+                docs.bytes += len;
+                if docs.items.len() >= scan_batch_size.max(1) || docs.bytes >= batch_bytes {
+                    flush_doc_batch(&mut docs, params, &mut outcome).await?;
                     compio::time::sleep(Duration::from_millis(scan_pause_ms)).await;
                 }
             }
             "rel-domain" | "rel-table" | "rel-view" | "rel-row" | "rel-seq" => {
-                flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+                flush_doc_batch(&mut docs, params, &mut outcome).await?;
                 if t == "rel-row" {
                     let line: RelRowLine = parse_line(value)?;
                     let target = (remapped(remap, &line.domain).to_string(), line.table);
@@ -1036,7 +1130,8 @@ async fn apply_lines(
                         rel_rows.target = Some(target);
                     }
                     rel_rows.rows.push(line.row);
-                    if rel_rows.rows.len() >= scan_batch_size.max(1) {
+                    rel_rows.bytes += len;
+                    if rel_rows.rows.len() >= scan_batch_size.max(1) || rel_rows.bytes >= batch_bytes {
                         rel_rows.flush(params, &mut outcome).await?;
                         compio::time::sleep(Duration::from_millis(scan_pause_ms)).await;
                     }
@@ -1046,7 +1141,7 @@ async fn apply_lines(
                 }
             }
             "auth-user" => {
-                flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+                flush_doc_batch(&mut docs, params, &mut outcome).await?;
                 rel_rows.flush(params, &mut outcome).await?;
                 if include_auth {
                     match serde_json::from_value(value) {
@@ -1064,7 +1159,7 @@ async fn apply_lines(
         }
     }
 
-    flush_doc_batch(&mut doc_domain, &mut doc_batch, params, &mut outcome).await?;
+    flush_doc_batch(&mut docs, params, &mut outcome).await?;
     rel_rows.flush(params, &mut outcome).await?;
     for record in auth {
         match record {
@@ -1081,12 +1176,23 @@ enum AuthRecord {
     Permission(DomainPermission),
 }
 
+/// Documents of one domain, buffered to go to the engine as one group.
+#[derive(Default)]
+struct DocBatch {
+    domain: Option<String>,
+    items: Vec<(Option<String>, Value)>,
+    /// Length of their lines in the archive.
+    bytes: usize,
+}
+
 /// Relational rows of one table, buffered to go to the engine as one group.
 #[derive(Default)]
 struct RelRowBatch {
     /// `(domain, table)` the rows belong to.
     target: Option<(String, String)>,
     rows: Vec<Map<String, Value>>,
+    /// Length of their lines in the archive.
+    bytes: usize,
 }
 
 impl RelRowBatch {
@@ -1099,6 +1205,7 @@ impl RelRowBatch {
         }
         params.stop.check("apply").await?;
         let rows = std::mem::take(&mut self.rows);
+        self.bytes = 0;
         let inserted = rel_of(params.control, domain)
             .map_err(|e| rel_failure(domain, "table", table, e))?
             .restore_rows(domain, table, rows)
@@ -1231,18 +1338,18 @@ async fn apply_kv_line(store: &DomainStore, line: &KvLine, now: u64, outcome: &m
 /// the restore job; per-document validation issues are already folded into
 /// `BulkLoadResult` and do not propagate.
 async fn flush_doc_batch(
-    domain: &mut Option<String>,
-    batch: &mut Vec<(Option<String>, Value)>,
+    batch: &mut DocBatch,
     params: &RestoreParams<'_>,
     outcome: &mut RestoreOutcome,
 ) -> anyhow::Result<()> {
-    if batch.is_empty() {
-        *domain = None;
+    if batch.items.is_empty() {
+        batch.domain = None;
         return Ok(());
     }
     params.stop.check("apply").await?;
-    let dom = domain.take().expect("a non-empty batch always has its domain set");
-    let items = std::mem::take(batch);
+    let dom = batch.domain.take().expect("a non-empty batch always has its domain set");
+    let items = std::mem::take(&mut batch.items);
+    batch.bytes = 0;
     let result = json_of(params.control, &dom)?.bulk_load(&dom, items).await?;
     outcome.imported += result.imported;
     outcome.failed += result.failed;
@@ -1286,13 +1393,13 @@ async fn apply_auth_perm(perm: DomainPermission, control: &ControlPlane, outcome
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::{AuthCache, PREFIX_PERM};
     use crate::backup::rel_tests::{restore_during, run_bounded, while_parked, ARCHIVE_CHANGED};
     use crate::backup::writer::{create_part, resolve_scope, run_backup, BackupParams};
-    use crate::backup::{BackupManager, BackupScope, RestoreState};
-    use crate::config::{BackupConfig, JsonStoreConfig};
+    use crate::backup::{archive_line_limit, BackupManager, BackupScope, RestoreState, RESTORE_BATCH_BYTES};
+    use crate::config::{BackupConfig, JsonStoreConfig, LuraConfig};
     use crate::control::testing;
     use crate::engines::json::{IndexFieldType, JsonDomainPurger};
     use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
@@ -1366,6 +1473,20 @@ mod tests {
 
         /// Backs `scope` up into `out` as `id` and returns the archive's path.
         async fn backup(&self, out: &Path, id: &str, scope: BackupScope, include_auth: bool) -> PathBuf {
+            self.backup_limited(out, id, scope, include_auth, default_limit()).await;
+            out.join(format!("{id}.ndjson"))
+        }
+
+        /// [`Self::backup`] on a server that restores lines of up to
+        /// `line_limit` bytes; its warning.
+        async fn backup_limited(
+            &self,
+            out: &Path,
+            id: &str,
+            scope: BackupScope,
+            include_auth: bool,
+            line_limit: usize,
+        ) -> Option<String> {
             let resolved = resolve_scope(&scope, &self.control).unwrap();
             let params = BackupParams {
                 dir: out,
@@ -1379,9 +1500,9 @@ mod tests {
                 stop: &self.stop,
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
+                line_limit,
             };
-            run_backup(params).await.unwrap();
-            out.join(format!("{id}.ndjson"))
+            run_backup(params).await.unwrap()
         }
 
         /// Restores the archive `id` in `out` into this instance, unthrottled.
@@ -1422,6 +1543,8 @@ mod tests {
                 stop: &self.stop,
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
+                line_limit: default_limit(),
+                batch_bytes: RESTORE_BATCH_BYTES,
                 journal: None,
                 prepare_parked: None,
                 step_parked: None,
@@ -1454,7 +1577,7 @@ mod tests {
     /// Rewrites `path` from `body` plus a matching checksum line, so an
     /// edited archive verifies again (a hand-crafted archive is exactly the
     /// case the scan's own checks have to survive).
-    fn reseal(path: &Path, body: &[impl AsRef<[u8]>]) {
+    pub(crate) fn reseal(path: &Path, body: &[impl AsRef<[u8]>]) {
         let mut content = unsealed(body);
         let checksum =
             json!({"t": "checksum", "sha256": hex::encode(Sha256::digest(&content)), "lines": body.len() as u64});
@@ -1468,9 +1591,67 @@ mod tests {
     }
 
     /// The lines of the archive at `path` before its checksum line.
-    fn body_of(path: &Path) -> Vec<String> {
+    pub(crate) fn body_of(path: &Path) -> Vec<String> {
         let content = std::fs::read_to_string(path).unwrap();
         content.lines().take_while(|line| !line.contains("\"t\":\"checksum\"")).map(String::from).collect()
+    }
+
+    fn default_limit() -> usize {
+        archive_line_limit(&LuraConfig::default())
+    }
+
+    /// The error text for line `number` of `len` bytes over `limit`.
+    pub(crate) fn too_long_text(number: usize, len: usize, limit: usize) -> String {
+        format!(
+            "line {number} of the backup archive takes {len} bytes, more than the {limit} bytes this server's key and \
+             value size limits allow; restore the archive on a server whose limits allow it (lsm.max_key_length, \
+             lsm.max_value_size, json.lsm.max_key_length, json.lsm.max_value_size, rel.lsm.max_key_length, \
+             rel.max_row_size)"
+        )
+    }
+
+    pub(crate) const MANIFEST_TOO_LONG: &str = "the manifest line of the backup archive exceeds 65536 bytes";
+
+    /// A manifest line of `len` bytes, the `\n` it still lacks included: its
+    /// `schedule` is filled up with `x`.
+    pub(crate) fn manifest_of_length(id: &str, format_version: u32, len: usize) -> String {
+        let manifest = |schedule: &str| {
+            json!({
+                "t": "manifest", "format_version": format_version, "id": id, "created_at": 1, "luradb_version": "test",
+                "scope": "all", "include_auth": false, "kv_snapshot_ts": 0, "json_snapshot_ts": 0, "encoding": "hex",
+                "schedule": schedule,
+            })
+            .to_string()
+        };
+        manifest(&"x".repeat(len - 1 - manifest("").len()))
+    }
+
+    /// A key-value line of `default` of `len` bytes, the `\n` it still lacks
+    /// included.
+    pub(crate) fn kv_line_of_length(len: usize) -> String {
+        let line = |v: &str| json!({"t": "kv", "domain": "default", "k": "7a", "v": v, "expires_at": 0}).to_string();
+        line(&"a".repeat(len - 1 - line("").len()))
+    }
+
+    /// Number and length of the one line in `body` that contains `part`.
+    pub(crate) fn line_with(body: &[String], part: &str) -> (usize, usize) {
+        let mut found = body.iter().enumerate().filter(|(_, line)| line.contains(part));
+        let (i, line) = found.next().unwrap_or_else(|| panic!("no line contains {part}"));
+        assert!(found.next().is_none(), "several lines contain {part}");
+        (i + 1, line.len() + 1)
+    }
+
+    /// `longest_line` of the archive at `path`.
+    pub(crate) fn longest_line_of(path: &Path) -> usize {
+        let content = std::fs::read_to_string(path).unwrap();
+        let checksum: ChecksumLine = serde_json::from_str(content.lines().last().unwrap()).unwrap();
+        checksum.longest_line as usize
+    }
+
+    /// The error of a scan of the archive at `path`, if it fails.
+    async fn scan_error(path: &Path, line_limit: usize) -> Option<String> {
+        let archive = Archive::open(path).await.unwrap();
+        verify_and_scan(&archive, line_limit, None).await.err().map(|e| e.to_string())
     }
 
     fn kv_line(domain: &str, key: &str, value: &str) -> String {
@@ -2689,7 +2870,7 @@ mod tests {
             }
             let out = tempfile::TempDir::new().unwrap();
             let path = src.backup(out.path(), "bk_src", BackupScope::All, false).await;
-            let scan = verify_and_scan(&Archive::open(&path).await.unwrap(), None).await.unwrap();
+            let scan = verify_and_scan(&Archive::open(&path).await.unwrap(), default_limit(), None).await.unwrap();
 
             let dst = instance(false).await;
             dst.create("d").await;
@@ -2932,7 +3113,7 @@ mod tests {
                 dir: src.out.path().to_string_lossy().into_owned(),
                 schedule: Vec::new(),
             };
-            let mut manager = BackupManager::new(&config, Arc::clone(&dst.control)).unwrap();
+            let mut manager = BackupManager::new(&config, Arc::clone(&dst.control), default_limit()).unwrap();
             let hook = Arc::new(TestHook::default());
             Arc::get_mut(&mut manager).unwrap().set_apply_parked(Arc::clone(&hook));
             let (id, job) = manager.start_restore("bk_src", RestoreMode::FailIfExists, None, false).await.unwrap();
@@ -3000,12 +3181,9 @@ mod tests {
 
     #[test]
     fn restore_same_archive_caps_lines_of_the_second_pass() {
-        let max = MAX_LINE_BYTES as u64;
-        assert_eq!(second_pass_cap(10), 10);
-        assert_eq!(second_pass_cap(max + 1), MAX_LINE_BYTES);
-        assert_eq!(second_pass_cap(max), MAX_LINE_BYTES);
-        assert_eq!(second_pass_cap(u64::MAX), MAX_LINE_BYTES);
-        assert_eq!(second_pass_cap(0), 0);
+        for (rest, cap) in [(10, 10), (101, 100), (100, 100), (u64::MAX, 100), (0, 0)] {
+            assert_eq!(second_pass_cap(rest, 100), cap, "{rest}");
+        }
     }
 
     // The lines read so far count: a line one byte longer than what is left of
@@ -3026,6 +3204,220 @@ mod tests {
                 assert_eq!(dst.kv("d", "z").await, stored, "{over} bytes over");
                 assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
             }
+        })
+    }
+
+    /// An instance with the keys `entries` in its domain `d`.
+    async fn with_d(entries: &[(&str, usize)]) -> Instance {
+        let src = instance(false).await;
+        src.create("d").await;
+        for (key, len) in entries {
+            src.store("d").await.put(key.as_bytes(), &vec![b'v'; *len]).await.unwrap();
+        }
+        src
+    }
+
+    fn scope_d() -> BackupScope {
+        BackupScope::KvDomain("d".to_string())
+    }
+
+    const KEY_K: &str = r#""k":"6b""#;
+
+    #[test]
+    fn archive_line_backup_records_the_longest_line() {
+        crate::core::engine_runtime::block_on(async {
+            let src = with_d(&[("k", 2_000)]).await;
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_d", scope_d(), false).await;
+            assert_eq!(longest_line_of(&path), line_with(&body_of(&path), KEY_K).1);
+
+            src.create("e").await;
+            let path = src.backup(out.path(), "bk_e", BackupScope::KvDomain("e".to_string()), false).await;
+            let body = body_of(&path);
+            let (_, domain_line) = line_with(&body, r#""t":"kv-domain""#);
+            assert!(body.len() == 2 && body[0].len() + 1 > domain_line, "{body:?}");
+            assert_eq!(longest_line_of(&path), domain_line);
+        })
+    }
+
+    #[test]
+    fn archive_line_backup_returns_the_warning_over_the_limit() {
+        crate::core::engine_runtime::block_on(async {
+            let src = with_d(&[("k", 2_000)]).await;
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_d", scope_d(), false).await;
+            let (_, n) = line_with(&body_of(&path), KEY_K);
+
+            assert_eq!(src.backup_limited(out.path(), "bk_n", scope_d(), false, n).await, None);
+            let warning = format!(
+                "[Backup] job 'bk_m': this backup holds a line of {n} bytes; restoring it needs size limits that allow \
+                 it (lsm.max_key_length, lsm.max_value_size, json.lsm.max_key_length, json.lsm.max_value_size, \
+                 rel.lsm.max_key_length, rel.max_row_size)"
+            );
+            assert_eq!(src.backup_limited(out.path(), "bk_m", scope_d(), false, n - 1).await, Some(warning));
+            assert_eq!(scan_error(&out.path().join("bk_m.ndjson"), n).await, None);
+        })
+    }
+
+    #[test]
+    fn archive_line_read_scan_limits_data_lines() {
+        crate::core::engine_runtime::block_on(async {
+            let src = with_d(&[("k", 20_000)]).await;
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_d", scope_d(), false).await;
+            let body = body_of(&path);
+            let (i, n) = line_with(&body, KEY_K);
+            assert!(body.iter().skip(1).enumerate().all(|(at, line)| at + 2 == i || line.len() + 1 < 1_000), "{body:?}");
+
+            assert_eq!(scan_error(&path, n).await, None);
+            for limit in [n - 1, 1_000] {
+                let expected = format!("invalid_backup_file: {}", too_long_text(i, n, limit));
+                assert_eq!(scan_error(&path, limit).await, Some(expected));
+            }
+
+            // The line it does not keep counts for the checkpoints as well.
+            let stop = JobStop::default();
+            let checks = ArchiveChecks { into_domain: None, rel: None, stop: &stop, scan_batch_size: 1 };
+            let archive = Archive::open(&path).await.unwrap();
+            assert!(verify_and_scan(&archive, 1_000, Some(&checks)).await.is_err());
+            assert_eq!(stop.reached.lock()["scan"], body.len());
+        })
+    }
+
+    #[test]
+    fn archive_line_read_scan_limits_the_manifest_line() {
+        crate::core::engine_runtime::block_on(async {
+            let out = tempfile::TempDir::new().unwrap();
+            let path = out.path().join("bk_m.ndjson");
+            for (len, expected) in [(65_536, None), (65_537, Some(format!("invalid_backup_file: {MANIFEST_TOO_LONG}")))] {
+                let manifest = manifest_of_length("bk_m", 3, len);
+                assert_eq!(manifest.len() + 1, len);
+                reseal(&path, &[manifest]);
+                assert_eq!(scan_error(&path, 3_212_800).await, expected, "{len}");
+            }
+        })
+    }
+
+    #[test]
+    fn archive_line_read_holds_at_most_the_limit() {
+        crate::core::engine_runtime::block_on(async {
+            const HELD: usize = 2 * (100 + ARCHIVE_CHUNK);
+            let out = tempfile::TempDir::new().unwrap();
+            let path = out.path().join("lines");
+            let first = format!("{}\n", "x".repeat(100_000));
+            std::fs::write(&path, format!("{first}y\n")).unwrap();
+            let archive = Archive::open(&path).await.unwrap();
+
+            let mut reader = ArchiveReader::new(&archive);
+            let (mut buf, mut hasher) = (Vec::new(), Sha256::new());
+            let line = read_scan_line(&mut reader, &mut buf, 100, &mut hasher).await.unwrap();
+            assert_eq!(line, ScanLine::TooLong(100_001));
+            assert!(buf.capacity() <= HELD, "{}", buf.capacity());
+            assert_eq!(hasher.clone().finalize(), Sha256::digest(&first));
+            let line = read_scan_line(&mut reader, &mut buf, 100, &mut hasher).await.unwrap();
+            assert_eq!((line, buf.as_slice()), (ScanLine::Line(2), b"y\n".as_slice()));
+            let line = read_scan_line(&mut reader, &mut buf, 100, &mut hasher).await.unwrap();
+            assert_eq!(line, ScanLine::End);
+
+            let mut buf = Vec::new();
+            let refused = read_line_capped(&mut ArchiveReader::new(&archive), &mut buf, 100, manifest_too_long).await;
+            assert_eq!(refused.unwrap_err().to_string(), format!("invalid_backup_file: {MANIFEST_TOO_LONG}"));
+            assert!(buf.capacity() <= HELD, "{}", buf.capacity());
+        })
+    }
+
+    #[test]
+    fn archive_line_read_merged_lines_fail_the_checksum_first() {
+        crate::core::engine_runtime::block_on(async {
+            let src = with_d(&[("k", 20_000), ("k2", 1)]).await;
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_d", scope_d(), false).await;
+            let content = std::fs::read_to_string(&path).unwrap();
+            let mut body = body_of(&path);
+            let (i, _) = line_with(&body, KEY_K);
+            assert_eq!(line_with(&body, r#""k":"6b32""#).0, i + 1);
+            let c = body.len();
+
+            let k = body[i - 1].clone();
+            std::fs::write(&path, content.replacen(&format!("{k}\n"), &k, 1)).unwrap();
+            let mismatch =
+                format!("invalid_backup_file: checksum line count mismatch: header says {c}, file has {}", c - 1);
+            assert_eq!(scan_error(&path, 1_000).await, Some(mismatch));
+
+            std::fs::write(&path, content.replacen(&k, &k.replacen("7676", "7677", 1), 1)).unwrap();
+            assert_eq!(scan_error(&path, 1_000).await.as_deref(), Some("invalid_backup_file: checksum mismatch"));
+
+            let k2 = body.remove(i);
+            body[i - 1].push_str(&k2);
+            reseal(&path, &body);
+            let m = k.len() + k2.len() + 1;
+            assert_eq!(
+                scan_error(&path, 1_000).await,
+                Some(format!("invalid_backup_file: {}", too_long_text(i, m, 1_000)))
+            );
+        })
+    }
+
+    /// Restores `docs`, given as domain, key and length of the content, from a
+    /// backup of `scope` over their domains with `batch_bytes` from the raw
+    /// lines of the two `summed` keys plus `over`, the last document changed
+    /// in place between the passes. The content's first letter by key, `None`
+    /// where it is missing.
+    async fn restored_docs(
+        docs: &[(&str, &str, usize)],
+        scope: BackupScope,
+        summed: [&str; 2],
+        over: usize,
+    ) -> Vec<Option<char>> {
+        let src = instance(true).await;
+        let dst = instance(true).await;
+        for (domain, key, len) in docs {
+            for server in [&src, &dst] {
+                if server.control.directory().get(domain).is_none() {
+                    server.create(domain).await;
+                }
+            }
+            src.json().put_document(domain, key, json!({"x": "a".repeat(*len)})).await.unwrap();
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", scope, false).await;
+        let mut body = body_of(&path);
+        let key_part = |key: &str| format!(r#""key":"{key}""#);
+        let batch_bytes = summed.iter().map(|key| line_with(&body, &key_part(key)).1).sum::<usize>() + over;
+        let (_, last, len) = docs.last().unwrap();
+        let (number, _) = line_with(&body, &key_part(last));
+        body[number - 1] = body[number - 1].replace(&"a".repeat(*len), &"b".repeat(*len));
+
+        let _purging = dst.purging();
+        let params = RestoreParams { batch_bytes, ..dst.params(out.path(), "bk_src", RestoreMode::Replace) };
+        assert_changed(restore_during(params, || reseal(&path, &body)).await);
+        let mut restored = Vec::new();
+        for (domain, key, _) in docs {
+            let doc = dst.json().get_document(domain, key).await.unwrap();
+            restored.push(doc.map(|doc| doc.content["x"].as_str().unwrap().chars().next().unwrap()));
+        }
+        restored
+    }
+
+    #[test]
+    fn restore_batch_bytes_flushes_documents_at_the_limit() {
+        crate::core::engine_runtime::block_on(async {
+            let docs = [("d", "j1", 1_000), ("d", "j2", 1_000), ("d", "j3", 1_000)];
+            for (over, j3) in [(0, None), (1, Some('b'))] {
+                let scope = BackupScope::JsonDomain("d".to_string());
+                let restored = restored_docs(&docs, scope, ["j1", "j2"], over).await;
+                assert_eq!(restored, [Some('a'), Some('a'), j3], "{over} bytes over");
+            }
+        })
+    }
+
+    #[test]
+    fn restore_batch_bytes_start_again_after_a_domain_change() {
+        crate::core::engine_runtime::block_on(async {
+            // `x` is longer than `y2`: counted on, it would fill the batch with `y1`.
+            let docs = [("d1", "x", 1_010), ("d2", "y1", 1_000), ("d2", "y2", 1_000), ("d2", "y3", 1_000)];
+            let restored = restored_docs(&docs, BackupScope::Json, ["y1", "y2"], 0).await;
+            assert_eq!(restored, [Some('a'), Some('a'), Some('a'), None]);
         })
     }
 }

@@ -17,12 +17,13 @@ pub mod writer;
 
 pub use journal::log_interrupted_restores;
 
-use crate::config::BackupConfig;
+use crate::config::{BackupConfig, LuraConfig};
 use crate::control::ControlPlane;
 use crate::core::engine_runtime::spawn_io;
 use crate::engines::lsm::domain::now_secs;
 #[cfg(test)]
 use crate::engines::lsm::engine::{TestHook, TestHookQueue};
+use crate::engines::rel::LSM_MIN_VALUE_SIZE_LIMIT;
 use anyhow::Context;
 #[cfg(test)]
 use std::collections::BTreeMap;
@@ -34,9 +35,34 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::Notify;
 
-/// Upper bound for a single NDJSON line (one KV pair or one document) —
-/// keeps a newline-free file from being read into RAM whole.
-pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// Longest manifest line of an archive; its fields stay far below.
+pub(crate) const MANIFEST_LINE_BYTES: usize = 64 * 1024;
+
+/// Archived documents or rows, counted as raw lines, that a restore gathers
+/// before it writes them.
+pub(crate) const RESTORE_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// The settings [`archive_line_limit`] follows from.
+pub(crate) const LINE_LIMIT_KEYS: &str = "lsm.max_key_length, lsm.max_value_size, json.lsm.max_key_length, \
+                                          json.lsm.max_value_size, rel.lsm.max_key_length, rel.max_row_size";
+
+/// Longest line after the manifest that this server reads from an archive:
+/// room for any entry its size limits allow. Key-value pairs are in hex;
+/// document keys and rows grow up to sixfold as JSON strings. The rest of a
+/// line fits into 64 KiB. The fixed part of the relational term also covers
+/// users and permissions, whose store has fixed limits.
+pub(crate) fn archive_line_limit(cfg: &LuraConfig) -> usize {
+    let kv = 2 * (cfg.lsm.max_key_length + cfg.lsm.max_value_size);
+    let json = 6 * cfg.json.lsm.max_key_length + cfg.json.lsm.max_value_size;
+    let rel = 6 * (cfg.rel.lsm.max_key_length + LSM_MIN_VALUE_SIZE_LIMIT.max(cfg.rel.max_row_size));
+    kv.max(json).max(rel) + 64 * 1024
+}
+
+pub(crate) fn manifest_too_long() -> BackupError {
+    BackupError::InvalidBackupFile(format!(
+        "the manifest line of the backup archive exceeds {MANIFEST_LINE_BYTES} bytes"
+    ))
+}
 
 /// Which data a backup covers (scope syntax). Parsing is
 /// syntax-only — domain existence is checked when a backup job actually runs.
@@ -343,6 +369,8 @@ pub struct BackupManager {
     dir: PathBuf,
     scan_batch_size: usize,
     scan_pause_ms: u64,
+    /// [`archive_line_limit`] of this server.
+    pub(crate) line_limit: usize,
     /// Reaches the domains of every data shard.
     control: Arc<ControlPlane>,
     slot: parking_lot::Mutex<Option<RunningJobInfo>>,
@@ -369,7 +397,7 @@ impl BackupManager {
     /// Creates the manager, ensures `config.dir` exists, drops `.part`
     /// leftovers from a previous process, and reports the restores it left
     /// unfinished as failed.
-    pub fn new(config: &BackupConfig, control: Arc<ControlPlane>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(config: &BackupConfig, control: Arc<ControlPlane>, line_limit: usize) -> anyhow::Result<Arc<Self>> {
         let dir = PathBuf::from(&config.dir);
         std::fs::create_dir_all(&dir)?;
         sweep_scratch_files(&dir);
@@ -378,6 +406,7 @@ impl BackupManager {
             dir,
             scan_batch_size: SCAN_BATCH_SIZE,
             scan_pause_ms: SCAN_PAUSE_MS,
+            line_limit,
             control,
             slot: parking_lot::Mutex::new(None),
             stop: JobStop::default(),
@@ -546,9 +575,13 @@ impl BackupManager {
                 stop: &manager.stop,
                 scan_batch_size: manager.scan_batch_size,
                 scan_pause_ms: manager.scan_pause_ms,
+                line_limit: manager.line_limit,
             };
             match writer::run_backup(params).await {
-                Ok(()) => {
+                Ok(warning) => {
+                    if let Some(warning) = warning {
+                        tracing::warn!("{warning}");
+                    }
                     tracing::info!("[Backup] job '{job_id}' completed");
                     let duration_ms = started.elapsed().as_millis() as u64;
                     let size_bytes = std::fs::metadata(manager.ndjson_path(&job_id)).map(|m| m.len()).unwrap_or(0);
@@ -669,7 +702,9 @@ impl BackupManager {
                 stop: &manager.stop,
                 scan_batch_size: manager.scan_batch_size,
                 scan_pause_ms: manager.scan_pause_ms,
-                journal: Some(journal.clone()),
+                line_limit: manager.line_limit,
+                batch_bytes: RESTORE_BATCH_BYTES,
+                journal:Some(journal.clone()),
                 #[cfg(test)]
                 prepare_parked: manager.prepare_parked.clone(),
                 #[cfg(test)]
@@ -793,7 +828,7 @@ impl BackupManager {
         if !path.exists() {
             return Err(BackupError::NotFound);
         }
-        let (manifest, is_complete, size) = read_backup_manifest_raw(&path).map_err(BackupError::Other)?;
+        let (manifest, is_complete, size) = read_backup_manifest_raw(&path).map_err(typed_or_other)?;
         let state = if is_complete { BackupState::Complete } else { BackupState::Incomplete };
         Ok((manifest, state, size))
     }
@@ -834,7 +869,7 @@ impl BackupManager {
         if !path.exists() {
             return Err(BackupError::NotFound);
         }
-        read_backup_summary(&path).map_err(BackupError::Other)
+        read_backup_summary(&path).map_err(typed_or_other)
     }
 
     /// `DELETE /backups/{id}`. Refuses while the id is the active job, while
@@ -953,6 +988,11 @@ fn take_interrupted_restores(dir: &Path) -> HashMap<String, RestoreStatus> {
     statuses
 }
 
+/// The [`BackupError`] in `error`, or [`BackupError::Other`].
+fn typed_or_other(error: anyhow::Error) -> BackupError {
+    error.downcast().unwrap_or_else(BackupError::Other)
+}
+
 /// The error of a claim or finish in `backup.dir`: [`BackupError::NoSpace`]
 /// if a full volume or quota caused it.
 pub(crate) fn space_or_other(error: anyhow::Error) -> BackupError {
@@ -1026,20 +1066,16 @@ fn read_backup_summary(path: &Path) -> anyhow::Result<BackupSummary> {
 fn read_first_line(path: &Path) -> anyhow::Result<Option<String>> {
     use std::io::{BufRead, Read};
     let file = std::fs::File::open(path)?;
-    let mut reader = std::io::BufReader::new(file).take(MAX_LINE_BYTES as u64 + 1);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
+    let mut reader = std::io::BufReader::new(file).take(MANIFEST_LINE_BYTES as u64 + 1);
+    let mut line = Vec::new();
+    let n = reader.read_until(b'\n', &mut line)?;
     if n == 0 {
         return Ok(None);
     }
-    if n > MAX_LINE_BYTES {
-        return Err(BackupError::InvalidBackupFile(format!(
-            "first line of {} exceeds {MAX_LINE_BYTES} bytes",
-            path.display()
-        ))
-        .into());
+    if n > MANIFEST_LINE_BYTES {
+        return Err(manifest_too_long().into());
     }
-    Ok(Some(line.trim_end().to_string()))
+    Ok(Some(std::io::read_to_string(line.as_slice())?.trim_end().to_string()))
 }
 
 /// Reads the last non-empty line of `path` from a bounded tail window
@@ -1147,13 +1183,46 @@ mod tests {
         assert!(validate_backup_id("not_bk_prefixed").is_err());
         assert!(validate_backup_id("bk_has space").is_err());
     }
+
+    #[test]
+    fn archive_line_limit_follows_the_size_settings() {
+        let limit = |change: fn(&mut LuraConfig)| {
+            let mut cfg = LuraConfig::default();
+            change(&mut cfg);
+            archive_line_limit(&cfg)
+        };
+        assert_eq!(limit(|_| {}), 3_212_800);
+        assert_eq!(limit(|cfg| cfg.lsm.max_value_size = 41_943_040), 83_952_640);
+        assert_eq!(limit(|cfg| cfg.lsm.max_key_length = 4_194_304), 9_502_720);
+        assert_eq!(limit(|cfg| cfg.json.lsm.max_value_size = 8_388_608), 8_455_680);
+        assert_eq!(limit(|cfg| cfg.json.lsm.max_key_length = 1_048_576), 6_881_280);
+        assert_eq!(limit(|cfg| cfg.rel.max_row_size = 2_097_152), 12_649_984);
+        assert_eq!(limit(|cfg| cfg.rel.max_row_size = 1_000), 3_212_800);
+        assert_eq!(limit(|cfg| cfg.rel.lsm.max_key_length = 1_048_576), 9_502_720);
+        let all = limit(|cfg| {
+            const MAX: usize = 100_663_296;
+            (cfg.lsm.max_key_length, cfg.lsm.max_value_size) = (MAX, MAX);
+            (cfg.json.lsm.max_key_length, cfg.json.lsm.max_value_size) = (MAX, MAX);
+            (cfg.rel.lsm.max_key_length, cfg.rel.max_row_size) = (MAX, MAX);
+        });
+        assert_eq!(all, 1_208_025_088);
+    }
+
+    #[test]
+    fn restore_batch_bytes_of_a_server_are_16_mib() {
+        assert_eq!(RESTORE_BATCH_BYTES, 16_777_216);
+    }
 }
 
 #[cfg(test)]
 mod manager_tests {
+    use super::restore::tests::{
+        body_of, line_with, longest_line_of, manifest_of_length, reseal, too_long_text, MANIFEST_TOO_LONG,
+    };
     use super::*;
     use crate::engines::lsm::domain::{DomainConfig, DomainRegistry};
-    use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine};
+    use crate::engines::lsm::engine::{LsmEngineConfig, LsmEngineOptions, LsmStorageEngine};
+    use crate::engines::lsm::GetResult;
     use crate::metrics::{MetricsConfig, MetricsStore};
     use crate::storage::file_manager::FileManager;
     use crate::storage::manifest::ManifestManager;
@@ -1161,6 +1230,18 @@ mod manager_tests {
     use crate::core::wal::WriteAheadLog;
 
     async fn make_manager() -> (Arc<BackupManager>, tempfile::TempDir, tempfile::TempDir) {
+        let (control, engine_dir) = make_control(LsmEngineConfig::default(), DomainConfig::default()).await;
+        let backup_dir = tempfile::TempDir::new().unwrap();
+        let manager = manager_over(control, backup_dir.path(), archive_line_limit(&LuraConfig::default()));
+        (manager, engine_dir, backup_dir)
+    }
+
+    fn manager_over(control: Arc<ControlPlane>, dir: &Path, line_limit: usize) -> Arc<BackupManager> {
+        let config = BackupConfig { enabled: true, dir: dir.to_string_lossy().into_owned(), schedule: Vec::new() };
+        BackupManager::new(&config, control, line_limit).unwrap()
+    }
+
+    async fn make_control(engine: LsmEngineConfig, domains: DomainConfig) -> (Arc<ControlPlane>, tempfile::TempDir) {
         let engine_dir = tempfile::TempDir::new().unwrap();
         let wal_path = engine_dir.path().join("wal.log");
         let wal = Arc::new(WriteAheadLog::new(&wal_path).await.unwrap());
@@ -1168,26 +1249,14 @@ mod manager_tests {
         let vlog = Arc::new(VLog::new(&vlog_path).await.unwrap());
         let fm = Arc::new(FileManager::new(engine_dir.path()).await.unwrap());
         let mm = Arc::new(ManifestManager::new(engine_dir.path()));
-        let engine = Arc::new(
-            LsmStorageEngine::new(wal, wal_path, vlog, vlog_path, fm, mm, LsmEngineOptions::default())
-                .await
-                .unwrap(),
-        );
+        let options = LsmEngineOptions { engine, ..LsmEngineOptions::default() };
+        let engine = Arc::new(LsmStorageEngine::new(wal, wal_path, vlog, vlog_path, fm, mm, options).await.unwrap());
         let metrics = MetricsStore::new(MetricsConfig::default());
-        let registry =
-            Arc::new(DomainRegistry::recover(Arc::clone(&engine), DomainConfig::default(), metrics).await.unwrap());
+        let registry = Arc::new(DomainRegistry::recover(Arc::clone(&engine), domains, metrics).await.unwrap());
         let bus = Arc::new(crate::core::events::GlobalEventBus::new(16, 16));
         let (control, _) =
             crate::control::testing::start(engine_dir.path(), Arc::clone(&registry), None, None, bus).await;
-
-        let backup_dir = tempfile::TempDir::new().unwrap();
-        let config = BackupConfig {
-            enabled: true,
-            dir: backup_dir.path().to_string_lossy().into_owned(),
-            schedule: Vec::new(),
-        };
-        let manager = BackupManager::new(&config, control).unwrap();
-        (manager, engine_dir, backup_dir)
+        (control, engine_dir)
     }
 
     /// Writes a minimal, well-formed-enough NDJSON backup file directly
@@ -1213,7 +1282,12 @@ mod manager_tests {
         let mut content = serde_json::to_string(&manifest).unwrap();
         content.push('\n');
         if complete {
-            let checksum = writer::ChecksumLine { t: "checksum".to_string(), sha256: "deadbeef".to_string(), lines: 1 };
+            let checksum = writer::ChecksumLine {
+                t: "checksum".to_string(),
+                sha256: "deadbeef".to_string(),
+                lines: 1,
+                longest_line: 0,
+            };
             content.push_str(&serde_json::to_string(&checksum).unwrap());
             content.push('\n');
         }
@@ -1523,12 +1597,7 @@ mod manager_tests {
     /// Second manager over the same backup dir (restart simulation), reusing
     /// the first one's registry.
     fn restart_manager(manager: &Arc<BackupManager>, dir: &Path) -> Arc<BackupManager> {
-        let config = BackupConfig {
-            enabled: true,
-            dir: dir.to_string_lossy().into_owned(),
-            ..BackupConfig::default()
-        };
-        BackupManager::new(&config, Arc::clone(&manager.control)).unwrap()
+        manager_over(Arc::clone(&manager.control), dir, manager.line_limit)
     }
 
     // 12. Startup sweeps `.part` leftovers (crashed export, abandoned upload
@@ -1789,6 +1858,129 @@ mod manager_tests {
             let stored = compio::time::timeout(std::time::Duration::from_secs(10), upload).await;
             assert!(stored.expect("the upload never ends").is_err());
             assert_eq!(file_names(backup_dir.path()), [format!("{}.ndjson.part", claim_id("upload"))]);
+        })
+    }
+
+    /// Creates `domain` with `value` under `key`.
+    async fn put_in_new_domain(control: &ControlPlane, domain: &str, key: &str, value: &[u8]) {
+        control.create_domain(domain, Default::default()).await.unwrap();
+        control.owners_of(domain).kv.store(domain).await.unwrap().put(key.as_bytes(), value).await.unwrap();
+    }
+
+    async fn value_in(control: &ControlPlane, domain: &str, key: &str) -> GetResult {
+        control.owners_of(domain).kv.store(domain).await.unwrap().get(key.as_bytes()).await.unwrap()
+    }
+
+    /// The status of a restore of `backup` once it ended, bounded against
+    /// hanging only.
+    async fn restored(
+        manager: &Arc<BackupManager>,
+        backup: &str,
+        mode: restore::RestoreMode,
+        into_domain: Option<&str>,
+    ) -> RestoreStatus {
+        let (id, job) = manager.start_restore(backup, mode, into_domain.map(str::to_string), false).await.unwrap();
+        compio::time::timeout(std::time::Duration::from_secs(120), job).await.expect("the restore never ends").unwrap();
+        manager.get_restore_status(&id).unwrap()
+    }
+
+    /// A backup of the domain `d` with the key `k` of 2 000 bytes, taken by a
+    /// server with the default limits: its id, and number and length of the
+    /// line of `k`.
+    async fn backup_of_d(manager: &Arc<BackupManager>) -> (String, usize, usize) {
+        put_in_new_domain(&manager.control, "d", "k", &[b'v'; 2_000]).await;
+        let (id, job) = manager.start_backup(BackupScope::KvDomain("d".to_string()), false, None).await.unwrap();
+        assert!(finished(job).await);
+        let (number, len) = line_with(&body_of(&manager.ndjson_path(&id)), r#""k":"6b""#);
+        (id, number, len)
+    }
+
+    #[test]
+    fn archive_line_backup_over_the_limit_completes() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, _b) = make_manager().await;
+            let (_, _, n) = backup_of_d(&manager).await;
+
+            let backup_dir = tempfile::TempDir::new().unwrap();
+            let manager = manager_over(Arc::clone(&manager.control), backup_dir.path(), n - 1);
+            let (id, job) = manager.start_backup(BackupScope::KvDomain("d".to_string()), false, None).await.unwrap();
+            assert!(finished(job).await);
+            assert_eq!(manager.get_backup(&id).unwrap().state, BackupState::Complete);
+            assert_eq!(longest_line_of(&manager.ndjson_path(&id)), n);
+            assert_eq!(manager.metrics_snapshot().failed_total, 0);
+        })
+    }
+
+    #[test]
+    fn archive_line_backup_of_a_large_value_restores() {
+        crate::core::engine_runtime::block_on(async {
+            const MAX_VALUE: usize = 41_943_040;
+            let engine = LsmEngineConfig { max_value_size: MAX_VALUE, ..LsmEngineConfig::default() };
+            let domains = DomainConfig { max_value_size: MAX_VALUE, ..DomainConfig::default() };
+            let (control, _e) = make_control(engine, domains).await;
+            let mut cfg = LuraConfig::default();
+            cfg.lsm.max_value_size = MAX_VALUE;
+            let backup_dir = tempfile::TempDir::new().unwrap();
+            let manager = manager_over(Arc::clone(&control), backup_dir.path(), archive_line_limit(&cfg));
+            let value = vec![b'v'; 34_603_009];
+            put_in_new_domain(&control, "big", "v", &value).await;
+
+            let (id, job) = manager.start_backup(BackupScope::KvDomain("big".to_string()), false, None).await.unwrap();
+            // Upper bound against hanging only.
+            let job = compio::time::timeout(std::time::Duration::from_secs(120), job).await;
+            assert!(job.expect("the backup never ends").unwrap());
+            assert_eq!(manager.get_backup(&id).unwrap().state, BackupState::Complete);
+
+            let status = restored(&manager, &id, restore::RestoreMode::Replace, Some("big2")).await;
+            assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
+            assert_eq!((status.imported, status.failed), (1, 0));
+            assert!(value_in(&control, "big2", "v").await == GetResult::Present(value), "the value came back changed");
+        })
+    }
+
+    #[test]
+    fn archive_line_read_restore_refuses_a_longer_line_before_writing() {
+        crate::core::engine_runtime::block_on(async {
+            let (source, _e, backup_dir) = make_manager().await;
+            let (id, i, n) = backup_of_d(&source).await;
+            let (target, _t) = make_control(LsmEngineConfig::default(), DomainConfig::default()).await;
+
+            let manager = manager_over(Arc::clone(&target), backup_dir.path(), n - 1);
+            let status = restored(&manager, &id, restore::RestoreMode::FailIfExists, None).await;
+            assert_eq!(status.state, RestoreState::Failed);
+            assert_eq!((status.imported, status.skipped, status.failed), (0, 0, 0));
+            let refused = format!("invalid_backup_file: {}", too_long_text(i, n, n - 1));
+            assert_eq!(status.errors, [("_restore_".to_string(), refused)]);
+            assert!(target.directory().get("d").is_none());
+
+            let manager = manager_over(Arc::clone(&target), backup_dir.path(), n);
+            let status = restored(&manager, &id, restore::RestoreMode::FailIfExists, None).await;
+            assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
+            assert_eq!(value_in(&target, "d", "k").await, GetResult::Present(vec![b'v'; 2_000]));
+        })
+    }
+
+    #[test]
+    fn archive_line_read_list_skips_an_oversized_manifest() {
+        crate::core::engine_runtime::block_on(async {
+            let (manager, _e, _b) = make_manager().await;
+            reseal(&manager.ndjson_path("bk_a"), &[manifest_of_length("bk_a", 3, 65_536)]);
+            reseal(&manager.ndjson_path("bk_b"), &[manifest_of_length("bk_b", 3, 65_537)]);
+            // A character of two bytes lies across the end of what is read.
+            let mut split = manifest_of_length("bk_c", 3, 66_000);
+            assert_eq!(&split[65_535..65_539], "xxxx");
+            split.replace_range(65_536..65_538, "é");
+            reseal(&manager.ndjson_path("bk_c"), &[split]);
+
+            let listed: Vec<_> = manager.list_backups().unwrap().into_iter().map(|backup| backup.id).collect();
+            assert_eq!(listed, ["bk_a"]);
+            for id in ["bk_b", "bk_c"] {
+                match manager.get_backup(id) {
+                    Err(BackupError::InvalidBackupFile(text)) => assert_eq!(text, MANIFEST_TOO_LONG, "{id}"),
+                    other => panic!("{id}: {other:?}"),
+                }
+            }
+            assert_eq!(manager.get_backup("bk_a").unwrap().state, BackupState::Complete);
         })
     }
 }

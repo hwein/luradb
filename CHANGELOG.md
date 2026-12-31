@@ -78,6 +78,8 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: PUT /store-api/json/{domain}/documents/{key} and POST /store-api/json/{domain}/documents answer 400 to a document nested deeper than 121 levels of arrays and objects, and POST /store-api/json/{domain}/bulk and a restore count such a document as failed.
 - **BREAKING** API: `CREATE TABLE` and `ALTER TABLE ... ADD COLUMN` answer 400 to REFERENCES on a KVREF or JSONREF column; existing tables and backups keep working.
 - Stopping the server cancels running backups, restores and re-indexes before it flushes the data; start them again after the restart.
+- **BREAKING** API: uploads, restores and backup details refuse an archive with a line longer than the server's key and value size limits allow or a manifest line over 64 KiB.
+- A backup warns when it holds a line longer than the server's size limits allow.
 
 ### Security
 

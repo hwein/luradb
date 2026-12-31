@@ -3,7 +3,7 @@
 //! kv-pairs -> json-domains -> index-definitions -> docs -> rel-domains ->
 //! tables -> views -> rows -> auth -> checksum).
 
-use super::{BackupError, BackupScope, JobStop};
+use super::{BackupError, BackupScope, JobStop, LINE_LIMIT_KEYS};
 use crate::auth::{DomainPermission, UserRecord, PREFIX_PERM, PREFIX_USER};
 use crate::control::{ControlPlane, Cut, DomainEntry, Engine, Lifecycle};
 use crate::core::coop::YieldEvery;
@@ -241,6 +241,10 @@ pub(crate) struct ChecksumLine {
     pub t: String,
     pub sha256: String,
     pub lines: u64,
+    /// Length of the longest line between the manifest and this one; restore
+    /// ignores it, and earlier archives lack it.
+    #[serde(default)]
+    pub longest_line: u64,
 }
 
 #[derive(Serialize)]
@@ -356,6 +360,8 @@ pub(crate) struct BackupParams<'a> {
     pub stop: &'a JobStop,
     pub scan_batch_size: usize,
     pub scan_pause_ms: u64,
+    /// The longest line this server restores.
+    pub line_limit: usize,
 }
 
 /// The file a backup or an upload grows in until it is published.
@@ -375,13 +381,21 @@ pub(crate) fn create_part(dir: &Path, id: &str) -> std::io::Result<std::fs::File
 /// Runs the full export into `params.part`: write -> fsync ->
 /// [`publish_part`], which keeps the archive if only the directory sync
 /// fails. On an earlier error the `.part` file is removed. The error
-/// propagates for the caller to log.
-pub(crate) async fn run_backup(params: BackupParams<'_>) -> anyhow::Result<()> {
+/// propagates for the caller to log, and so does the warning about an archive
+/// with a line longer than this server restores.
+pub(crate) async fn run_backup(params: BackupParams<'_>) -> anyhow::Result<Option<String>> {
     let (dir, id) = (params.dir.to_path_buf(), params.id.to_string());
     let written = write_backup_file(&params).await;
+    let longest_line = written.as_ref().copied().unwrap_or(0);
+    let warning = (longest_line > params.line_limit as u64).then(|| {
+        format!(
+            "[Backup] job '{id}': this backup holds a line of {longest_line} bytes; restoring it needs size limits that \
+             allow it ({LINE_LIMIT_KEYS})"
+        )
+    });
     let (result, left) = spawn_io(async move {
         match written {
-            Ok(()) => publish_part(dir, id, OnSyncFailure::KeepArchive).await,
+            Ok(_) => publish_part(dir, id, OnSyncFailure::KeepArchive).await,
             Err(e) => (Err(e), remove_after_failure(&part_path(&dir, &id)).await.into_iter().collect()),
         }
     })
@@ -389,7 +403,7 @@ pub(crate) async fn run_backup(params: BackupParams<'_>) -> anyhow::Result<()> {
     for message in left {
         tracing::warn!("[Backup] {message}");
     }
-    result
+    result.map(|()| warning)
 }
 
 /// What becomes of an archive whose directory sync failed.
@@ -452,6 +466,8 @@ struct PartFile {
     file: Arc<std::fs::File>,
     buf: Vec<u8>,
     pos: u64,
+    /// Length of the longest line so far, the manifest left out.
+    longest_line: u64,
 }
 
 /// Bytes buffered before they go out as one write.
@@ -459,7 +475,7 @@ const PART_BUFFER: usize = 8 * 1024;
 
 impl PartFile {
     fn new(file: std::fs::File) -> Self {
-        Self { file: Arc::new(file), buf: Vec::with_capacity(PART_BUFFER), pos: 0 }
+        Self { file: Arc::new(file), buf: Vec::with_capacity(PART_BUFFER), pos: 0, longest_line: 0 }
     }
 
     async fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -483,7 +499,8 @@ impl PartFile {
     }
 }
 
-async fn write_backup_file(params: &BackupParams<'_>) -> anyhow::Result<()> {
+/// Writes and syncs the archive; returns the length of its longest line.
+async fn write_backup_file(params: &BackupParams<'_>) -> anyhow::Result<u64> {
     params.stop.check("job").await?;
     // include_auth only ever applies to all/kv -- other scopes silently
     // ignore the flag.
@@ -555,13 +572,14 @@ async fn write_backup_file(params: &BackupParams<'_>) -> anyhow::Result<()> {
     }
 
     let sha256 = hex::encode(hasher.finalize());
-    let checksum_bytes = serde_json::to_vec(&ChecksumLine { t: "checksum".to_string(), sha256, lines })?;
+    let longest_line = out.longest_line;
+    let checksum_bytes = serde_json::to_vec(&ChecksumLine { t: "checksum".to_string(), sha256, lines, longest_line })?;
     out.write_all(&checksum_bytes).await?;
     out.write_all(b"\n").await?;
 
     out.flush().await?;
     out.sync_all().await?;
-    Ok(())
+    Ok(longest_line)
 }
 
 async fn write_kv_section(
@@ -788,7 +806,8 @@ async fn write_rel_section(
 }
 
 /// Serializes one line, appends `\n`, writes it, and feeds the exact bytes,
-/// including the trailing newline, into the running checksum.
+/// including the trailing newline, into the running checksum. Every line but
+/// the checksum line goes through here, so none is missing in `longest_line`.
 async fn write_line(
     out: &mut PartFile,
     hasher: &mut Sha256,
@@ -799,6 +818,10 @@ async fn write_line(
     bytes.push(b'\n');
     out.write_all(&bytes).await?;
     hasher.update(&bytes);
+    // The first line is the manifest.
+    if *lines > 0 {
+        out.longest_line = out.longest_line.max(bytes.len() as u64);
+    }
     *lines += 1;
     Ok(())
 }
@@ -821,7 +844,8 @@ pub(crate) async fn maybe_pause(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::JsonStoreConfig;
+    use crate::backup::archive_line_limit;
+    use crate::config::{JsonStoreConfig, LuraConfig};
     use crate::control::{slots, testing};
     use crate::engines::json::JsonEngine;
     use crate::engines::lsm::domain::{fnv64, DomainRegistry};
@@ -882,6 +906,7 @@ mod tests {
             stop: &JobStop::default(),
             scan_batch_size: 500,
             scan_pause_ms: 0,
+            line_limit: archive_line_limit(&LuraConfig::default()),
         };
         run_backup(params).await.unwrap();
     }
@@ -991,6 +1016,7 @@ mod tests {
                     stop: &JobStop::default(),
                     scan_batch_size: 1,
                     scan_pause_ms: 1,
+                    line_limit: archive_line_limit(&LuraConfig::default()),
                 };
                 run_backup(params).await
             });
@@ -999,7 +1025,7 @@ mod tests {
             let archive = out_dir.path().join("bk_racing.ndjson");
             match job.await.unwrap() {
                 Err(_) => assert!(!archive.exists()),
-                Ok(()) => {
+                Ok(_) => {
                     let content = std::fs::read_to_string(&archive).unwrap();
                     let count = |t: &str| content.lines().filter(|l| l.contains(&format!("\"t\":\"{t}\""))).count();
                     assert_eq!((count("kv"), count("doc")), (20, 20), "the whole domain");
@@ -1154,6 +1180,7 @@ mod tests {
                     stop: &JobStop::default(),
                     scan_batch_size: 1,
                     scan_pause_ms: 300,
+                    line_limit: archive_line_limit(&LuraConfig::default()),
                 };
                 run_backup(params).await.unwrap();
             });
@@ -1377,6 +1404,7 @@ mod tests {
                 stop: &JobStop::default(),
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
+                line_limit: archive_line_limit(&LuraConfig::default()),
             };
             assert!(run_backup(params).await.is_err());
             assert!(!out_dir.path().join("bk_fail.ndjson.part").exists());

@@ -1242,15 +1242,13 @@ fn timestamp_range_restore_row_outside_the_range_fails_the_restore() {
         src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)", &[]).await;
         src.sql("f", "INSERT INTO t VALUES (1, 253402300799999)", &[]).await;
         let dir = tempfile::TempDir::new().unwrap();
-        let path = src.backup(dir.path(), "bk_edge", BackupScope::RelDomain("f".to_string())).await;
-        src.backup(dir.path(), "bk_over", BackupScope::RelDomain("f".to_string())).await;
+        src.backup(dir.path(), "bk_edge", BackupScope::RelDomain("f".to_string())).await;
+        let over = src.backup(dir.path(), "bk_over", BackupScope::RelDomain("f".to_string())).await;
 
         let dst = server(1, false, true).await;
         dst.restore(dir.path(), "bk_edge", RestoreMode::FailIfExists, None).await.unwrap();
         assert_eq!(dst.rows("f", "SELECT ts FROM t").await, [[ScalarValue::Timestamp(253_402_300_799_999)]]);
 
-        let over = dir.path().join("bk_over.ndjson");
-        assert_ne!(over, path);
         let body = edited_body(&over, |line| {
             if line["t"] == "rel-row" {
                 assert_eq!(line["row"]["ts"], json!(253_402_300_799_999i64));

@@ -982,8 +982,8 @@ pub(crate) fn coerce_json(t: ColumnType, v: &Value, ctx: &str) -> Result<ScalarV
         Value::Number(n) => match t.physical_type() {
             ColumnType::Integer => n.as_i64().map(ScalarValue::Integer).ok_or_else(|| type_mismatch(t, "integer", ctx)),
             // serde_json's `Number` cannot hold NaN/±Inf (rejected at parse and by
-            // `Number::from_f64`), so `as_f64()` is always finite here; the only
-            // reachable non-finite source, a REAL literal, is rejected in the lexer.
+            // `Number::from_f64`), so `as_f64()` is always finite here; the lexer
+            // rejects a non-finite REAL literal, `parse_raw_value` such a filter.
             ColumnType::Real => n.as_f64().map(ScalarValue::Real).ok_or_else(|| type_mismatch(t, "real", ctx)),
             ColumnType::Timestamp => match n.as_i64() {
                 Some(ms) if (MIN_TIMESTAMP_MILLIS..=MAX_TIMESTAMP_MILLIS).contains(&ms) => {

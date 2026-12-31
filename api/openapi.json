@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.27.0",
+    "version": "0.28.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -3934,7 +3934,7 @@
             }
           },
           "409": {
-            "description": "Conflict — duplicate key, unique violation, name collision, DROP TABLE of a table that another table references, …",
+            "description": "Conflict — duplicate key, unique violation, name collision, DROP TABLE of a table that another table references, CREATE INDEX on a table that changed during the build, …",
             "content": {
               "text/plain": {
                 "schema": {

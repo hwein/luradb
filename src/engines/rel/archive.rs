@@ -2,7 +2,7 @@
 //! and AUTOINCREMENT state read raw as of a snapshot, and the way back in —
 //! tables recreated as stored, rows inserted under the engine's own checks.
 
-use super::catalog::{CatalogEntry, IndexInput, TableInput, TableSchema};
+use super::catalog::{CatalogEntry, IndexInput, LinkTargets, TableInput, TableSchema};
 use super::cross_engine::LinkAuth;
 use super::dml::{coerce_json, InsertChecks, RowPlan};
 use super::error::RelStoreError;
@@ -98,8 +98,8 @@ impl RelEngine {
         table: &str,
         rows: Vec<Map<String, Value>>,
     ) -> Result<u64, RelStoreError> {
-        let (dom, schema) = self.require_table(domain, table)?;
-        let prefix = &dom.system_prefix;
+        let table = self.lock_table(domain, table).await?;
+        let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
         let mut plans = Vec::with_capacity(rows.len());
         for row in &rows {
             if let Some(unknown) = row.keys().find(|name| !schema.columns.iter().any(|c| &c.name == *name)) {
@@ -116,8 +116,6 @@ impl RelEngine {
             plans.push(RowPlan::new(values));
         }
 
-        let lock = self.table_locks.get(prefix, schema.table_id);
-        let _guard = lock.lock().await;
         let snapshot = self.engine.snapshot().await;
         let mut ops: Vec<BatchOp> = Vec::new();
         let mut seen_pk: HashSet<Vec<u8>> = HashSet::new();
@@ -127,7 +125,8 @@ impl RelEngine {
             coop.tick().await;
             self.stage_insert_row(
                 domain,
-                &schema,
+                schema,
+                &LinkTargets::default(),
                 prefix,
                 plan,
                 snapshot.snapshot(),
@@ -150,17 +149,15 @@ impl RelEngine {
     /// hands out a key a row already has. Never lowers it. Refuses a table
     /// without AUTOINCREMENT and an `hw` no integer key can reach.
     pub(crate) async fn raise_autoincrement(&self, domain: &str, table: &str, hw: u64) -> Result<(), RelStoreError> {
-        let (dom, schema) = self.require_table(domain, table)?;
+        let table = self.lock_table(domain, table).await?;
+        let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
         if !schema.columns.iter().any(|c| c.autoincrement) {
             return Err(RelStoreError::InvalidSchema(format!("table '{}' has no AUTOINCREMENT column", schema.name)));
         }
         if hw > i64::MAX as u64 {
             return Err(RelStoreError::InvalidSchema(format!("AUTOINCREMENT state {hw} exceeds {}", i64::MAX)));
         }
-        let prefix = &dom.system_prefix;
         let pk = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
-        let lock = self.table_locks.get(prefix, schema.table_id);
-        let _guard = lock.lock().await;
         let snapshot = self.engine.snapshot().await;
         let snap = snapshot.snapshot();
 

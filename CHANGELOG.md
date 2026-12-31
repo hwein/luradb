@@ -50,6 +50,10 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `PUT /store-api/kv/{domain}/keys/{key}` answers 400 to a `ttl` of 0 or above 3153600000 seconds.
 - **BREAKING** A put over the shared-memory interface with a TTL above 3153600000 seconds is refused with code 400.
 - A deleted user leaves no permissions behind, also when the server fails or stops during the deletion.
+- **BREAKING** API: a row statement that waited while its table was dropped, renamed or replaced runs on the table that holds the name then, or answers 404 or 400.
+- **BREAKING** API: rows written while `CREATE INDEX` builds an index are checked against it and get their index entries.
+- **BREAKING** API: `CREATE INDEX` answers 409 when its column was dropped or renamed or its table was replaced during the build.
+- **BREAKING** API: a row statement no longer answers 409 because the table its REFERENCES column points to is renamed meanwhile.
 - On the MCP listener, an OAuth authorization code or refresh token stays usable after a server error while redeeming it, and a revoked grant leaves no valid token behind.
 
 ### Security

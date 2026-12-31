@@ -75,6 +75,10 @@ pub enum RelStoreError {
     /// `CREATE INDEX` on a name already used in the domain (→ 409).
     #[error("index '{name}' already exists in domain '{domain}'")]
     IndexAlreadyExists { domain: String, name: String },
+    /// CREATE INDEX: the table was replaced, or the indexed column dropped or
+    /// renamed, during the build (→ 409).
+    #[error("table '{table}' changed while index '{index}' was being built; the index was not created")]
+    IndexBuildConflict { table: String, index: String },
     /// `DROP COLUMN` on the primary key or an indexed column (→ 409).
     #[error("column '{column}' of table '{table}' is the primary key or is indexed")]
     ColumnIndexedOrPrimaryKey { table: String, column: String },

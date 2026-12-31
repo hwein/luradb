@@ -5,7 +5,7 @@
 //! the existing per-row DML staging (`dml.rs`'s `stage_insert_row`) and writes table and rows
 //! in one atomic batch -- no SQL text is ever built from file data.
 
-use super::catalog::{ColumnInput, TableInput, MAX_IDENTIFIER_LEN};
+use super::catalog::{ColumnInput, LinkTargets, TableInput, MAX_IDENTIFIER_LEN};
 use super::cross_engine::LinkAuth;
 use super::dml::{coerce_json, InsertChecks, RowPlan};
 use super::error::RelStoreError;
@@ -198,6 +198,7 @@ impl RelEngine {
                 .stage_insert_row(
                     domain,
                     &schema,
+                    &LinkTargets::default(), // no REFERENCES column is ever inferred
                     prefix,
                     &plan,
                     snapshot.snapshot(),

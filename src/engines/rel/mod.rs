@@ -148,6 +148,40 @@ pub struct RelEngine {
     /// id counter.
     #[cfg(test)]
     sweep_parked: parking_lot::Mutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+    /// Test-only: parks row statements, one per hook, between resolving their
+    /// table name and waiting for the table lock.
+    #[cfg(test)]
+    table_lock_parked: TestHookQueue,
+    /// Test-only: parks row statements, one per hook, once they read their
+    /// table under its lock.
+    #[cfg(test)]
+    table_read_parked: TestHookQueue,
+    /// Test-only: parks the next `CREATE INDEX` between writing its entries
+    /// and making the index visible.
+    #[cfg(test)]
+    index_commit_parked: parking_lot::Mutex<Option<Arc<crate::engines::lsm::engine::TestHook>>>,
+}
+
+/// Test-only: hooks taken front to back.
+#[cfg(test)]
+#[derive(Default)]
+struct TestHookQueue(parking_lot::Mutex<std::collections::VecDeque<Arc<crate::engines::lsm::engine::TestHook>>>);
+
+#[cfg(test)]
+impl TestHookQueue {
+    fn push(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
+        let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
+        self.0.lock().push_back(Arc::clone(&hook));
+        hook
+    }
+
+    /// Parks at the front hook; passes without one.
+    async fn pause(&self) {
+        let hook = self.0.lock().pop_front();
+        if let Some(hook) = hook {
+            hook.pause().await;
+        }
+    }
 }
 
 impl RelEngine {
@@ -253,6 +287,12 @@ impl RelEngine {
             import_parked: parking_lot::Mutex::new(None),
             #[cfg(test)]
             sweep_parked: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            table_lock_parked: TestHookQueue::default(),
+            #[cfg(test)]
+            table_read_parked: TestHookQueue::default(),
+            #[cfg(test)]
+            index_commit_parked: parking_lot::Mutex::new(None),
         }))
     }
 
@@ -330,6 +370,33 @@ impl RelEngine {
     pub(crate) fn park_next_import(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
         let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
         *self.import_parked.lock() = Some(Arc::clone(&hook));
+        hook
+    }
+
+    /// A hook for one more row statement to park at before its table lock.
+    #[cfg(test)]
+    pub(crate) fn park_next_table_lock(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
+        self.table_lock_parked.push()
+    }
+
+    /// A hook for one more row statement to park at once it read its table
+    /// under the lock.
+    #[cfg(test)]
+    pub(crate) fn park_next_table_read(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
+        self.table_read_parked.push()
+    }
+
+    /// The hooks of [`Self::park_next_table_read`] no statement took yet.
+    #[cfg(test)]
+    pub(crate) fn free_table_read_hooks(&self) -> usize {
+        self.table_read_parked.0.lock().len()
+    }
+
+    /// The hook at which the next `CREATE INDEX` parks.
+    #[cfg(test)]
+    pub(crate) fn park_next_index_commit(&self) -> Arc<crate::engines::lsm::engine::TestHook> {
+        let hook = Arc::new(crate::engines::lsm::engine::TestHook::default());
+        *self.index_commit_parked.lock() = Some(Arc::clone(&hook));
         hook
     }
 
@@ -494,21 +561,9 @@ impl RelEngine {
         // later fourth arm can't slip past the event publish.
         let outcome = match binder::bind(stmt, param_count, params)? {
             // CREATE INDEX runs the backfill-aware path.
-            binder::BoundStatement::Ddl(DdlPlan::CreateIndex { table, name, column, unique }) => ddl::execute_create_index(
-                &self.engine,
-                &self.catalog,
-                &self.domains,
-                &self.metrics,
-                &self.table_locks,
-                self.max_key_length,
-                domain,
-                &table,
-                &name,
-                &column,
-                unique,
-            )
-            .await
-            .map(ExecOutcome::Ddl)?,
+            binder::BoundStatement::Ddl(DdlPlan::CreateIndex { table, name, column, unique }) => {
+                ddl::execute_create_index(self, domain, &table, &name, &column, unique).await.map(ExecOutcome::Ddl)?
+            }
             binder::BoundStatement::Ddl(plan) => {
                 self.check_ddl_link_engines(&plan)?;
                 ddl::execute(&self.catalog, &self.domains, &self.metrics, domain, plan)

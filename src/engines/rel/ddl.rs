@@ -13,14 +13,13 @@
 
 use super::binder::DdlPlan;
 use super::catalog::{CatalogEntry, IndexMeta, RelCatalog, TableSchema, ViewSchema};
-use super::dml::TableLocks;
 use super::domain::RelDomainRegistry;
 use super::error::RelStoreError;
 use super::keys;
 use super::row::decode_value;
 use super::types::encode_sortable;
-use super::view;
-use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
+use super::{view, RelEngine};
+use crate::engines::lsm::engine::BatchOp;
 use crate::metrics::MetricsStore;
 use std::collections::HashSet;
 
@@ -129,13 +128,10 @@ pub async fn execute(
 /// then write the `IDX:` entries in chunk batches; (4) make the `IndexMeta`
 /// catalog-visible **last**. A crash between 0 and 4 leaves only a burned id
 /// and orphan bytes (purger fodder), never a visible index missing entries.
+/// Other DDL does not wait for the table lock, so step 4 refuses a table that
+/// was replaced or a column that was dropped or renamed since step 0.
 pub async fn execute_create_index(
-    engine: &LsmStorageEngine,
-    catalog: &RelCatalog,
-    domains: &RelDomainRegistry,
-    metrics: &MetricsStore,
-    locks: &TableLocks,
-    max_key_length: usize,
+    rel: &RelEngine,
     domain: &str,
     table: &str,
     name: &str,
@@ -144,6 +140,8 @@ pub async fn execute_create_index(
 ) -> Result<DdlOutcome, RelStoreError> {
     const BACKFILL_CHUNK: usize = 500;
 
+    let (engine, catalog, domains, metrics) = (&rel.engine, &rel.catalog, &rel.domains, &rel.metrics);
+    let max_key_length = rel.max_key_length;
     let (dom, schema, meta) =
         catalog.create_index_reserve(domains, domain, table, name, column, unique).await?;
     let prefix = &dom.system_prefix;
@@ -158,7 +156,7 @@ pub async fn execute_create_index(
         .expect("reserve validated the index column exists");
     let pk_col = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
 
-    let lock = locks.get(prefix, schema.table_id);
+    let lock = rel.table_locks.get(prefix, schema.table_id);
     let _guard = lock.lock().await;
     let snapshot = engine.snapshot().await;
     let snap = snapshot.snapshot();
@@ -193,6 +191,14 @@ pub async fn execute_create_index(
             .map(|k| BatchOp::Put { key: k.clone(), value: Vec::new() })
             .collect();
         engine.write_batch(ops).await?;
+    }
+
+    #[cfg(test)]
+    {
+        let hook = rel.index_commit_parked.lock().take();
+        if let Some(hook) = hook {
+            hook.pause().await;
+        }
     }
 
     catalog.create_index_commit(domains, domain, table, meta.clone()).await?;

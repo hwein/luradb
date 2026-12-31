@@ -17,7 +17,7 @@ use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::lsm::reader::Snapshot;
 use crate::engines::StorageEngine;
 use crate::metrics::MetricsStore;
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -176,10 +176,22 @@ impl ColumnDef {
     /// clause of a `KVREF`/`JSONREF` column never is.
     fn links_to(&self, target: &str) -> bool {
         // Row checks look the stored name up case-insensitively.
-        self.references.as_ref().is_some_and(|r| r.to_ascii_lowercase() == target)
-            && !matches!(self.col_type, ColumnType::KvRef | ColumnType::JsonRef)
+        self.link_target().is_some_and(|r| r.to_ascii_lowercase() == target)
+    }
+
+    /// The table, as stored, whose rows this column's values are checked
+    /// against.
+    pub(super) fn link_target(&self) -> Option<&str> {
+        match self.col_type {
+            ColumnType::KvRef | ColumnType::JsonRef => None,
+            _ => self.references.as_deref(),
+        }
     }
 }
+
+/// `table_id` of the target of each link column, by `col_id`; a column whose
+/// target is no table is absent.
+pub(super) type LinkTargets = HashMap<u16, u32>;
 
 /// The link columns on table `target` among `objects`, sorted, each with the
 /// way to remove it.
@@ -284,7 +296,15 @@ pub struct CatalogLimits {
     pub max_tables_per_domain: usize,
 }
 
-type ReservedIds = Arc<parking_lot::Mutex<HashSet<(Vec<u8>, u32)>>>;
+/// What an id is reserved for.
+#[derive(Debug, Clone, Copy)]
+enum Reserved {
+    Table,
+    /// An index on this column of this table.
+    Index { table_id: u32, col_id: u16 },
+}
+
+type ReservedIds = Arc<parking_lot::Mutex<HashMap<(Vec<u8>, u32), Reserved>>>;
 
 /// RAII cleanup for an id reserved by [`RelCatalog::create_index_reserve`] or
 /// [`RelCatalog::create_table_reserve`] but not yet catalog-visible. Held
@@ -301,7 +321,7 @@ pub(crate) struct IdReservationGuard {
 
 impl IdReservationGuard {
     /// Success path: the reservation is already gone (freed by
-    /// `create_index_commit`), so drop without touching the set.
+    /// `create_index_commit`), so drop without touching the map.
     pub(crate) fn disarm(mut self) {
         self.armed = false;
     }
@@ -326,13 +346,16 @@ pub struct RelCatalog {
     /// `create_table_commit`: the id is already past the high-water mark but
     /// not yet catalog-live, so the orphan sweep must spare it and the bytes
     /// under it, and its domain is not finalized. Never persisted — after a
-    /// crash the set is empty and the then-orphaned bytes are reaped normally.
+    /// crash the map is empty and the then-orphaned bytes are reaped normally.
     reserved_ids: ReservedIds,
     engine: Arc<LsmStorageEngine>,
     /// Serializes check-then-act catalog mutations.
     ddl_lock: Mutex<()>,
     limits: CatalogLimits,
     metrics: Arc<MetricsStore>,
+    /// Test-only: how often [`Self::entries_mut`] locked the cache.
+    #[cfg(test)]
+    cache_writes: std::sync::atomic::AtomicUsize,
 }
 
 impl RelCatalog {
@@ -348,12 +371,22 @@ impl RelCatalog {
         Ok(Self {
             entries: RwLock::new(entries),
             seq: RwLock::new(seq),
-            reserved_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
+            reserved_ids: ReservedIds::default(),
             engine,
             ddl_lock: Mutex::new(()),
             limits,
             metrics,
+            #[cfg(test)]
+            cache_writes: Default::default(),
         })
+    }
+
+    /// The cache for one change; everything changed under one guard becomes
+    /// visible to readers at once.
+    fn entries_mut(&self) -> RwLockWriteGuard<'_, HashMap<Vec<u8>, HashMap<String, CatalogEntry>>> {
+        #[cfg(test)]
+        self.cache_writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.entries.write()
     }
 
     /// Returns once the catalog change in progress, if any, ended.
@@ -411,7 +444,7 @@ impl RelCatalog {
         let (schema, new_last) = self.plan_table(&dom, name, &input)?;
         self.engine.put(&seq_key(&dom.name), &serde_json::to_vec(&new_last)?).await?;
         self.seq.write().insert(dom.name.clone(), new_last);
-        self.reserved_ids.lock().insert((dom.system_prefix.clone(), schema.table_id));
+        self.reserved_ids.lock().insert((dom.system_prefix.clone(), schema.table_id), Reserved::Table);
         let reservation = self.id_reservation_guard(&dom.system_prefix, schema.table_id);
         Ok((dom, schema, reservation))
     }
@@ -734,6 +767,30 @@ impl RelCatalog {
             })
     }
 
+    /// The id of the table [`Self::writable_table`] returns.
+    pub(super) fn writable_table_id(&self, dom: &RelDomain, name: &str) -> Result<u32, RelStoreError> {
+        let cache = self.entries.read();
+        Ok(find_writable(cache.get(&dom.system_prefix), dom, name)?.table_id)
+    }
+
+    /// The table row statements on `name` write to and the targets of its link
+    /// columns, from one look at the cache. A view is `NotWritable`.
+    pub(super) fn writable_table(
+        &self,
+        dom: &RelDomain,
+        name: &str,
+    ) -> Result<(TableSchema, LinkTargets), RelStoreError> {
+        let cache = self.entries.read();
+        let objects = cache.get(&dom.system_prefix);
+        let table = find_writable(objects, dom, name)?;
+        let target_id = |column: &ColumnDef| match objects?.get(&column.link_target()?.to_ascii_lowercase())? {
+            CatalogEntry::Table(target) => Some((column.col_id, target.table_id)),
+            CatalogEntry::View(_) => None,
+        };
+        let links = table.columns.iter().filter_map(target_id).collect();
+        Ok((table.clone(), links))
+    }
+
     /// Lists all catalog objects (tables + views) of the domain.
     pub fn list(
         &self,
@@ -805,7 +862,7 @@ impl RelCatalog {
 
         self.engine.delete(&cat_key(&prefix, &key)).await?;
         let count = {
-            let mut cache = self.entries.write();
+            let mut cache = self.entries_mut();
             match cache.get_mut(&prefix) {
                 Some(m) => {
                     m.remove(&key);
@@ -830,7 +887,7 @@ impl RelCatalog {
         domain: &RelDomain,
     ) -> Result<bool, RelStoreError> {
         let _guard = self.ddl_lock.lock().await;
-        if self.reserved_ids.lock().iter().any(|(prefix, _)| *prefix == domain.system_prefix) {
+        if self.reserved_ids.lock().keys().any(|(prefix, _)| *prefix == domain.system_prefix) {
             return Ok(false);
         }
         let mut scan = CAT_PREFIX.to_vec();
@@ -840,7 +897,7 @@ impl RelCatalog {
             self.engine.delete(&key).await?;
         }
         self.engine.delete(&seq_key(&domain.name)).await?;
-        self.entries.write().remove(&domain.system_prefix);
+        self.entries_mut().remove(&domain.system_prefix);
         self.seq.write().remove(&domain.name);
         self.metrics.set_rel_catalog_objects(&domain.name, 0);
         Ok(true)
@@ -869,7 +926,7 @@ impl RelCatalog {
     /// to spare a reserved-but-not-yet-catalog-live id. Lock held only
     /// for the probe.
     pub(crate) fn is_id_reserved(&self, prefix: &[u8], id: u32) -> bool {
-        self.reserved_ids.lock().contains(&(prefix.to_vec(), id))
+        self.reserved_ids.lock().contains_key(&(prefix.to_vec(), id))
     }
 
     /// A cleanup guard for an id already reserved — see
@@ -914,7 +971,7 @@ impl RelCatalog {
 
     /// Inserts into the cache and returns the domain's new object count.
     fn cache_insert(&self, prefix: Vec<u8>, name: String, entry: CatalogEntry) -> usize {
-        let mut cache = self.entries.write();
+        let mut cache = self.entries_mut();
         let m = cache.entry(prefix).or_default();
         m.insert(name, entry);
         m.len()
@@ -1126,8 +1183,7 @@ impl RelCatalog {
         self.engine
             .put(&cat_key(prefix, &schema.name), &serde_json::to_vec(&entry)?)
             .await?;
-        self.entries
-            .write()
+        self.entries_mut()
             .entry(prefix.to_vec())
             .or_default()
             .insert(schema.name.clone(), entry);
@@ -1431,7 +1487,7 @@ impl RelCatalog {
         }
         self.engine.write_batch(ops).await?;
         {
-            let mut cache = self.entries.write();
+            let mut cache = self.entries_mut();
             let m = cache.entry(prefix).or_default();
             m.remove(&table_name);
             m.extend(changed.into_iter().filter_map(|name| prospective.remove_entry(&name)));
@@ -1462,9 +1518,9 @@ impl RelCatalog {
         let prefix = dom.system_prefix.clone();
 
         let schema = self.require_table(&prefix, &dom.name, &table_name)?;
-        if !schema.columns.iter().any(|c| c.name == col_name) {
+        let Some(col_id) = schema.columns.iter().find(|c| c.name == col_name).map(|c| c.col_id) else {
             return Err(RelStoreError::ColumnNotFound { table: table_name, name: col_name });
-        }
+        };
         if self.index_name_taken(&prefix, &index_name) {
             return Err(RelStoreError::IndexAlreadyExists {
                 domain: dom.name.clone(),
@@ -1495,13 +1551,15 @@ impl RelCatalog {
         // backfilled IDX bytes until create_index_commit makes the index live.
         // Inserted only after the seq bump succeeds, so a failed
         // reserve leaks nothing; ddl.rs owns cleanup via the reservation guard.
-        self.reserved_ids.lock().insert((prefix.clone(), new_last));
+        let reserved = Reserved::Index { table_id: schema.table_id, col_id };
+        self.reserved_ids.lock().insert((prefix.clone(), new_last), reserved);
         Ok((dom, schema, meta))
     }
 
     /// Commit phase of the backfill-aware `CREATE INDEX`: makes
     /// the index catalog-visible **after** its entries are durably backfilled
-    /// — never a visible index with missing entries.
+    /// — never a visible index with missing entries — and only on the table
+    /// and column it was reserved for.
     pub async fn create_index_commit(
         &self,
         domains: &RelDomainRegistry,
@@ -1515,10 +1573,23 @@ impl RelCatalog {
         let prefix = dom.system_prefix.clone();
 
         let mut schema = self.require_table(&prefix, &dom.name, &table_name)?;
-        // Re-checks under ddl_lock: the lock was free during the backfill, so a
-        // same-named index (or the last free slot) may have been committed in
-        // between. The backfilled IDX bytes then become orphans — the same
-        // purger-fodder pattern as a crash between reserve and commit.
+        // Re-checks under ddl_lock: the lock was free during the backfill, so
+        // the table may have been replaced or the column dropped or renamed,
+        // and a same-named index (or the last free slot) may have been
+        // committed in between. Without its reservation the sweep may have
+        // reaped entries. The backfilled IDX bytes then become orphans — the
+        // same purger-fodder pattern as a crash between reserve and commit.
+        let reserved = self.reserved_ids.lock().get(&(prefix.clone(), meta.index_id)).copied();
+        let unchanged = match reserved {
+            Some(Reserved::Index { table_id, col_id }) => {
+                schema.table_id == table_id
+                    && schema.columns.iter().any(|c| c.col_id == col_id && c.name == meta.column)
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return Err(RelStoreError::IndexBuildConflict { table: table_name, index: meta.name });
+        }
         if self.index_name_taken(&prefix, &meta.name) {
             return Err(RelStoreError::IndexAlreadyExists {
                 domain: dom.name.clone(),
@@ -1579,6 +1650,21 @@ impl RelCatalog {
         self.persist_table(&prefix, &schema).await?;
         self.metrics.record_rel_ddl_drop();
         Ok(())
+    }
+}
+
+/// Looks `name` up (case-insensitively) among the objects of `dom` as the
+/// target of a row statement.
+fn find_writable<'a>(
+    objects: Option<&'a HashMap<String, CatalogEntry>>,
+    dom: &RelDomain,
+    name: &str,
+) -> Result<&'a TableSchema, RelStoreError> {
+    let key = name.to_ascii_lowercase();
+    match objects.and_then(|m| m.get(&key)) {
+        Some(CatalogEntry::Table(t)) => Ok(t),
+        Some(CatalogEntry::View(_)) => Err(RelStoreError::NotWritable { name: name.to_string() }),
+        None => Err(RelStoreError::TableNotFound { domain: dom.name.clone(), name: key }),
     }
 }
 
@@ -3059,6 +3145,54 @@ mod tests {
 
             c.rename_table(&d, "default", "parent", "p2").await.unwrap();
             assert_eq!(target_of(&c, &d, "default", "child", "p").as_deref(), Some("p2"));
+        })
+    }
+
+    // Without its reservation an index stays invisible: its entries may be
+    // gone. That is checked before the index name.
+    #[test]
+    fn ddl_race_build_commit_without_its_reservation_is_refused() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            c.create_table(&d, "default", table("t", vec![pk_int("id"), col("a")])).await.unwrap();
+            let prefix = d.require_active("default").unwrap().system_prefix;
+            let reserve = async |name: &str| c.create_index_reserve(&d, "default", "t", name, "a", false).await.unwrap().2;
+
+            let meta = reserve("idx").await;
+            drop(c.id_reservation_guard(&prefix, meta.index_id));
+            assert!(!c.is_id_reserved(&prefix, meta.index_id));
+            let err = c.create_index_commit(&d, "default", "t", meta).await.unwrap_err();
+            assert!(matches!(err, RelStoreError::IndexBuildConflict { .. }), "got: {err}");
+            assert!(schema_of(&c, &d, "default", "t").indexes.is_empty());
+
+            let (r1, r2, r3) = (reserve("dup").await, reserve("dup").await, reserve("dup").await);
+            c.create_index_commit(&d, "default", "t", r1).await.unwrap();
+            drop(c.id_reservation_guard(&prefix, r2.index_id));
+            let err = c.create_index_commit(&d, "default", "t", r2).await.unwrap_err();
+            assert!(matches!(err, RelStoreError::IndexBuildConflict { .. }), "got: {err}");
+            let err = c.create_index_commit(&d, "default", "t", r3).await.unwrap_err();
+            assert!(matches!(err, RelStoreError::IndexAlreadyExists { .. }), "got: {err}");
+        })
+    }
+
+    // Readers see a rename with all the references it moves, or none of it.
+    #[test]
+    fn ddl_race_links_rename_swaps_the_cache_in_one_section() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            c.create_table(&d, "default", table("parent", vec![pk_int("id")])).await.unwrap();
+            for child in ["child", "child2"] {
+                c.create_table(&d, "default", table(child, vec![pk_int("id"), link("p", "parent")])).await.unwrap();
+            }
+            let sections = || c.cache_writes.load(std::sync::atomic::Ordering::Relaxed);
+            let before = sections();
+            c.rename_table_checked(&d, "default", "parent", "p2", |_| Ok(())).await.unwrap();
+            assert_eq!(sections(), before + 1);
+            assert_absent(&c, &d, "parent");
+            assert_eq!(schema_of(&c, &d, "default", "p2").name, "p2");
+            for child in ["child", "child2"] {
+                assert_eq!(target_of(&c, &d, "default", child, "p").as_deref(), Some("p2"), "{child}");
+            }
         })
     }
 }

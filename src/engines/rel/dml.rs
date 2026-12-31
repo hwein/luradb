@@ -1,11 +1,13 @@
 //! DML deep-binder and atomic write path. INSERT/UPDATE/DELETE run under a
 //! per-table write lock (held across
 //! candidate acquisition and the single `WriteBatch`), an MVCC snapshot for
-//! all check-reads. Value binding, the hand-written ISO-8601 parser and
+//! all check-reads. They use only the schema and link targets
+//! [`RelEngine::lock_table`] read under that lock, never an earlier schema.
+//! Value binding, the hand-written ISO-8601 parser and
 //! `now_millis` live here; the WHERE predicate is bound to a `Pred` (eval.rs).
 
 use super::ast::{Assignment, CompareOp, Delete, Expr, Insert, Literal, Operand, Select, Statement, Update};
-use super::catalog::{CatalogEntry, ColumnDef, DefaultValue, TableSchema};
+use super::catalog::{ColumnDef, DefaultValue, LinkTargets, TableSchema};
 use super::cross_engine::{JsonResolution, KvResolution, LinkAuth};
 use super::domain::RelDomain;
 use super::error::RelStoreError;
@@ -77,6 +79,21 @@ pub struct SelectResult {
     pub(crate) snapshot: Option<RegistrySnapshot>,
 }
 
+/// A table with its write lock held, as read from the catalog under it.
+pub(super) struct LockedTable {
+    pub(super) dom: RelDomain,
+    pub(super) schema: TableSchema,
+    pub(super) links: LinkTargets,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// The rows an UPDATE or DELETE is for.
+pub(super) enum RowSelection<'a> {
+    /// The row under this primary key, found without a scan.
+    Key(ScalarValue),
+    Where(&'a Option<Expr>, &'a [Value]),
+}
+
 /// A row selected for UPDATE/DELETE: its ROW key plus decoded values (in
 /// `schema.columns` order).
 struct Candidate {
@@ -127,8 +144,8 @@ impl RelEngine {
         let start = std::time::Instant::now();
         let outcome = match stmt {
             Statement::Insert(i) => self.exec_insert(domain, i, params, auth).await.map(ExecOutcome::Dml),
-            Statement::Update(u) => self.exec_update(domain, u, params, auth).await.map(ExecOutcome::Dml),
-            Statement::Delete(d) => self.exec_delete(domain, d, params).await.map(ExecOutcome::Dml),
+            Statement::Update(u) => self.update_where(domain, u, params, auth).await.map(ExecOutcome::Dml),
+            Statement::Delete(d) => self.delete_where(domain, d, params).await.map(ExecOutcome::Dml),
             Statement::Select(s) => self.exec_select(domain, s, params, auth).await,
             Statement::CreateView(_) | Statement::DropView(_) => {
                 unreachable!("CREATE/DROP VIEW are dispatched in RelEngine::execute (view.rs)")
@@ -146,24 +163,28 @@ impl RelEngine {
         outcome
     }
 
-    /// Resolves a DML target to a table: view → `NotWritable`, missing →
-    /// `TableNotFound`, deleting/unknown domain → 410/404.
-    /// `pub(super)`: reused by the Row-Browse/Row-Write REST entry points
-    /// (`rest_browse.rs`/`rest_write.rs`) to resolve the table schema
-    /// before synthesizing a bound Select/DML statement.
-    pub(super) fn require_table(
-        &self,
-        domain: &str,
-        name: &str,
-    ) -> Result<(RelDomain, TableSchema), RelStoreError> {
-        let dom = self.domains.require_active(domain)?;
-        match self.catalog.get(&self.domains, domain, name) {
-            Ok(CatalogEntry::Table(t)) => Ok((dom, t)),
-            Ok(CatalogEntry::View(_)) => Err(RelStoreError::NotWritable { name: name.to_string() }),
-            Err(RelStoreError::ObjectNotFound { domain, name }) => {
-                Err(RelStoreError::TableNotFound { domain, name })
+    /// Takes the write lock of the table a row statement names and reads the
+    /// table under it: view → `NotWritable`, missing → `TableNotFound`,
+    /// deleting/unknown domain → 410/404, both before and after the wait. If
+    /// another table got the name meanwhile, starts over with that one.
+    pub(super) async fn lock_table(&self, domain: &str, name: &str) -> Result<LockedTable, RelStoreError> {
+        #[cfg(test)]
+        let mut restarts = 0..100;
+        loop {
+            let dom = self.domains.require_active(domain)?;
+            let table_id = self.catalog.writable_table_id(&dom, name)?;
+            #[cfg(test)]
+            self.table_lock_parked.pause().await;
+            let lock = self.table_locks.get(&dom.system_prefix, table_id).lock_owned().await;
+            let dom = self.domains.require_active(domain)?;
+            let (schema, links) = self.catalog.writable_table(&dom, name)?;
+            if schema.table_id == table_id {
+                #[cfg(test)]
+                self.table_read_parked.pause().await;
+                return Ok(LockedTable { dom, schema, links, _lock: lock });
             }
-            Err(e) => Err(e),
+            #[cfg(test)]
+            restarts.next().expect("the statement never settles on a table");
         }
     }
 
@@ -174,16 +195,14 @@ impl RelEngine {
         params: &[Value],
         auth: LinkAuth,
     ) -> Result<DmlResult, RelStoreError> {
-        let (dom, schema) = self.require_table(domain, &ins.table)?;
-        let prefix = &dom.system_prefix;
+        let table = self.lock_table(domain, &ins.table).await?;
+        let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
 
-        let target_cols = resolve_insert_columns(&schema, &ins)?;
+        let target_cols = resolve_insert_columns(schema, &ins)?;
         let pk_col = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
         let now = now_millis();
-        let mut rows = build_row_plans(&schema, &target_cols, &ins.rows, params, now)?;
+        let mut rows = build_row_plans(schema, &target_cols, &ins.rows, params, now)?;
 
-        let lock = self.table_locks.get(prefix, schema.table_id);
-        let _guard = lock.lock().await;
         let snapshot = self.engine.snapshot().await;
         let snap = snapshot.snapshot();
 
@@ -204,7 +223,8 @@ impl RelEngine {
             let pk_v = self
                 .stage_insert_row(
                     domain,
-                    &schema,
+                    schema,
+                    &table.links,
                     prefix,
                     row,
                     snap,
@@ -234,13 +254,15 @@ impl RelEngine {
 
     /// One INSERT row's checks and batch ops: NOT NULL/text size
     /// → PK dup → row size → UNIQUE → REFERENCES → cross-engine links → index
-    /// entries → row `Put`; `checks` may skip the two link checks. Returns
+    /// entries → row `Put`; `checks` may skip the two link checks, the only
+    /// ones that need `links`, the targets read with `schema`. Returns
     /// the row's PK, for `exec_insert`'s single-row `last_pk`. On an error
     /// `seen_pk`, `seen_unique` and `ops` are as before the call.
     pub(super) async fn stage_insert_row(
         &self,
         domain: &str,
         schema: &TableSchema,
+        links: &LinkTargets,
         prefix: &[u8],
         row: &RowPlan,
         snap: &Snapshot,
@@ -276,7 +298,7 @@ impl RelEngine {
 
         let unique = self.check_row_unique(schema, &row.values, prefix, &pk_enc, seen_unique).await?;
         if checks == InsertChecks::All {
-            self.check_row_references(domain, schema, &row.values, prefix, snap).await?;
+            self.check_row_references(schema, links, &row.values, prefix, snap).await?;
             self.check_row_cross_engine_links(domain, schema, &row.values, auth).await?;
         }
 
@@ -291,42 +313,53 @@ impl RelEngine {
         Ok(pk_v)
     }
 
-    async fn exec_update(
+    async fn update_where(
         &self,
         domain: &str,
         upd: Update,
         params: &[Value],
         auth: LinkAuth,
     ) -> Result<DmlResult, RelStoreError> {
-        let (dom, schema) = self.require_table(domain, &upd.table)?;
-        let prefix = &dom.system_prefix;
+        self.exec_update(domain, &upd.table, auth, |schema| {
+            let sets = bind_update_assignments(schema, &upd.assignments, params)?;
+            Ok((sets, RowSelection::Where(&upd.where_clause, params)))
+        })
+        .await
+    }
 
-        let sets = bind_update_assignments(&schema, &upd.assignments, params)?;
+    /// Runs an UPDATE of `table`; `bind` derives the SET values and the rows
+    /// from the schema read under the table lock.
+    pub(super) async fn exec_update<'a>(
+        &self,
+        domain: &str,
+        table: &str,
+        auth: LinkAuth,
+        bind: impl FnOnce(&TableSchema) -> Result<(Vec<(ColumnDef, ScalarValue)>, RowSelection<'a>), RelStoreError>,
+    ) -> Result<DmlResult, RelStoreError> {
+        let table = self.lock_table(domain, table).await?;
+        let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
+
+        let (sets, selection) = bind(schema)?;
         let set_ids: HashSet<u16> = sets.iter().map(|(c, _)| c.col_id).collect();
 
-        let quals = vec![schema.name.clone()];
-        let lock = self.table_locks.get(prefix, schema.table_id);
-        let _guard = lock.lock().await;
         let snapshot = self.engine.snapshot().await;
         let snap = snapshot.snapshot();
-        let candidates = self
-            .acquire_candidates(&dom, &schema, &upd.where_clause, &quals, params, snap)
-            .await?;
+        let candidates = self.acquire_candidates(prefix, schema, selection, snap).await?;
 
         let mut ops: Vec<BatchOp> = Vec::new();
         let mut seen_unique: HashSet<(u32, Vec<u8>)> = HashSet::new();
         let mut coop = YieldEvery::new(ROW_YIELD_INTERVAL);
         for cand in &candidates {
             coop.tick().await;
-            let old = values_by_col_id(&schema, &cand.values);
+            let old = values_by_col_id(schema, &cand.values);
             let mut new = old.clone();
             for (c, v) in &sets {
                 new.insert(c.col_id, v.clone());
             }
-            self.validate_not_null_and_text(&schema, &new)?;
-            let pk_enc = pk_enc_of(&schema, &new)?;
+            self.validate_not_null_and_text(schema, &new)?;
+            let pk_enc = pk_enc_of(schema, &new)?;
 
-            let row_bytes = encode_row(&schema, &new);
+            let row_bytes = encode_row(schema, &new);
             if row_bytes.len() > self.max_row_size {
                 return Err(RelStoreError::RowTooLarge {
                     size: row_bytes.len(),
@@ -336,8 +369,8 @@ impl RelEngine {
             let row_key = keys::row_key(prefix, schema.table_id, &pk_enc);
             self.guard_key_len(&row_key)?;
 
-            self.check_updated_references(domain, prefix, &sets, snap, auth).await?;
-            self.diff_update_indexes(&schema, prefix, &old, &new, &set_ids, &pk_enc, &mut seen_unique, &mut ops)
+            self.check_updated_references(domain, &table.links, prefix, &sets, snap, auth).await?;
+            self.diff_update_indexes(schema, prefix, &old, &new, &set_ids, &pk_enc, &mut seen_unique, &mut ops)
                 .await?;
             ops.push(BatchOp::Put { key: row_key, value: row_bytes });
         }
@@ -352,15 +385,14 @@ impl RelEngine {
     async fn check_updated_references(
         &self,
         domain: &str,
+        links: &LinkTargets,
         prefix: &[u8],
         sets: &[(ColumnDef, ScalarValue)],
         snap: &Snapshot,
         auth: LinkAuth,
     ) -> Result<(), RelStoreError> {
         for (c, v) in sets {
-            if c.references.is_some() && !matches!(c.col_type, ColumnType::KvRef | ColumnType::JsonRef) {
-                self.check_reference(domain, prefix, c, v, snap).await?;
-            }
+            self.check_reference(links, prefix, c, v, snap).await?;
             if matches!(c.col_type, ColumnType::KvRef | ColumnType::JsonRef) {
                 if let ScalarValue::Text(key) = v {
                     self.validate_cross_engine_link(domain, c, key, auth).await?;
@@ -409,31 +441,38 @@ impl RelEngine {
         Ok(())
     }
 
-    async fn exec_delete(
+    async fn delete_where(
         &self,
         domain: &str,
         del: Delete,
         params: &[Value],
     ) -> Result<DmlResult, RelStoreError> {
-        let (dom, schema) = self.require_table(domain, &del.table)?;
-        let prefix = &dom.system_prefix;
-        let quals = vec![schema.name.clone()];
+        self.exec_delete(domain, &del.table, |_| Ok(RowSelection::Where(&del.where_clause, params))).await
+    }
 
-        let lock = self.table_locks.get(prefix, schema.table_id);
-        let _guard = lock.lock().await;
+    /// Runs a DELETE on `table`; `bind` derives the rows from the schema read
+    /// under the table lock.
+    pub(super) async fn exec_delete<'a>(
+        &self,
+        domain: &str,
+        table: &str,
+        bind: impl FnOnce(&TableSchema) -> Result<RowSelection<'a>, RelStoreError>,
+    ) -> Result<DmlResult, RelStoreError> {
+        let table = self.lock_table(domain, table).await?;
+        let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
+        let selection = bind(schema)?;
+
         let snapshot = self.engine.snapshot().await;
         let snap = snapshot.snapshot();
-        let candidates = self
-            .acquire_candidates(&dom, &schema, &del.where_clause, &quals, params, snap)
-            .await?;
+        let candidates = self.acquire_candidates(prefix, schema, selection, snap).await?;
 
         let mut ops: Vec<BatchOp> = Vec::new();
         let mut coop = YieldEvery::new(ROW_YIELD_INTERVAL);
         for cand in &candidates {
             coop.tick().await;
-            let values = values_by_col_id(&schema, &cand.values);
-            let pk_enc = pk_enc_of(&schema, &values)?;
-            for k in row_index_keys(&schema, &values, prefix, &pk_enc) {
+            let values = values_by_col_id(schema, &cand.values);
+            let pk_enc = pk_enc_of(schema, &values)?;
+            for k in row_index_keys(schema, &values, prefix, &pk_enc) {
                 ops.push(BatchOp::Delete { key: k });
             }
             ops.push(BatchOp::Delete { key: cand.key.clone() });
@@ -446,24 +485,19 @@ impl RelEngine {
 
     async fn acquire_candidates(
         &self,
-        dom: &RelDomain,
+        prefix: &[u8],
         schema: &TableSchema,
-        where_clause: &Option<Expr>,
-        quals: &[String],
-        params: &[Value],
+        selection: RowSelection<'_>,
         snap: &Snapshot,
     ) -> Result<Vec<Candidate>, RelStoreError> {
-        let prefix = &dom.system_prefix;
+        let quals = std::slice::from_ref(&schema.name);
+        let (where_clause, params) = match selection {
+            RowSelection::Key(pk_value) => return self.candidate_at(prefix, schema, &pk_value, snap).await,
+            RowSelection::Where(where_clause, params) => (where_clause, params),
+        };
         if let Some(expr) = where_clause {
             if let Some(pk_value) = try_pk_point(schema, expr, quals, params)? {
-                let Some(pk_enc) = encode_sortable(&pk_value) else {
-                    return Ok(Vec::new());
-                };
-                let key = keys::row_key(prefix, schema.table_id, &pk_enc);
-                return Ok(match self.engine.get_with_snapshot(&key, snap).await?.into_option() {
-                    Some(bytes) => vec![Candidate { values: decode_row(&bytes, schema), key }],
-                    None => Vec::new(),
-                });
+                return self.candidate_at(prefix, schema, &pk_value, snap).await;
             }
         }
 
@@ -492,6 +526,24 @@ impl RelEngine {
         }
         self.metrics.record_rel_dml_scanned_rows(scanned);
         Ok(out)
+    }
+
+    /// The row under primary key `pk_value`, if there is one.
+    async fn candidate_at(
+        &self,
+        prefix: &[u8],
+        schema: &TableSchema,
+        pk_value: &ScalarValue,
+        snap: &Snapshot,
+    ) -> Result<Vec<Candidate>, RelStoreError> {
+        let Some(pk_enc) = encode_sortable(pk_value) else {
+            return Ok(Vec::new());
+        };
+        let key = keys::row_key(prefix, schema.table_id, &pk_enc);
+        Ok(match self.engine.get_with_snapshot(&key, snap).await?.into_option() {
+            Some(bytes) => vec![Candidate { values: decode_row(&bytes, schema), key }],
+            None => Vec::new(),
+        })
     }
 
     fn validate_not_null_and_text(
@@ -565,47 +617,44 @@ impl RelEngine {
 
     async fn check_row_references(
         &self,
-        domain: &str,
         schema: &TableSchema,
+        links: &LinkTargets,
         values: &HashMap<u16, ScalarValue>,
         prefix: &[u8],
         snap: &Snapshot,
     ) -> Result<(), RelStoreError> {
         for c in &schema.columns {
-            if c.references.is_none() || matches!(c.col_type, ColumnType::KvRef | ColumnType::JsonRef)
-            {
-                continue;
-            }
             if let Some(v) = values.get(&c.col_id) {
                 if !matches!(v, ScalarValue::Null) {
-                    self.check_reference(domain, prefix, c, v, snap).await?;
+                    self.check_reference(links, prefix, c, v, snap).await?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Checks `value` of a link column against the target in `links`; any
+    /// other column passes.
     async fn check_reference(
         &self,
-        domain: &str,
+        links: &LinkTargets,
         prefix: &[u8],
         col: &ColumnDef,
         value: &ScalarValue,
         snap: &Snapshot,
     ) -> Result<(), RelStoreError> {
-        let target = col.references.as_ref().expect("caller guards references.is_some");
+        let Some(target) = col.link_target() else {
+            return Ok(());
+        };
         let missing = || RelStoreError::LinkTargetMissing {
             column: col.name.clone(),
-            target: target.clone(),
+            target: target.to_string(),
         };
-        let table_id = match self.catalog.get(&self.domains, domain, target) {
-            Ok(CatalogEntry::Table(t)) => t.table_id,
-            _ => return Err(missing()),
-        };
+        let table_id = links.get(&col.col_id).ok_or_else(missing)?;
         let Some(pk_enc) = encode_sortable(value) else {
             return Ok(());
         };
-        let key = keys::row_key(prefix, table_id, &pk_enc);
+        let key = keys::row_key(prefix, *table_id, &pk_enc);
         if self.engine.get_with_snapshot(&key, snap).await?.into_option().is_none() {
             return Err(missing());
         }
@@ -834,7 +883,7 @@ fn assign_autoincrement(
 
 /// Binds every UPDATE assignment's target column and value, rejecting a SET
 /// on the PK column immediately.
-fn bind_update_assignments(
+pub(super) fn bind_update_assignments(
     schema: &TableSchema,
     assignments: &[Assignment],
     params: &[Value],
@@ -1315,9 +1364,12 @@ mod tests {
     use super::*;
     use crate::config::RelStoreConfig;
     use crate::core::storage_thread::{TestHub, WalTarget};
+    use crate::engines::lsm::engine::TestHook;
     use crate::engines::lsm::rate_limiter::DomainQuota;
+    use crate::engines::rel::{CatalogEntry, ColumnInput, RelDomainPurger, TableInput};
     use crate::metrics::{MetricsConfig, MetricsStore};
     use serde_json::json;
+    use std::future::Future;
     use std::path::Path;
 
     fn config_in(dir: &Path) -> RelStoreConfig {
@@ -1669,6 +1721,7 @@ mod tests {
                     rel.stage_insert_row(
                         "default",
                         &schema,
+                        &LinkTargets::default(),
                         &prefix,
                         &$row,
                         snapshot.snapshot(),
@@ -2029,6 +2082,380 @@ mod tests {
                 err(&rel, "INSERT INTO t VALUES (1, '25000000000000001-01-01T00:00:00Z')", &[]).await,
                 RelStoreError::TypeMismatch { .. }
             ));
+        })
+    }
+
+    type Task<T> = compio::runtime::JoinHandle<Result<T, RelStoreError>>;
+
+    /// Starts `statement` in a task of its own and returns once it parks at
+    /// `hook`.
+    async fn park<T: std::fmt::Debug + 'static>(
+        hook: &TestHook,
+        statement: impl Future<Output = Result<T, RelStoreError>> + 'static,
+    ) -> Task<T> {
+        let mut task = compio::runtime::spawn(statement);
+        hook.reached_by(&mut task).await;
+        task
+    }
+
+    /// Lets a parked statement go on and returns its result.
+    async fn finish<T>(hook: &TestHook, task: Task<T>) -> Result<T, RelStoreError> {
+        hook.release.notify_one();
+        task.await.unwrap()
+    }
+
+    fn statement(rel: &Arc<RelEngine>, sql: &str) -> impl Future<Output = Result<ExecOutcome, RelStoreError>> + 'static {
+        let (rel, sql) = (Arc::clone(rel), sql.to_string());
+        async move { rel.execute("default", &sql, &[]).await }
+    }
+
+    async fn park_at_lock(rel: &Arc<RelEngine>, sql: &str) -> (Arc<TestHook>, Task<ExecOutcome>) {
+        let hook = rel.park_next_table_lock();
+        let task = park(&hook, statement(rel, sql)).await;
+        (hook, task)
+    }
+
+    async fn park_index_build(rel: &Arc<RelEngine>, sql: &str) -> (Arc<TestHook>, Task<ExecOutcome>) {
+        let hook = rel.park_next_index_commit();
+        let task = park(&hook, statement(rel, sql)).await;
+        (hook, task)
+    }
+
+    /// Runs `create_index`, with `changes` made between its last entry and
+    /// its commit.
+    async fn build_index_around(
+        rel: &Arc<RelEngine>,
+        create_index: &str,
+        changes: &[&str],
+    ) -> Result<ExecOutcome, RelStoreError> {
+        let (hook, build) = park_index_build(rel, create_index).await;
+        for change in changes {
+            ok(rel, change).await;
+        }
+        finish(&hook, build).await
+    }
+
+    fn update_row(
+        rel: &Arc<RelEngine>,
+        table: &'static str,
+        pk: &'static str,
+        body: Value,
+    ) -> impl Future<Output = Result<DmlResult, RelStoreError>> + 'static {
+        let rel = Arc::clone(rel);
+        async move { rel.update_row("default", table, pk, body.as_object().unwrap(), LinkAuth::full()).await }
+    }
+
+    fn restore_row(rel: &Arc<RelEngine>, row: Value) -> impl Future<Output = Result<u64, RelStoreError>> + 'static {
+        let rel = Arc::clone(rel);
+        async move { rel.restore_rows("default", "t", vec![row.as_object().unwrap().clone()]).await }
+    }
+
+    /// Asserts that a released statement is still running 20 yields later.
+    async fn assert_waits<T>(task: &Task<T>) {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "the statement must wait for the table lock");
+    }
+
+    fn affected(outcome: Result<ExecOutcome, RelStoreError>) -> u64 {
+        match outcome.unwrap() {
+            ExecOutcome::Dml(r) => r.affected,
+            o => panic!("expected DML, got {o:?}"),
+        }
+    }
+
+    fn text(s: &str) -> ScalarValue {
+        ScalarValue::Text(s.to_string())
+    }
+
+    fn int(v: i64) -> ScalarValue {
+        ScalarValue::Integer(v)
+    }
+
+    async fn rows(rel: &RelEngine, sql: &str) -> Vec<Vec<ScalarValue>> {
+        sel(rel, sql, &[]).await.rows
+    }
+
+    // Inserts that began before a UNIQUE index became visible, one waiting
+    // for the build and one finding the lock free, are checked against it and
+    // write its entries.
+    #[test]
+    fn ddl_race_rows_inserts_that_waited_for_a_unique_index_build_are_checked_against_it() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 'a')").await;
+            let (build_hook, build) = park_index_build(&rel, "CREATE UNIQUE INDEX ix ON t (email)").await;
+            assert!(table_of(&rel, "t").1.indexes.is_empty());
+            let (b_hook, b) = park_at_lock(&rel, "INSERT INTO t (id, email) VALUES (3, 'c')").await;
+            let (a_hook, a) = park_at_lock(&rel, "INSERT INTO t VALUES (2, 'a')").await;
+
+            a_hook.release.notify_one();
+            assert_waits(&a).await;
+            finish(&build_hook, build).await.unwrap();
+            let e = a.await.unwrap().unwrap_err();
+            assert!(matches!(&e, RelStoreError::UniqueViolation { index } if index == "ix"), "got: {e}");
+            finish(&b_hook, b).await.unwrap();
+
+            assert_eq!(index_count(&rel, "t", "ix", text("a")).await, 1);
+            assert_eq!(index_count(&rel, "t", "ix", text("c")).await, 1);
+            assert_eq!(row_count(&rel, "t").await, 2);
+        })
+    }
+
+    #[test]
+    fn ddl_race_rows_update_and_delete_that_waited_for_an_index_build_maintain_it() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+            let (build_hook, build) = park_index_build(&rel, "CREATE INDEX ix ON t (email)").await;
+            let u_hook = rel.park_next_table_lock();
+            let u = park(&u_hook, update_row(&rel, "t", "1", json!({"email": "x"}))).await;
+            let (d_hook, d) = park_at_lock(&rel, "DELETE FROM t WHERE id = 2").await;
+
+            finish(&build_hook, build).await.unwrap();
+            assert_eq!(affected(finish(&d_hook, d).await), 1);
+            assert_eq!(finish(&u_hook, u).await.unwrap().affected, 1);
+
+            for (value, count) in [("b", 0), ("a", 0), ("x", 1)] {
+                assert_eq!(index_count(&rel, "t", "ix", text(value)).await, count, "{value}");
+            }
+            assert_eq!(all_index_entries(&rel).await, 2);
+        })
+    }
+
+    // A statement whose table was replaced, renamed away or replaced by a
+    // view while it waited runs on what holds the name then, or fails.
+    #[test]
+    fn ddl_race_rows_a_statement_runs_on_the_table_that_holds_the_name() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").await;
+            let (a_hook, a) = park_at_lock(&rel, "INSERT INTO t (id, v) VALUES (1, 'a')").await;
+            let (e_hook, mut e) = park_at_lock(&rel, "INSERT INTO t (id, v) VALUES (6, 'b')").await;
+            let (c_hook, c) = park_at_lock(&rel, "UPDATE t SET v = 'z' WHERE id = 5").await;
+            let (b_hook, b) = park_at_lock(&rel, "DELETE FROM t WHERE id = 5").await;
+            let (d_hook, d) = park_at_lock(&rel, "INSERT INTO t (id, v) VALUES (9, 'q')").await;
+            ok(&rel, "DROP TABLE t").await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER NOT NULL DEFAULT 5, v TEXT UNIQUE)").await;
+            ok(&rel, "INSERT INTO t (id, v) VALUES (5, 'a')").await;
+
+            let x_hook = rel.park_next_table_read();
+            let e_read_hook = rel.park_next_table_read();
+            let x = park(&x_hook, statement(&rel, "INSERT INTO t (id, v) VALUES (20, 'h')")).await;
+            e_hook.release.notify_one();
+            assert_waits(&e).await;
+            assert_eq!(rel.free_table_read_hooks(), 1, "the statement waits for the lock of the new table");
+            finish(&x_hook, x).await.unwrap();
+            e_read_hook.reached_by(&mut e).await;
+            finish(&e_read_hook, e).await.unwrap();
+            assert_eq!(rows(&rel, "SELECT n, v FROM t WHERE id = 6").await, [[int(5), text("b")]]);
+
+            let e = finish(&a_hook, a).await.unwrap_err();
+            assert!(matches!(&e, RelStoreError::UniqueViolation { index } if index == "t_v_key"), "got: {e}");
+            assert_eq!(affected(finish(&c_hook, c).await), 1);
+            assert_eq!(rows(&rel, "SELECT n, v FROM t WHERE id = 5").await, [[int(5), text("z")]]);
+
+            ok(&rel, "ALTER TABLE t RENAME TO u").await;
+            let e = finish(&b_hook, b).await.unwrap_err();
+            assert!(matches!(&e, RelStoreError::TableNotFound { name, .. } if name == "t"), "got: {e}");
+            assert_eq!(rows(&rel, "SELECT id FROM u WHERE id < 10 ORDER BY id").await, [[int(5)], [int(6)]]);
+            ok(&rel, "CREATE VIEW t AS SELECT id FROM u").await;
+            let e = finish(&d_hook, d).await.unwrap_err();
+            assert!(matches!(e, RelStoreError::NotWritable { .. }), "got: {e}");
+        })
+    }
+
+    // The row routes address the row under the path key, whatever column is
+    // the primary key once they hold the lock, and never scan the table.
+    #[test]
+    fn ddl_race_rows_row_routes_take_the_primary_key_under_the_lock() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)").await;
+            let p_hook = rel.park_next_table_lock();
+            let p = park(&p_hook, update_row(&rel, "t", "7", json!({"v": "x"}))).await;
+            let q_hook = rel.park_next_table_lock();
+            let q = park(&q_hook, {
+                let rel = Arc::clone(&rel);
+                async move { rel.delete_row("default", "t", "8").await }
+            })
+            .await;
+            ok(&rel, "DROP TABLE t").await;
+            ok(&rel, "CREATE TABLE t (k INTEGER PRIMARY KEY, id INTEGER, v TEXT)").await;
+            ok(
+                &rel,
+                "INSERT INTO t VALUES (1, 7, 'a'), (2, 7, 'b'), (7, 0, 'c'), (3, 8, 'd'), (4, 8, 'e'), (8, 0, 'f')",
+            )
+            .await;
+
+            assert_eq!(finish(&q_hook, q).await.unwrap().affected, 1);
+            assert_eq!(row_count(&rel, "t").await, 5);
+            assert_eq!(rows(&rel, "SELECT k FROM t WHERE id = 8 ORDER BY k").await, [[int(3)], [int(4)]]);
+            assert_eq!(finish(&p_hook, p).await.unwrap().affected, 1);
+            assert_eq!(rows(&rel, "SELECT v FROM t WHERE k = 7").await, [[text("x")]]);
+            assert_eq!(rows(&rel, "SELECT v FROM t WHERE id = 7 ORDER BY k").await, [[text("a")], [text("b")]]);
+
+            ok(&rel, "CREATE TABLE s (id INTEGER PRIMARY KEY, v TEXT)").await;
+            ok(&rel, "INSERT INTO s VALUES (7, 'c'), (1, 'a'), (2, 'b')").await;
+            let p_hook = rel.park_next_table_lock();
+            let p = park(&p_hook, update_row(&rel, "s", "7", json!({"v": "y"}))).await;
+            ok(&rel, "ALTER TABLE s RENAME COLUMN id TO k").await;
+            ok(&rel, "ALTER TABLE s ADD COLUMN id INTEGER DEFAULT 7").await;
+            assert_eq!(finish(&p_hook, p).await.unwrap().affected, 1);
+            assert_eq!(rows(&rel, "SELECT k FROM s WHERE v = 'y'").await, [[int(7)]]);
+        })
+    }
+
+    // Rows and the AUTOINCREMENT state of a restore go to the table that
+    // holds the name under the lock, with its columns and indexes.
+    #[test]
+    fn ddl_race_restore_rows_and_sequence_use_the_table_under_the_lock() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 'a')").await;
+            let (build_hook, build) = park_index_build(&rel, "CREATE INDEX ix ON t (email)").await;
+            let r_hook = rel.park_next_table_lock();
+            let r = park(&r_hook, restore_row(&rel, json!({"id": 2, "email": "b"}))).await;
+            finish(&build_hook, build).await.unwrap();
+            assert_eq!(finish(&r_hook, r).await.unwrap(), 1);
+            assert_eq!(index_count(&rel, "t", "ix", text("b")).await, 1);
+
+            let s_hook = rel.park_next_table_lock();
+            let s = park(&s_hook, {
+                let rel = Arc::clone(&rel);
+                async move { rel.raise_autoincrement("default", "t", 40).await }
+            })
+            .await;
+            let r_hook = rel.park_next_table_lock();
+            let mut r = park(&r_hook, restore_row(&rel, json!({"id": 7, "email": "r"}))).await;
+            ok(&rel, "DROP TABLE t").await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, n INTEGER, email TEXT)").await;
+
+            let x_hook = rel.park_next_table_read();
+            let r_read_hook = rel.park_next_table_read();
+            let x = park(&x_hook, statement(&rel, "INSERT INTO t (id, email) VALUES (20, 'h')")).await;
+            r_hook.release.notify_one();
+            assert_waits(&r).await;
+            assert_eq!(rel.free_table_read_hooks(), 1, "the restore waits for the lock of the new table");
+            finish(&x_hook, x).await.unwrap();
+            r_read_hook.reached_by(&mut r).await;
+            assert_eq!(finish(&r_read_hook, r).await.unwrap(), 1);
+            assert_eq!(rows(&rel, "SELECT n, email FROM t WHERE id = 7").await, [[ScalarValue::Null, text("r")]]);
+
+            finish(&s_hook, s).await.unwrap();
+            assert_eq!(dml(&rel, "INSERT INTO t (email) VALUES ('n')", &[]).await.last_pk, Some(int(41)));
+        })
+    }
+
+    #[test]
+    fn ddl_race_build_is_refused_after_the_column_was_dropped_renamed_or_replaced() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            for t in ["t1", "t2", "t3"] {
+                ok(&rel, &format!("CREATE TABLE {t} (id INTEGER PRIMARY KEY, a INTEGER)")).await;
+                ok(&rel, &format!("INSERT INTO {t} VALUES (1, 1)")).await;
+            }
+            let dropped = build_index_around(&rel, "CREATE INDEX i1 ON t1 (a)", &["ALTER TABLE t1 DROP COLUMN a"]).await;
+            assert_eq!(
+                dropped.unwrap_err().to_string(),
+                "table 't1' changed while index 'i1' was being built; the index was not created"
+            );
+            assert!(table_of(&rel, "t1").1.indexes.is_empty());
+
+            let renamed =
+                build_index_around(&rel, "CREATE INDEX i2 ON t2 (a)", &["ALTER TABLE t2 RENAME COLUMN a TO b"]).await;
+            let e = renamed.unwrap_err();
+            assert!(matches!(e, RelStoreError::IndexBuildConflict { .. }), "got: {e}");
+            assert!(table_of(&rel, "t2").1.indexes.is_empty());
+            ok(&rel, "CREATE INDEX i2 ON t2 (b)").await;
+            assert_eq!(index_count(&rel, "t2", "i2", int(1)).await, 1);
+
+            let changes = ["ALTER TABLE t3 DROP COLUMN a", "ALTER TABLE t3 ADD COLUMN a INTEGER"];
+            let e = build_index_around(&rel, "CREATE INDEX i3 ON t3 (a)", &changes).await.unwrap_err();
+            assert!(matches!(e, RelStoreError::IndexBuildConflict { .. }), "got: {e}");
+            assert!(table_of(&rel, "t3").1.indexes.is_empty());
+
+            let domain = rel.get_domain("default").unwrap();
+            for id in 1..=rel.catalog().allocated_id_high_watermark(&domain) {
+                assert!(!rel.catalog().is_id_reserved(&domain.system_prefix, id), "id {id}");
+            }
+            RelDomainPurger::new(Arc::clone(&rel), 100).purge_tick().await.unwrap();
+            assert_eq!(all_index_entries(&rel).await, 1, "only the entry of i2 is left");
+        })
+    }
+
+    #[test]
+    fn ddl_race_build_is_refused_after_the_table_was_replaced() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
+            ok(&rel, create).await;
+            ok(&rel, "INSERT INTO t VALUES (1, 1)").await;
+            let changes = ["DROP TABLE t", create, "INSERT INTO t VALUES (5, 5)"];
+            let e = build_index_around(&rel, "CREATE INDEX ix ON t (a)", &changes).await.unwrap_err();
+            assert!(
+                matches!(&e, RelStoreError::IndexBuildConflict { table, index } if table == "t" && index == "ix"),
+                "got: {e}"
+            );
+            assert!(table_of(&rel, "t").1.indexes.is_empty());
+            ok(&rel, "CREATE INDEX ix ON t (a)").await;
+            assert_eq!(index_count(&rel, "t", "ix", int(5)).await, 1);
+
+            ok(&rel, "CREATE TABLE u (id INTEGER PRIMARY KEY, a INTEGER)").await;
+            let renamed = build_index_around(&rel, "CREATE INDEX iu ON u (a)", &["ALTER TABLE u RENAME TO w"]).await;
+            let e = renamed.unwrap_err();
+            assert!(matches!(e, RelStoreError::TableNotFound { .. }), "got: {e}");
+            assert!(table_of(&rel, "w").1.indexes.is_empty());
+        })
+    }
+
+    // The target of a REFERENCES column is the table that had the name when
+    // the statement read its own table.
+    #[test]
+    fn ddl_race_links_a_renamed_target_does_not_fail_a_running_statement() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE parent (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "INSERT INTO parent VALUES (1)").await;
+            ok(&rel, "CREATE TABLE child (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES parent)").await;
+            ok(&rel, "CREATE TABLE child2 (id INTEGER PRIMARY KEY, p_id INTEGER REFERENCES parent)").await;
+            ok(&rel, "INSERT INTO child2 VALUES (1, NULL)").await;
+            let i_hook = rel.park_next_table_read();
+            let i = park(&i_hook, statement(&rel, "INSERT INTO child VALUES (1, 1)")).await;
+            let u_hook = rel.park_next_table_read();
+            let u = park(&u_hook, statement(&rel, "UPDATE child2 SET p_id = 1 WHERE id = 1")).await;
+            ok(&rel, "ALTER TABLE parent RENAME TO p2").await;
+            assert_eq!(affected(finish(&u_hook, u).await), 1);
+            finish(&i_hook, i).await.unwrap();
+
+            let link_table = |name: &str, column: &str, target: &str| {
+                let mut id = ColumnInput::new("id", ColumnType::Integer);
+                id.primary_key = true;
+                let mut link = ColumnInput::new(column, ColumnType::Integer);
+                link.references = Some(target.to_string());
+                TableInput { name: name.to_string(), columns: vec![id, link] }
+            };
+            rel.restore_table("default", link_table("dangling", "gone_id", "gone"), vec![]).await.unwrap();
+            rel.restore_table("default", link_table("mixed", "p_id", "P2"), vec![]).await.unwrap();
+            for (insert, missing) in [
+                ("INSERT INTO child VALUES (2, 9)", Some(("p_id", "p2"))),
+                ("INSERT INTO dangling VALUES (1, 4)", Some(("gone_id", "gone"))),
+                ("INSERT INTO dangling VALUES (2, NULL)", None),
+                ("INSERT INTO mixed VALUES (1, 1)", None),
+                ("INSERT INTO mixed VALUES (2, 9)", Some(("p_id", "P2"))),
+            ] {
+                match (run(&rel, insert, &[]).await, missing) {
+                    (Ok(_), None) => {}
+                    (Err(RelStoreError::LinkTargetMissing { column, target }), Some(expected)) => {
+                        assert_eq!((column.as_str(), target.as_str()), expected, "{insert}");
+                    }
+                    (outcome, _) => panic!("{insert}: {outcome:?}"),
+                }
+            }
         })
     }
 }

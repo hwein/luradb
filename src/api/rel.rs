@@ -66,6 +66,7 @@ impl From<RelStoreError> for ApiError {
             | RelStoreError::TableAlreadyExists { .. }
             | RelStoreError::ColumnAlreadyExists { .. }
             | RelStoreError::IndexAlreadyExists { .. }
+            | RelStoreError::IndexBuildConflict { .. }
             | RelStoreError::ColumnIndexedOrPrimaryKey { .. }
             | RelStoreError::DuplicateKey { .. }
             | RelStoreError::UniqueViolation { .. }
@@ -227,7 +228,7 @@ pub(super) fn dml_result_json(r: &DmlResult) -> Value {
         (status = 400, description = "Syntax, type, parameter-count, or expand error", body = String, content_type = "text/plain"),
         (status = 403, description = "Access level too low for this statement", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain, table, column, or index not found", body = String, content_type = "text/plain"),
-        (status = 409, description = "Conflict — duplicate key, unique violation, name collision, DROP TABLE of a table that another table references, …", body = String, content_type = "text/plain"),
+        (status = 409, description = "Conflict — duplicate key, unique violation, name collision, DROP TABLE of a table that another table references, CREATE INDEX on a table that changed during the build, …", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 413, description = "Response exceeds max_response_bytes, or the request body exceeds the fixed limit of 2 MiB", body = String, content_type = "text/plain"),
         (status = 429, description = "Per-domain request budget exceeded", body = String, content_type = "text/plain"),
@@ -1675,6 +1676,31 @@ mod tests {
                 assert_eq!((status, text.as_str()), (expected, body), "{stmt}");
             }
             assert_all_ok(&app, &["ALTER TABLE child DROP COLUMN p_id", "DROP TABLE p2"]).await;
+        })
+    }
+
+    #[test]
+    fn ddl_race_rest_a_refused_index_build_answers_409() {
+        crate::core::engine_runtime::block_on(async {
+            let mut hook = None;
+            let (app, _dir) = make_tuned_app(|rel| hook = Some(rel.park_next_index_commit())).await;
+            let hook = hook.unwrap();
+            assert_all_ok(&app, &["CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", "INSERT INTO t VALUES (1, 1)"])
+                .await;
+            let mut build = compio::runtime::spawn({
+                let app = app.clone();
+                async move { run_sql(&app, "CREATE INDEX ix ON t (a)").await }
+            });
+            hook.reached_by(&mut build).await;
+            assert_all_ok(&app, &["ALTER TABLE t DROP COLUMN a"]).await;
+            hook.release.notify_one();
+            let (status, text) = build.await.unwrap();
+            assert_eq!(status, StatusCode::CONFLICT, "{text}");
+            assert_eq!(text, "table 't' changed while index 'ix' was being built; the index was not created");
+
+            let (status, text) = request(&app, Method::GET, "/store-api/rel/default/tables/t", None).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+            assert!(!text.contains(r#""ix""#), "{text}");
         })
     }
 }

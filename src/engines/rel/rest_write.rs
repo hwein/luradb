@@ -1,17 +1,20 @@
-//! Row-Write engine entry points: synthesize the bound
-//! `Statement::{Insert,Update,Delete}` an equivalent `/sql` DML statement
-//! would produce (`Operand::Param` + REST values as positional `params`) and
-//! hand it to the shared post-parse dispatch (`execute_dml`, dml.rs) — the
-//! exact same write path, constraints, and error codes as `/sql`.
+//! Row-Write engine entry points: bind REST values the way an equivalent
+//! `/sql` DML statement would (`Operand::Param` + positional `params`) and
+//! hand them to the statement executors of dml.rs — the exact same write
+//! path, constraints, and error codes as `/sql`.
 
-use super::ast::{Assignment, ColumnRef, CompareOp, Delete, Expr, Insert, Operand, Statement, Update};
+use super::ast::{Assignment, Insert, Operand, Statement};
+use super::catalog::{ColumnDef, TableSchema};
 use super::cross_engine::LinkAuth;
-use super::dml::{coerce_json, DmlResult};
+use super::dml::{bind_update_assignments, coerce_json, DmlResult, RowSelection};
 use super::error::RelStoreError;
 use super::rest_browse::parse_raw_value;
+use super::types::ScalarValue;
 use super::{ExecOutcome, RelEngine};
+use crate::metrics::EngineKind;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::time::Instant;
 
 impl RelEngine {
     /// `POST …/rows`: body keys become the INSERT column list, body
@@ -41,7 +44,9 @@ impl RelEngine {
     /// it must equal the path PK, or the request is rejected outright. Body
     /// keys are normalized to the lexer's column casing first, so a
     /// mixed-case PK key like `"Id"` is recognized as the PK, not treated as
-    /// an unknown SET column.
+    /// an unknown SET column. All of it is bound to the schema `exec_update`
+    /// reads under the table lock, and only the row under the path PK is
+    /// ever touched.
     pub(crate) async fn update_row(
         &self,
         domain: &str,
@@ -50,71 +55,61 @@ impl RelEngine {
         body: &serde_json::Map<String, Value>,
         auth: LinkAuth,
     ) -> Result<DmlResult, RelStoreError> {
-        let (_, schema) = self.require_table(domain, table)?;
-        let pk_col = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
-
-        let mut assignments: Vec<Assignment> = Vec::new();
-        let mut params: Vec<Value> = Vec::new();
-        for (k, v) in normalize_body_keys(body)? {
-            if k == pk_col.name {
-                let body_pk = coerce_json(pk_col.col_type, &v, &pk_col.name)?;
-                let path_pk = coerce_json(pk_col.col_type, &parse_raw_value(pk_col.col_type, pk_raw)?, &pk_col.name)?;
-                if body_pk != path_pk {
-                    return Err(RelStoreError::InvalidSchema(format!(
-                        "body primary key '{}' does not match path primary key",
-                        pk_col.name
-                    )));
-                }
-                continue; // PK never enters SET, even when it matches
-            }
-            assignments.push(Assignment { column: k, value: Operand::Param(params.len()) });
-            params.push(v);
-        }
-
-        let pk_param = params.len();
-        params.push(parse_raw_value(pk_col.col_type, pk_raw)?);
-        let stmt = Statement::Update(Update {
-            table: table.to_string(),
-            assignments,
-            where_clause: Some(Expr::Compare {
-                lhs: Operand::Column(ColumnRef { qualifier: None, name: pk_col.name.clone() }),
-                op: CompareOp::Eq,
-                rhs: Operand::Param(pk_param),
-            }),
-        });
-        match self.execute_dml(domain, stmt, &params, auth).await? {
-            ExecOutcome::Dml(r) => Ok(r),
-            _ => unreachable!("Update always yields ExecOutcome::Dml"),
-        }
+        let start = Instant::now();
+        let result = self.exec_update(domain, table, auth, |schema| bind_row_update(schema, pk_raw, body)).await?;
+        self.metrics.record_engine_write(EngineKind::Rel, start.elapsed().as_micros() as u64);
+        Ok(result)
     }
 
-    /// `DELETE …/rows/{pk}`: `pk = ?` with the path PK as the sole
-    /// param — `affected == 0` (handler-side 404) vs `1` is the caller's call.
+    /// `DELETE …/rows/{pk}`: the row under the path PK, which is bound to the
+    /// schema `exec_delete` reads under the table lock — `affected == 0`
+    /// (handler-side 404) vs `1` is the caller's call.
     pub(crate) async fn delete_row(
         &self,
         domain: &str,
         table: &str,
         pk_raw: &str,
     ) -> Result<DmlResult, RelStoreError> {
-        let (_, schema) = self.require_table(domain, table)?;
-        let pk_col = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
-        let pk_value = parse_raw_value(pk_col.col_type, pk_raw)?;
-
-        let stmt = Statement::Delete(Delete {
-            table: table.to_string(),
-            where_clause: Some(Expr::Compare {
-                lhs: Operand::Column(ColumnRef { qualifier: None, name: pk_col.name.clone() }),
-                op: CompareOp::Eq,
-                rhs: Operand::Param(0),
-            }),
-        });
-        // DELETE never validates cross-engine links — no
-        // caller-supplied `LinkAuth` to thread through.
-        match self.execute_dml(domain, stmt, &[pk_value], LinkAuth::full()).await? {
-            ExecOutcome::Dml(r) => Ok(r),
-            _ => unreachable!("Delete always yields ExecOutcome::Dml"),
-        }
+        let start = Instant::now();
+        let bind = |schema: &TableSchema| Ok(RowSelection::Key(bind_path_pk(pk_column(schema), pk_raw)?));
+        let result = self.exec_delete(domain, table, bind).await?;
+        self.metrics.record_engine_write(EngineKind::Rel, start.elapsed().as_micros() as u64);
+        Ok(result)
     }
+}
+
+fn pk_column(schema: &TableSchema) -> &ColumnDef {
+    schema.columns.iter().find(|c| c.primary_key).expect("table has a PK")
+}
+
+fn bind_path_pk(pk_col: &ColumnDef, pk_raw: &str) -> Result<ScalarValue, RelStoreError> {
+    coerce_json(pk_col.col_type, &parse_raw_value(pk_col.col_type, pk_raw)?, &pk_col.name)
+}
+
+/// The SET values and the row of `PUT …/rows/{pk}`.
+fn bind_row_update(
+    schema: &TableSchema,
+    pk_raw: &str,
+    body: &serde_json::Map<String, Value>,
+) -> Result<(Vec<(ColumnDef, ScalarValue)>, RowSelection<'static>), RelStoreError> {
+    let pk_col = pk_column(schema);
+    let mut assignments: Vec<Assignment> = Vec::new();
+    let mut params: Vec<Value> = Vec::new();
+    for (k, v) in normalize_body_keys(body)? {
+        if k == pk_col.name {
+            if coerce_json(pk_col.col_type, &v, &pk_col.name)? != bind_path_pk(pk_col, pk_raw)? {
+                return Err(RelStoreError::InvalidSchema(format!(
+                    "body primary key '{}' does not match path primary key",
+                    pk_col.name
+                )));
+            }
+            continue; // PK never enters SET, even when it matches
+        }
+        assignments.push(Assignment { column: k, value: Operand::Param(params.len()) });
+        params.push(v);
+    }
+    let pk = bind_path_pk(pk_col, pk_raw)?;
+    Ok((bind_update_assignments(schema, &assignments, &params)?, RowSelection::Key(pk)))
 }
 
 /// Normalizes REST body keys to the lexer's column casing (`to_ascii_lowercase`,

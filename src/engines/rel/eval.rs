@@ -338,7 +338,7 @@ mod tests {
         }
     }
 
-    // 20. INTEGER→REAL widening in a comparison: real_col > 3 matches 3.5.
+    // 20. INTEGER against REAL in a comparison: real_col > 3 matches 3.5.
     #[test]
     fn test_integer_real_widening() {
         let row = vec![ScalarValue::Real(3.5)];

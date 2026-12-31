@@ -1164,11 +1164,12 @@ fn bind_pred_operand(
     }
 }
 
-/// Binds a literal/param that is compared with a column of type `column`, if
-/// with any, so that the comparison is exact: a REAL value stays REAL against
-/// an INTEGER column, and an integer that no REAL equals stays INTEGER against
-/// a REAL column (beyond i64, [`compare_bound`] takes over). Any other value
-/// takes the type of the column. Values to store bind with [`bind_value`].
+/// Binds a literal/param that is compared with a column of type `column`
+/// (`None`: with no column) so that the comparison is exact: a REAL value
+/// stays REAL against an INTEGER column, and an integer that no REAL equals
+/// stays INTEGER against a REAL column (beyond i64, [`compare_bound`] takes
+/// over). Any other value takes the type of the column. Values to store bind
+/// with [`bind_value`].
 ///
 /// `pub(super)`: reused by the multi-binding join WHERE binder
 /// (`join.rs`), which mirrors this predicate binding for joined tables.
@@ -1255,8 +1256,9 @@ fn integer_value(op: &Operand, params: &[Value]) -> Option<i128> {
     }
 }
 
-/// Binds a literal/param as a key of `col`. `None` if it is NULL or has no
-/// exact form in the column's type: then the rows have to be compared.
+/// Binds a literal/param as a key of `col`. `None` if it is NULL, a REAL
+/// against an INTEGER column or an integer that no REAL equals against a REAL
+/// column: then the rows have to be compared.
 ///
 /// `pub(super)`: reused by the SELECT planner (`plan.rs`).
 pub(super) fn bind_key_value(
@@ -2191,13 +2193,13 @@ mod tests {
             assert_eq!(sel(&rel, "SELECT hit FROM t WHERE id = 1", &[]).await.rows[0][0], ScalarValue::Integer(0));
             assert_eq!(sel(&rel, "SELECT hit FROM t WHERE id = 2", &[]).await.rows[0][0], ScalarValue::Integer(1));
 
-            // A param arriving as a REAL number widens the same way.
+            // A param arriving as a REAL number compares the same way.
             ok(&rel, "UPDATE t SET hit = 0 WHERE id = 2").await;
             assert_eq!(dml(&rel, "UPDATE t SET hit = 1 WHERE i > ?", &[json!(3.5)]).await.affected, 1);
             assert_eq!(sel(&rel, "SELECT hit FROM t WHERE id = 2", &[]).await.rows[0][0], ScalarValue::Integer(1));
 
             // IN-list with a REAL element against an INTEGER column: must bind
-            // (not 400), and the REAL element must widen-match an equal row.
+            // (not 400), and the REAL element must match an equal row.
             assert_eq!(dml(&rel, "UPDATE t SET hit = 2 WHERE i IN (1, 2.5)", &[]).await.affected, 0);
             assert_eq!(dml(&rel, "UPDATE t SET hit = 4 WHERE i IN (4.0, 99)", &[]).await.affected, 1);
             assert_eq!(sel(&rel, "SELECT hit FROM t WHERE id = 2", &[]).await.rows[0][0], ScalarValue::Integer(4));

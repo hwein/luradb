@@ -1396,7 +1396,7 @@ mod tests {
     }
 
     // 16. ON shape errors: both operands the same/no new table -> InvalidSchema;
-    // INTEGER and REAL join in both directions.
+    // INTEGER joins REAL by value, and REAL against INTEGER is no type error.
     #[test]
     fn test_on_form_errors_and_widening() {
         crate::core::engine_runtime::block_on(async {
@@ -1858,7 +1858,7 @@ mod tests {
     }
 
     // 27. WHERE over a join: a REAL literal / param / IN element
-    // compared against an INTEGER column widens instead of a 400. The
+    // compared against an INTEGER column runs instead of a 400. The
     // predicate sits on the right (joined) table, so it is bound by the flat
     // join binder (`bind_flat_operand`/`bind_flat_predicate`), not the base-scan
     // path — exercising the join-side mirror of the fix.
@@ -1872,11 +1872,11 @@ mod tests {
             ok(&rel, "INSERT INTO a VALUES (1), (2)").await;
             ok(&rel, "INSERT INTO b VALUES (100, 1), (200, 2)").await;
 
-            // b.a_id > 1.5 is a right-table residual → flat binder; widening keeps a.id = 2.
+            // b.a_id > 1.5 is a right-table residual → flat binder; it keeps a.id = 2.
             let s = sel(&rel, "SELECT a.id FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.a_id > 1.5").await;
             assert_eq!(ints(&s.rows, 0), vec![2]);
 
-            // IN list with a REAL element widens likewise.
+            // IN list with a REAL element compares likewise.
             let s = sel(&rel, "SELECT a.id FROM a LEFT JOIN b ON a.id = b.a_id WHERE b.a_id IN (2.0, 99)").await;
             assert_eq!(ints(&s.rows, 0), vec![2]);
 

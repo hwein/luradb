@@ -166,23 +166,25 @@ impl RelEngine {
     /// Takes the write lock of the table a row statement names and reads the
     /// table under it: view → `NotWritable`, missing → `TableNotFound`,
     /// deleting/unknown domain → 410/404, both before and after the wait. If
-    /// another table got the name meanwhile, starts over with that one.
+    /// another table got the name meanwhile, releases the lock and takes the
+    /// one of that table.
     pub(super) async fn lock_table(&self, domain: &str, name: &str) -> Result<LockedTable, RelStoreError> {
         #[cfg(test)]
         let mut restarts = 0..100;
+        let mut dom = self.domains.require_active(domain)?;
+        let mut table_id = self.catalog.writable_table_id(&dom, name)?;
         loop {
-            let dom = self.domains.require_active(domain)?;
-            let table_id = self.catalog.writable_table_id(&dom, name)?;
             #[cfg(test)]
             self.table_lock_parked.pause().await;
             let lock = self.table_locks.get(&dom.system_prefix, table_id).lock_owned().await;
-            let dom = self.domains.require_active(domain)?;
+            dom = self.domains.require_active(domain)?;
             let (schema, links) = self.catalog.writable_table(&dom, name)?;
             if schema.table_id == table_id {
                 #[cfg(test)]
                 self.table_read_parked.pause().await;
                 return Ok(LockedTable { dom, schema, links, _lock: lock });
             }
+            table_id = schema.table_id;
             #[cfg(test)]
             restarts.next().expect("the statement never settles on a table");
         }
@@ -2150,12 +2152,26 @@ mod tests {
         async move { rel.restore_rows("default", "t", vec![row.as_object().unwrap().clone()]).await }
     }
 
-    /// Asserts that a released statement is still running 20 yields later.
-    async fn assert_waits<T>(task: &Task<T>) {
+    /// Lets the other tasks run until each waits for something.
+    async fn yield_to_tasks() {
         for _ in 0..20 {
             tokio::task::yield_now().await;
         }
+    }
+
+    /// Asserts that a released statement is still running 20 yields later.
+    async fn assert_waits<T>(task: &Task<T>) {
+        yield_to_tasks().await;
         assert!(!task.is_finished(), "the statement must wait for the table lock");
+    }
+
+    /// Returns the result of a row statement about to run; fails, instead of
+    /// waiting, unless it gets its table lock at once.
+    async fn finish_unblocked<T>(rel: &RelEngine, task: Task<T>) -> Result<T, RelStoreError> {
+        let read_hook = rel.park_next_table_read();
+        yield_to_tasks().await;
+        assert_eq!(rel.free_table_read_hooks(), 0, "the statement must find its table lock free");
+        finish(&read_hook, task).await
     }
 
     fn affected(outcome: Result<ExecOutcome, RelStoreError>) -> u64 {
@@ -2265,6 +2281,26 @@ mod tests {
             ok(&rel, "CREATE VIEW t AS SELECT id FROM u").await;
             let e = finish(&d_hook, d).await.unwrap_err();
             assert!(matches!(e, RelStoreError::NotWritable { .. }), "got: {e}");
+        })
+    }
+
+    // A row statement takes the lock of its own table alone, and only once.
+    #[test]
+    fn ddl_race_rows_a_statement_takes_no_lock_but_that_of_its_table() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE first (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "CREATE TABLE other (id INTEGER PRIMARY KEY)").await;
+            assert_eq!(table_of(&rel, "first").1.table_id, 1);
+            let first_hook = rel.park_next_table_read();
+            let first = park(&first_hook, statement(&rel, "INSERT INTO first VALUES (1)")).await;
+
+            let (other_hook, other) = park_at_lock(&rel, "INSERT INTO other VALUES (1)").await;
+            // Parks the statement if it goes for a second lock.
+            rel.park_next_table_lock();
+            other_hook.release.notify_one();
+            assert_eq!(affected(finish_unblocked(&rel, other).await), 1);
+            assert_eq!(affected(finish(&first_hook, first).await), 1);
         })
     }
 
@@ -2395,8 +2431,12 @@ mod tests {
             let create = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)";
             ok(&rel, create).await;
             ok(&rel, "INSERT INTO t VALUES (1, 1)").await;
-            let changes = ["DROP TABLE t", create, "INSERT INTO t VALUES (5, 5)"];
-            let e = build_index_around(&rel, "CREATE INDEX ix ON t (a)", &changes).await.unwrap_err();
+            let (hook, build) = park_index_build(&rel, "CREATE INDEX ix ON t (a)").await;
+            ok(&rel, "DROP TABLE t").await;
+            ok(&rel, create).await;
+            let insert = compio::runtime::spawn(statement(&rel, "INSERT INTO t VALUES (5, 5)"));
+            finish_unblocked(&rel, insert).await.unwrap();
+            let e = finish(&hook, build).await.unwrap_err();
             assert!(
                 matches!(&e, RelStoreError::IndexBuildConflict { table, index } if table == "t" && index == "ix"),
                 "got: {e}"

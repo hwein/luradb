@@ -2334,6 +2334,36 @@ fn restore_abort_keeps_a_domain_a_client_created_first() {
     })
 }
 
+/// Nor is one a client created in place of the restore's own.
+#[test]
+fn restore_abort_keeps_a_domain_a_client_created_after_deleting_the_restored_one() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, path) = archived_d(BackupScope::KvDomain("y".to_string())).await;
+        let dst = server(1, true, true).await;
+        let _purging = dst.purging();
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            apply_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            dst.delete_for_good("y").await;
+            dst.create("y").await;
+            dst.put("y", "own", "v").await;
+            std::fs::write(&path, "cut").unwrap();
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert_eq!(err.to_string(), ARCHIVE_CHANGED);
+        let y = "domain 'y': created by the restore and holds at most part of the archive; deleting it failed: domain \
+                 'y' was deleted and created again since; the new one stays";
+        assert_eq!(aborted(&err).0, [y]);
+        assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+        assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"));
+    })
+}
+
 /// The journal has one line per step, the deletion of a created domain
 /// included; without its line the domain is not deleted.
 #[test]

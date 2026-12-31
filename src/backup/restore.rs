@@ -177,14 +177,14 @@ pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<Res
     }
 }
 
-/// Deletes the domains the failed restore created and says what became of
-/// each domain it changed.
+/// Deletes the domains the failed restore created, but none a client created
+/// under their names since, and says what became of each domain it changed.
 async fn abort(cause: anyhow::Error, progress: &Progress, params: &RestoreParams<'_>) -> RestoreFailed {
     let mut deletions = BTreeMap::new();
-    for domain in progress.created_domains() {
+    for (domain, created_in) in progress.created_domains() {
         let deleted: anyhow::Result<()> = async {
             begin_step(params, Step::Delete { delete: domain.to_string() }).await?;
-            Ok(params.control.delete_domain(domain).await?)
+            Ok(params.control.delete_created_domain(domain, created_in).await?)
         }
         .await;
         if let Err(e) = deleted {
@@ -778,7 +778,7 @@ async fn prepare_domains(
                 }
                 begin_step(params, Step::Create { create: target.to_string() }).await?;
                 match control.create_domain(target, setting).await {
-                    Ok(_) => progress.created(target),
+                    Ok(entry) => progress.created(target, entry.created_in),
                     Err(e) => {
                         // Any other error leaves a domain of this name to its owner.
                         if matches!(e, DomainError::Failed(_)) {

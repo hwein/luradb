@@ -95,6 +95,9 @@ pub struct DomainEntry {
     pub require_conditional_writes: ConditionalWrites,
     /// The engines whose data of the domain is still to be removed.
     pub purging: Vec<Engine>,
+    /// The [`Directory::generation`] that first listed the domain, in this
+    /// run only: tells it from an earlier or later one of the same name.
+    pub(crate) created_in: u64,
 }
 
 impl DomainEntry {
@@ -106,6 +109,7 @@ impl DomainEntry {
             created_at: record.created_at,
             require_conditional_writes: record.require_conditional_writes,
             purging: record.purging.clone(),
+            created_in: 0,
         }
     }
 
@@ -153,8 +157,12 @@ impl Directory {
         self.generation
     }
 
-    fn insert(&mut self, entry: DomainEntry) {
-        self.entries.insert(entry.name.clone(), entry);
+    /// Lists `entry`, a new domain or the new state of a listed one; returns
+    /// it as listed.
+    fn insert(&mut self, mut entry: DomainEntry) -> DomainEntry {
+        entry.created_in = self.get(&entry.name).map_or(self.generation, |listed| listed.created_in);
+        self.entries.insert(entry.name.clone(), entry.clone());
+        entry
     }
 
     fn remove(&mut self, name: &str) {
@@ -178,6 +186,9 @@ pub enum DomainError {
     Collides { name: String, other: String },
     #[error("domain '{0}' not found")]
     NotFound(String),
+    /// The domain of this name is not the one the command is for.
+    #[error("domain '{0}' was deleted and created again since; the new one stays")]
+    Recreated(String),
     /// A step in the system store or an engine failed.
     #[error("{0:#}")]
     Failed(anyhow::Error),
@@ -247,7 +258,8 @@ enum Command {
         require_conditional_writes: ConditionalWrites,
         reply: oneshot::Sender<Result<DomainEntry, DomainError>>,
     },
-    DeleteDomain { name: String, reply: oneshot::Sender<Result<(), DomainError>> },
+    /// Deletes only the domain with this [`DomainEntry::created_in`], if set.
+    DeleteDomain { name: String, created_in: Option<u64>, reply: oneshot::Sender<Result<(), DomainError>> },
     ClearEngine {
         engine: Engine,
         name: String,
@@ -849,7 +861,15 @@ impl ControlPlane {
     /// and the call returns only after the writes already admitted ended.
     /// The purgers remove its data afterwards.
     pub async fn delete_domain(&self, name: &str) -> Result<(), DomainError> {
-        self.request(|reply| Command::DeleteDomain { name: name.to_string(), reply }).await
+        self.request(|reply| Command::DeleteDomain { name: name.to_string(), created_in: None, reply }).await
+    }
+
+    /// [`Self::delete_domain`] for the one domain whose
+    /// [`DomainEntry::created_in`] is `created_in`; another one that has its
+    /// name by now stays.
+    pub(crate) async fn delete_created_domain(&self, name: &str, created_in: u64) -> Result<(), DomainError> {
+        let created_in = Some(created_in);
+        self.request(|reply| Command::DeleteDomain { name: name.to_string(), created_in, reply }).await
     }
 
     /// Empties the part of the active domain `name` in `engine`, as a delete
@@ -905,11 +925,12 @@ impl ControlPlane {
         answer.await.map_err(|_| DomainError::Stopped)?
     }
 
-    fn change_directory(&self, change: impl FnOnce(&mut Directory)) {
+    fn change_directory<T>(&self, change: impl FnOnce(&mut Directory) -> T) -> T {
         let mut current = self.directory.write();
         let directory = Arc::make_mut(&mut current);
-        change(directory);
+        let changed = change(directory);
         directory.generation += 1;
+        changed
     }
 }
 
@@ -931,8 +952,8 @@ impl Worker {
                 Command::CreateDomain { name, require_conditional_writes, reply } => {
                     let _ = reply.send(self.create_domain(&name, require_conditional_writes).await);
                 }
-                Command::DeleteDomain { name, reply } => {
-                    let _ = reply.send(self.delete_domain(&name).await);
+                Command::DeleteDomain { name, created_in, reply } => {
+                    let _ = reply.send(self.delete_domain(&name, created_in).await);
                 }
                 Command::ClearEngine { engine, name, require_conditional_writes, reply } => {
                     let _ = reply.send(self.clear_engine(engine, &name, require_conditional_writes).await);
@@ -1009,8 +1030,7 @@ impl Worker {
                 return Err(DomainError::Failed(e));
             }
         }
-        let entry = DomainEntry::new(name, &record);
-        self.control.change_directory(|d| d.insert(entry.clone()));
+        let entry = self.control.change_directory(|d| d.insert(DomainEntry::new(name, &record)));
         self.control.publish_domain("domain_created", name);
         Ok(entry)
     }
@@ -1039,8 +1059,12 @@ impl Worker {
         Ok(())
     }
 
-    async fn delete_domain(&self, name: &str) -> Result<(), DomainError> {
-        let mut record = self.active(name)?.record();
+    async fn delete_domain(&self, name: &str, created_in: Option<u64>) -> Result<(), DomainError> {
+        let entry = self.active(name)?;
+        if created_in.is_some_and(|created_in| created_in != entry.created_in) {
+            return Err(DomainError::Recreated(name.to_string()));
+        }
+        let mut record = entry.record();
         record.state = Lifecycle::Deleting;
         record.purging = Engine::ALL.to_vec();
         // The directory follows the record before any engine does: a purger
@@ -1526,6 +1550,29 @@ mod tests {
         })
     }
 
+    // A delete meant for one domain spares a later one of its name; a clear
+    // and its purge leave the domain the same one.
+    #[test]
+    fn restore_abort_delete_of_a_created_domain_spares_a_later_one_of_its_name() {
+        crate::core::engine_runtime::block_on(async {
+            let f = Fixture::new().await;
+            let first = f.control.create_domain("shop", Default::default()).await.unwrap();
+            assert_eq!(f.control.directory().get("shop"), Some(&first));
+            f.control.delete_domain("shop").await.unwrap();
+            f.purge_all().await;
+            let second = f.control.create_domain("shop", Default::default()).await.unwrap();
+
+            let refused = f.control.delete_created_domain("shop", first.created_in).await.unwrap_err();
+            assert!(matches!(refused, DomainError::Recreated(_)), "{refused:?}");
+            assert_eq!(f.state("shop"), Some(Lifecycle::Active));
+
+            f.control.clear_engine(Engine::Kv, "shop", None).await.unwrap();
+            f.purge(Engine::Kv).await;
+            f.control.delete_created_domain("shop", second.created_in).await.unwrap();
+            assert_eq!(f.state("shop"), Some(Lifecycle::Deleting));
+        })
+    }
+
     // Clearing an engine empties its part like a delete does; the purger
     // gives it an empty part again, and the domain stays, without an event.
     #[test]
@@ -1979,6 +2026,10 @@ mod tests {
             (DomainError::Exists("shop".to_string()), "domain 'shop' already exists"),
             (DomainError::NotFound("ghost".to_string()), "domain 'ghost' not found"),
             (DomainError::Deleting("doomed".to_string()), "domain 'doomed' is being deleted"),
+            (
+                DomainError::Recreated("shop".to_string()),
+                "domain 'shop' was deleted and created again since; the new one stays",
+            ),
             (
                 DomainError::Collides { name: "new".to_string(), other: "old".to_string() },
                 "domain name 'new' maps to the same internal domain prefix as 'old', an existing domain or the configured default domain; choose another name",

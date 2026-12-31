@@ -89,7 +89,8 @@ pub(super) struct Progress(BTreeMap<String, Change>);
 
 #[derive(Debug)]
 enum Change {
-    Created,
+    /// With the [`crate::control::DomainEntry::created_in`] of the domain.
+    Created(u64),
     /// The create failed and took down what it had created.
     CreateFailed,
     /// The engines whose clear began, each with whether it succeeded.
@@ -101,8 +102,8 @@ impl Progress {
         self.0.is_empty()
     }
 
-    pub fn created(&mut self, domain: &str) {
-        self.0.insert(domain.to_string(), Change::Created);
+    pub fn created(&mut self, domain: &str, created_in: u64) {
+        self.0.insert(domain.to_string(), Change::Created(created_in));
     }
 
     pub fn create_failed(&mut self, domain: &str) {
@@ -117,8 +118,11 @@ impl Progress {
         }
     }
 
-    pub fn created_domains(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().filter(|(_, change)| matches!(change, Change::Created)).map(|(domain, _)| domain.as_str())
+    pub fn created_domains(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.0.iter().filter_map(|(domain, change)| match change {
+            Change::Created(created_in) => Some((domain.as_str(), *created_in)),
+            _ => None,
+        })
     }
 }
 
@@ -137,7 +141,7 @@ pub(crate) struct RestoreFailed {
 /// created domain that could not be deleted again.
 pub(super) fn affected_entries(progress: &Progress, deletions: &BTreeMap<String, String>) -> Vec<String> {
     let entry = |(domain, change): (&String, &Change)| match change {
-        Change::Created => match deletions.get(domain) {
+        Change::Created(_) => match deletions.get(domain) {
             None => format!("domain '{domain}': created by the restore and is being deleted, together with its permissions"),
             Some(e) => format!(
                 "domain '{domain}': created by the restore and holds at most part of the archive; deleting it failed: {e}"
@@ -314,8 +318,8 @@ mod tests {
         }
         progress.emptied("e", Engine::Kv, true);
         progress.emptied("e", Engine::Json, false);
-        progress.created("y");
-        progress.created("w");
+        progress.created("y", 7);
+        progress.created("w", 3);
         progress.create_failed("x");
         let deletions = BTreeMap::from([("w".to_string(), "domain 'w' not found".to_string())]);
         assert_eq!(
@@ -329,7 +333,7 @@ mod tests {
                 "domain 'y': created by the restore and is being deleted, together with its permissions",
             ]
         );
-        assert_eq!(progress.created_domains().collect::<Vec<_>>(), ["w", "y"]);
+        assert_eq!(progress.created_domains().collect::<Vec<_>>(), [("w", 3), ("y", 7)]);
 
         let into = next_steps("bk_a", Some("t2"));
         assert!(into.contains("restore archive 'bk_a' again with mode replace and into_domain 't2'."), "{into}");

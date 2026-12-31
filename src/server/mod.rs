@@ -2638,10 +2638,10 @@ mod tests {
         let mut cfg = LuraConfig::default();
         cfg.lsm.max_value_size = MAX_VALUE;
         let limit = crate::backup::archive_line_limit(&cfg);
+        assert_eq!(limit, 4_260_864);
         with_tuned_server(
             |cfg| cfg.lsm.max_value_size = MAX_VALUE,
             |addr| async move {
-                assert!(limit > 3_212_800, "{limit}");
                 let (status, body) = request(addr, &with_body("POST", "/store-api/backups", r#"{"scope": "all"}"#)).await;
                 assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
                 let id = serde_json::from_slice::<Value>(&body).unwrap()["id"].as_str().unwrap().to_string();

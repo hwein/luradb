@@ -2126,6 +2126,10 @@ fn restore_abort_after_a_restart_before_the_first_step_names_no_domain() {
         hook.reached_by(&mut job).await;
         drop(job);
 
+        let messages = log_interrupted_restores(out.path());
+        let none = "may have been interrupted by a server stop; affected: none; fix the cause first;";
+        assert!(messages.len() == 1 && messages[0].contains(none), "{messages:?}");
+
         let status = manager_over(&dst, out.path()).get_restore_status(&id).unwrap();
         let next = next_steps("bk_src", Some("t2"));
         assert_eq!(status.errors, entries(&[("_restore_", INTERRUPTED), ("_next_", &next)]));

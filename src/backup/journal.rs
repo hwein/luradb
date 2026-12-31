@@ -252,11 +252,11 @@ impl InterruptedRestore {
             Interrupted::Emptied(engines) => (domain.as_str(), Some(engines.clone())),
             Interrupted::Created | Interrupted::Deleted => (domain.as_str(), None),
         });
+        let affected = if self.changes.is_empty() { "none".to_string() } else { plan_text(changes) };
         format!(
-            "[Restore] job '{}' (archive '{}') may have been interrupted by a server stop; affected: {}; {}",
+            "[Restore] job '{}' (archive '{}') may have been interrupted by a server stop; affected: {affected}; {}",
             self.header.restore_id,
             self.header.backup_id,
-            plan_text(changes),
             self.next()
         )
     }

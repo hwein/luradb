@@ -63,7 +63,7 @@ pub async fn execute(
             let object = format!("{table}.{column}");
             let schema = catalog
                 .drop_column_checked(domains, domain, &table, &column, |m| {
-                    view::check_view_dependents(m, &object, domain)
+                    view::check_view_dependents(&view::current_objects(catalog, domains, domain)?, m, &object, domain)
                 })
                 .await?;
             metrics.record_rel_ddl_op("alter_table");
@@ -73,7 +73,7 @@ pub async fn execute(
             let object = format!("{table}.{from}");
             let schema = catalog
                 .rename_column_checked(domains, domain, &table, &from, &to, |m| {
-                    view::check_view_dependents(m, &object, domain)
+                    view::check_view_dependents(&view::current_objects(catalog, domains, domain)?, m, &object, domain)
                 })
                 .await?;
             metrics.record_rel_ddl_op("alter_table");
@@ -82,7 +82,7 @@ pub async fn execute(
         DdlPlan::RenameTable { table, to } => {
             let schema = catalog
                 .rename_table_checked(domains, domain, &table, &to, |m| {
-                    view::check_view_dependents(m, &table, domain)
+                    view::check_view_dependents(&view::current_objects(catalog, domains, domain)?, m, &table, domain)
                 })
                 .await?;
             metrics.record_rel_ddl_op("alter_table");
@@ -91,7 +91,9 @@ pub async fn execute(
         DdlPlan::DropTable { table } => {
             catalog
                 .drop_object_checked(domains, domain, &table, |removed, m| match removed {
-                    CatalogEntry::Table(_) => view::check_view_dependents(m, &table, domain),
+                    CatalogEntry::Table(_) => {
+                        view::check_view_dependents(&view::current_objects(catalog, domains, domain)?, m, &table, domain)
+                    }
                     // A concurrent re-CREATE turned the name into a view before
                     // the lock: from DROP TABLE's point of view there is no
                     // table by that name — checked atomically here, not before

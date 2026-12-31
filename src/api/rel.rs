@@ -225,7 +225,7 @@ pub(super) fn dml_result_json(r: &DmlResult) -> Value {
             {\"columns\":[{\"name\",\"type\"}],\"rows\":[[...]],\"row_count\",\"limit_applied\",\
             \"expanded\"?}. `rows` are arrays (not objects) so same-named JOIN columns don't collide.",
             body = Object),
-        (status = 400, description = "Syntax, type, parameter-count, or expand error", body = String, content_type = "text/plain"),
+        (status = 400, description = "Syntax, type, parameter-count, or expand error, or a view whose stored definition is not a valid view body", body = String, content_type = "text/plain"),
         (status = 403, description = "Access level too low for this statement", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain, table, column, or index not found", body = String, content_type = "text/plain"),
         (status = 409, description = "Conflict — duplicate key, unique violation, name collision, DROP TABLE of a table that another table references, CREATE INDEX on a table that changed during the build, …", body = String, content_type = "text/plain"),
@@ -993,6 +993,29 @@ mod tests {
             let (status, text) = run_sql(app, stmt).await;
             assert_eq!(status, StatusCode::OK, "{stmt}: {text}");
         }
+    }
+
+    #[test]
+    fn view_body_rest_statuses_and_texts() {
+        crate::core::engine_runtime::block_on(async {
+            let (state, _dir) = make_state(Some(RelStoreConfig::default()), false).await;
+            let rel = Arc::clone(state.rel_engine.as_ref().unwrap());
+            let app = crate::api::router_inline(state, Arc::new(vec![]));
+            assert_all_ok(
+                &app,
+                &["CREATE TABLE t (id INTEGER PRIMARY KEY)", "CREATE TABLE t2 (id INTEGER PRIMARY KEY)"],
+            )
+            .await;
+            rel.create_view("default", "v", "DELETE FROM t").await.unwrap();
+
+            let (status, text) = run_sql(&app, "SELECT * FROM v").await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            assert_eq!(
+                text,
+                "invalid schema: stored definition of view 'v' is not a valid view body; drop the view and create it again"
+            );
+            assert_all_ok(&app, &["DROP TABLE t2", "DROP VIEW v"]).await;
+        })
     }
 
     #[test]

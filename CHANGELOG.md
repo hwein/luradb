@@ -62,6 +62,9 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: a JSON search reads its index definitions from the same state as the entries and answers 400 for an index deleted before that state.
 - **BREAKING** API: a JSON re-index writes no entries for an index deleted or created while it runs.
 - **BREAKING** API: creating or deleting a JSON index no longer waits for index changes in other domains.
+- **BREAKING** API: queries over views return the columns of the right tables whatever table names and aliases the views use.
+- **BREAKING** API: error messages show the table aliases the server assigns when it inlines a view as #v followed by a number.
+- **BREAKING** API: a stored view whose definition is not a valid view body makes otherwise succeeding queries that read it or a view over it answer 400, and DROP TABLE, DROP COLUMN, RENAME and DROP VIEW answer 409 only for views that bound before the change and no longer do.
 
 ### Security
 

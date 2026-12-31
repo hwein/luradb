@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.29.0",
+    "version": "0.30.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -3904,7 +3904,7 @@
             }
           },
           "400": {
-            "description": "Syntax, type, parameter-count, or expand error",
+            "description": "Syntax, type, parameter-count, or expand error, or a view whose stored definition is not a valid view body",
             "content": {
               "text/plain": {
                 "schema": {

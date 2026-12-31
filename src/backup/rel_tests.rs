@@ -1103,6 +1103,42 @@ fn a_refused_view_fails_the_restore_naming_the_view() {
     })
 }
 
+/// A view body no `CREATE VIEW` accepts comes back as stored; reading it
+/// fails, and it blocks neither schema changes nor its own removal.
+#[test]
+fn view_body_restored_from_an_archive_fails_with_an_error() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+        src.sql("f", "CREATE TABLE t2 (id INTEGER PRIMARY KEY)", &[]).await;
+        src.sql("f", "CREATE VIEW v AS SELECT id FROM t", &[]).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = src.backup(dir.path(), "bk_invalid_view", BackupScope::RelDomain("f".to_string())).await;
+        let body: Vec<String> = archive_lines(&path)
+            .into_iter()
+            .filter(|line| line["t"] != "checksum")
+            .map(|mut line| {
+                if line["t"] == "rel-view" {
+                    line["sql"] = json!("SELECT COUNT(*) FROM t");
+                }
+                line.to_string()
+            })
+            .collect();
+        reseal(&path, &body);
+
+        let dst = server(1, false, true).await;
+        dst.restore(dir.path(), "bk_invalid_view", RestoreMode::FailIfExists, None).await.unwrap();
+        let err = dst.rel("f").execute("f", "SELECT * FROM v", &[]).await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid schema: stored definition of view 'v' is not a valid view body; drop the view and create it again"
+        );
+        dst.sql("f", "DROP TABLE t2", &[]).await;
+        dst.sql("f", "DROP VIEW v", &[]).await;
+    })
+}
+
 /// Domain `r` with key `k` set to `value`, document `d`, table `t` with one
 /// row, and a permission of `worker` on the whole domain.
 async fn domain_r(server: &Server, value: &str) {

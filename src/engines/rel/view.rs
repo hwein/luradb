@@ -9,7 +9,7 @@
 //! `join::{check_unique_aliases, resolve_join_on, bind_flat_predicate,
 //! bind_join_projection}`, `RelEngine::build_join_probe`) rather than
 //! duplicating it. The DDL dependency check reuses the same binder
-//! again, but against a hypothetical *prospective* catalog map instead of
+//! again, but against catalog maps (before and after the change) instead of
 //! the live catalog, and deliberately skips the join index requirement (an
 //! execution-time concern) and stops needing `RelEngine` entirely.
 
@@ -17,9 +17,10 @@ use super::ast::{
     ColumnRef, CreateView, DropView, Expr, Join, Operand, OrderItem, Select, SelectItem, Statement,
     TableRef,
 };
-use super::catalog::CatalogEntry;
+use super::catalog::{CatalogEntry, RelCatalog, ViewSchema};
 use super::ddl::DdlOutcome;
 use super::dml;
+use super::domain::RelDomainRegistry;
 use super::error::RelStoreError;
 use super::join::{self, BindingInfo};
 use super::lexer;
@@ -76,7 +77,11 @@ pub(super) async fn execute_drop_view(
     engine
         .catalog
         .drop_object_checked(&engine.domains, domain, &dv.name, |removed, m| match removed {
-            CatalogEntry::View(_) => check_view_dependents(m, &dv.name, domain),
+            // Blocked only by views that bind now and would not without this one.
+            CatalogEntry::View(_) => {
+                let current = current_objects(&engine.catalog, &engine.domains, domain)?;
+                check_view_dependents(&current, m, &dv.name, domain)
+            }
             // A concurrent re-CREATE turned the name into a table before the
             // lock: from DROP VIEW's point of view there is no view by that
             // name — checked atomically here so the race cannot drop the table.
@@ -167,7 +172,7 @@ fn live_lookup<'a>(engine: &'a RelEngine, domain: &'a str) -> impl Fn(&str) -> R
     move |name| engine.catalog.get(&engine.domains, domain, name)
 }
 
-/// Looks up against a hypothetical prospective per-domain map (the DDL
+/// Looks up against a per-domain map, current or prospective (the DDL
 /// dependency check) — same error shape as `RelCatalog::get`, so
 /// downstream `ObjectNotFound` → `TableNotFound` mapping works unchanged.
 fn map_lookup(map: &HashMap<String, CatalogEntry>) -> impl Fn(&str) -> Result<CatalogEntry, RelStoreError> + '_ {
@@ -189,13 +194,17 @@ fn require_entry(lookup: &Lookup, name: &str) -> Result<CatalogEntry, RelStoreEr
 }
 
 /// Re-parses a stored view body (on every use; a cache would be an
-/// optional optimization). `usize::MAX`: the
-/// text already passed `max_statement_len` once, at its own CREATE VIEW time.
-fn parse_view_sql(sql: &str) -> Result<Select, RelStoreError> {
-    let tokens = lexer::tokenize(sql, usize::MAX)?;
+/// optional optimization). A restore stores the text unchecked, so the rules
+/// of `CREATE VIEW` apply here too. `usize::MAX`: a stored text is not bound
+/// by `max_statement_len`.
+fn parse_view_sql(view: &ViewSchema) -> Result<Select, RelStoreError> {
+    let tokens = lexer::tokenize(&view.sql, usize::MAX)?;
     match parser::parse(&tokens)? {
-        Statement::Select(sel) => Ok(sel),
-        _ => unreachable!("a stored view body is always a bare SELECT (validated at CREATE VIEW time)"),
+        Statement::Select(sel) if validate_view_subset(&sel).is_ok() => Ok(sel),
+        _ => Err(RelStoreError::InvalidSchema(format!(
+            "stored definition of view '{}' is not a valid view body; drop the view and create it again",
+            view.name
+        ))),
     }
 }
 
@@ -241,28 +250,21 @@ fn view_projection_map(items: &[SelectItem]) -> SourceMap {
 }
 
 /// Threaded through one whole top-level `inline` call (all recursion levels):
-/// the fresh-alias namespace and the running view-substitution counter.
+/// the counter of internal aliases, which no table name or alias of a query
+/// can equal, and the running view-substitution counter.
 struct InlineCtx<'a> {
     lookup: &'a Lookup<'a>,
-    used_aliases: HashSet<String>,
     next_fresh: u32,
     substitutions: u32,
 }
 
 impl InlineCtx<'_> {
-    /// A collision-free alias, reserved immediately. Only a view's *own*
-    /// internal aliases ever need one — a name kept from a plain
-    /// table reference never collides because it is reserved up front (or,
-    /// for a nested view's transient internal names, thrown away by the very
-    /// next `realias` call before it could ever reach the final output).
+    /// A new internal alias. `#` is valid in neither an identifier of a query
+    /// nor a catalog name.
     fn fresh_alias(&mut self) -> String {
-        loop {
-            let candidate = format!("__rel008_v{}", self.next_fresh);
-            self.next_fresh += 1;
-            if self.used_aliases.insert(candidate.clone()) {
-                return candidate;
-            }
-        }
+        let alias = format!("#v{}", self.next_fresh);
+        self.next_fresh += 1;
+        alias
     }
 }
 
@@ -296,12 +298,7 @@ pub(super) fn inline(lookup: &Lookup, sel: &Select, depth: usize) -> Result<(Sel
     if !touches_any_view(lookup, sel) {
         return Ok((sel.clone(), 0));
     }
-    let mut used_aliases = HashSet::new();
-    used_aliases.insert(sel.from.alias.clone().unwrap_or_else(|| sel.from.name.clone()));
-    for j in &sel.joins {
-        used_aliases.insert(j.table.alias.clone().unwrap_or_else(|| j.table.name.clone()));
-    }
-    let mut ctx = InlineCtx { lookup, used_aliases, next_fresh: 0, substitutions: 0 };
+    let mut ctx = InlineCtx { lookup, next_fresh: 0, substitutions: 0 };
     let flat = expand(&mut ctx, sel, depth)?;
     Ok((flat, ctx.substitutions))
 }
@@ -321,7 +318,7 @@ fn expand(ctx: &mut InlineCtx, sel: &Select, depth: usize) -> Result<Select, Rel
             if child_depth > MAX_VIEW_DEPTH {
                 return Err(view_depth_exceeded());
             }
-            let inner_sel = parse_view_sql(&v.sql)?;
+            let inner_sel = parse_view_sql(&v)?;
             let inner_flat = expand(ctx, &inner_sel, child_depth)?;
             ctx.substitutions += 1;
             let (renamed_from, renamed_joins, rename) = realias(ctx, &inner_flat);
@@ -352,7 +349,7 @@ fn expand(ctx: &mut InlineCtx, sel: &Select, depth: usize) -> Result<Select, Rel
                 if child_depth > MAX_VIEW_DEPTH {
                     return Err(view_depth_exceeded());
                 }
-                let inner_sel = parse_view_sql(&v.sql)?;
+                let inner_sel = parse_view_sql(&v)?;
                 let inner_flat = expand(ctx, &inner_sel, child_depth)?;
                 if inner_flat.where_clause.is_some() {
                     return Err(RelStoreError::InvalidSchema(format!(
@@ -386,11 +383,11 @@ fn view_depth_exceeded() -> RelStoreError {
 }
 
 /// Alias hygiene: renames *all* of an already-fully-flattened
-/// view body's own `FROM`/`JOIN` aliases to fresh, collision-free names —
-/// unconditionally, regardless of whether they were already fresh (from a
+/// view body's own `FROM`/`JOIN` aliases to fresh internal names —
+/// unconditionally, regardless of whether they were already internal (from a
 /// deeper substitution) or literal table names (a view with no further
-/// nested views) — so they can never collide with the enclosing statement's
-/// own namespace. Returns the renamed `(from, joins)` plus the
+/// nested views). Internal aliases can equal no table name and no alias of a
+/// query. Returns the renamed `(from, joins)` plus the
 /// old-alias → new-alias map used to rewrite this view's own WHERE/projection.
 fn realias(ctx: &mut InlineCtx, inner: &Select) -> (TableRef, Vec<Join>, HashMap<String, String>) {
     let mut rename: HashMap<String, String> = HashMap::new();
@@ -688,13 +685,25 @@ fn check_no_duplicate_names(proj: &[ProjectedColumn]) -> Result<(), RelStoreErro
     Ok(())
 }
 
+/// The domain's catalog as it is before a DDL statement. Called from inside a
+/// `*_checked` closure, i.e. under the schema lock.
+pub(super) fn current_objects(
+    catalog: &RelCatalog,
+    domains: &RelDomainRegistry,
+    domain: &str,
+) -> Result<HashMap<String, CatalogEntry>, RelStoreError> {
+    Ok(catalog.list(domains, domain)?.into_iter().map(|entry| (entry.name().to_string(), entry)).collect())
+}
+
 /// The `check` guard `ddl.rs`'s DROP TABLE / DROP COLUMN / RENAME COLUMN /
 /// RENAME TABLE arms and this module's own `DROP VIEW` pass to the catalog's
-/// `*_checked` primitives: re-binds every view still present in
-/// the prospective post-DDL map; any that fails to resolve is dependent on
-/// `object`. Brute-force (KISS: up to `max_tables_per_domain` small
-/// re-binds are cheap enough — no reverse-dependency index).
+/// `*_checked` primitives. A view depends on `object` when it binds against
+/// `current` but no longer against `prospective`; one that did not bind before
+/// (invalid text, missing table) blocks nothing. Brute-force (KISS: up to
+/// `max_tables_per_domain` small re-binds are cheap enough — no
+/// reverse-dependency index).
 pub(super) fn check_view_dependents(
+    current: &HashMap<String, CatalogEntry>,
     prospective: &HashMap<String, CatalogEntry>,
     object: &str,
     domain: &str,
@@ -702,7 +711,7 @@ pub(super) fn check_view_dependents(
     let mut dependents = Vec::new();
     for entry in prospective.values() {
         if let CatalogEntry::View(v) = entry {
-            if rebind_structural(domain, prospective, &v.sql).is_err() {
+            if rebind_structural(domain, prospective, v).is_err() && rebind_structural(domain, current, v).is_ok() {
                 dependents.push(v.name.clone());
             }
         }
@@ -714,11 +723,11 @@ pub(super) fn check_view_dependents(
     Err(RelStoreError::ViewDependencyConflict { object: object.to_string(), views: dependents })
 }
 
-fn rebind_structural(domain: &str, prospective: &HashMap<String, CatalogEntry>, sql: &str) -> Result<(), RelStoreError> {
-    let sel = parse_view_sql(sql)?;
-    let lookup = map_lookup(prospective);
+fn rebind_structural(domain: &str, map: &HashMap<String, CatalogEntry>, view: &ViewSchema) -> Result<(), RelStoreError> {
+    let sel = parse_view_sql(view)?;
+    let lookup = map_lookup(map);
     let (flat, _substitutions) = inline(&lookup, &sel, 1)?;
-    validate_flat_select_structural(domain, prospective, &flat)
+    validate_flat_select_structural(domain, map, &flat)
 }
 
 /// Structural-only counterpart of `validate_flat_select_full`: name/type
@@ -1322,6 +1331,212 @@ mod tests {
                 matches!(rel.get_object("default", "t").unwrap(), CatalogEntry::Table(_)),
                 "the table must survive a rejected DROP VIEW"
             );
+        })
+    }
+
+    /// Stores a view body unchecked, the way a restore does.
+    async fn store_view(rel: &RelEngine, domain: &str, name: &str, body: &str) {
+        rel.create_view(domain, name, body).await.unwrap();
+    }
+
+    fn invalid_view(name: &str) -> String {
+        format!(
+            "invalid schema: stored definition of view '{name}' is not a valid view body; drop the view and create it again"
+        )
+    }
+
+    #[test]
+    fn view_body_engine_non_select_fails_with_an_error_on_every_use() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 5)").await;
+            ok(&rel, "CREATE TABLE t2 (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "CREATE VIEW good AS SELECT id FROM t").await;
+            store_view(&rel, "default", "v", "DELETE FROM t").await;
+
+            for sql in [
+                "SELECT * FROM v",
+                "SELECT t2.id FROM t2 LEFT JOIN v ON t2.id = v.id",
+                "CREATE VIEW x AS SELECT * FROM v",
+            ] {
+                assert_eq!(err(&rel, sql).await.to_string(), invalid_view("v"), "{sql}");
+            }
+            assert_eq!(ints(&sel(&rel, "SELECT * FROM good").await.rows, 0), vec![1]);
+            assert!(rel.get_object("default", "x").is_err());
+            ok(&rel, "DROP TABLE t2").await;
+        })
+    }
+
+    #[test]
+    fn view_body_engine_invalid_shapes_fail_on_select() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 5), (2, 6)").await;
+            for (name, body) in [
+                ("c1", "SELECT COUNT(*) FROM t"),
+                ("o1", "SELECT id FROM t ORDER BY id"),
+                ("l1", "SELECT id FROM t LIMIT 1"),
+                ("p1", "SELECT id FROM t WHERE a = ?"),
+                ("d1", "SELECT id, a AS id FROM t"),
+            ] {
+                store_view(&rel, "default", name, body).await;
+            }
+
+            for name in ["c1", "o1", "l1", "d1"] {
+                let e = err(&rel, &format!("SELECT * FROM {name}")).await;
+                assert_eq!(e.to_string(), invalid_view(name));
+            }
+            let e = run(&rel, "SELECT * FROM p1 WHERE id = ?", &[json!(1)]).await.unwrap_err();
+            assert_eq!(e.to_string(), invalid_view("p1"));
+        })
+    }
+
+    #[test]
+    fn view_body_engine_view_over_an_invalid_view_fails_too() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "INSERT INTO t VALUES (1)").await;
+            store_view(&rel, "default", "o1", "SELECT id FROM t ORDER BY id").await;
+            store_view(&rel, "default", "g", "SELECT id FROM o1").await;
+
+            for sql in ["SELECT * FROM g", "CREATE VIEW g2 AS SELECT id FROM o1"] {
+                assert_eq!(err(&rel, sql).await.to_string(), invalid_view("o1"), "{sql}");
+            }
+            assert!(rel.get_object("default", "g2").is_err());
+        })
+    }
+
+    #[test]
+    fn view_body_engine_invalid_views_drop_in_any_order() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            rel.create_domain("d2").await.unwrap();
+            for domain in ["default", "d2"] {
+                rel.execute(domain, "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await.unwrap();
+                store_view(&rel, domain, "v1", "DELETE FROM t").await;
+                store_view(&rel, domain, "v2", "SELECT id FROM ghost").await;
+            }
+            ok(&rel, "DROP VIEW v1").await;
+            ok(&rel, "DROP VIEW v2").await;
+            rel.execute("d2", "DROP VIEW v2", &[]).await.unwrap();
+            rel.execute("d2", "DROP VIEW v1", &[]).await.unwrap();
+
+            for domain in ["default", "d2"] {
+                store_view(&rel, domain, "o", "SELECT id FROM t ORDER BY id").await;
+                store_view(&rel, domain, "g", "SELECT id FROM o").await;
+            }
+            ok(&rel, "DROP VIEW o").await;
+            ok(&rel, "DROP VIEW g").await;
+            rel.execute("d2", "DROP VIEW g", &[]).await.unwrap();
+            rel.execute("d2", "DROP VIEW o", &[]).await.unwrap();
+        })
+    }
+
+    #[test]
+    fn view_body_engine_invalid_views_do_not_block_schema_changes() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, e INTEGER, f INTEGER)")
+                .await;
+            ok(&rel, "INSERT INTO t VALUES (1, 1, 1, 1, 1, 1)").await;
+            for (name, body) in [
+                ("o1", "SELECT id, a FROM t ORDER BY id"),
+                ("l1", "SELECT id, b FROM t LIMIT 1"),
+                ("p1", "SELECT id FROM t WHERE c = ?"),
+                ("d1", "SELECT id, e, e FROM t"),
+            ] {
+                store_view(&rel, "default", name, body).await;
+            }
+            ok(&rel, "CREATE VIEW good AS SELECT id, f FROM t").await;
+
+            ok(&rel, "ALTER TABLE t DROP COLUMN a").await;
+            ok(&rel, "ALTER TABLE t DROP COLUMN b").await;
+            ok(&rel, "ALTER TABLE t RENAME COLUMN c TO c2").await;
+            ok(&rel, "ALTER TABLE t DROP COLUMN e").await;
+            for name in ["o1", "l1", "d1"] {
+                let e = err(&rel, &format!("SELECT * FROM {name}")).await;
+                assert_eq!(e.to_string(), invalid_view(name));
+            }
+            let e = run(&rel, "SELECT * FROM p1 WHERE id = ?", &[json!(1)]).await.unwrap_err();
+            assert_eq!(e.to_string(), invalid_view("p1"));
+
+            match err(&rel, "ALTER TABLE t DROP COLUMN f").await {
+                RelStoreError::ViewDependencyConflict { object, views } => {
+                    assert_eq!(object, "t.f");
+                    assert_eq!(views, vec!["good".to_string()]);
+                }
+                other => panic!("expected ViewDependencyConflict, got {other}"),
+            }
+            match rel.get_object("default", "t").unwrap() {
+                CatalogEntry::Table(t) => assert!(t.columns.iter().any(|c| c.name == "f")),
+                other => panic!("expected table, got {other:?}"),
+            }
+        })
+    }
+
+    async fn make_alias_tables() -> (Arc<RelEngine>, tempfile::TempDir) {
+        let (rel, dir) = make().await;
+        ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, a TEXT)").await;
+        ok(&rel, "CREATE TABLE u (id INTEGER PRIMARY KEY, k INTEGER, a TEXT)").await;
+        ok(&rel, "INSERT INTO t VALUES (1, 10, 'from_t')").await;
+        ok(&rel, "INSERT INTO u VALUES (10, 1, 'from_u')").await;
+        ok(&rel, "CREATE VIEW v AS SELECT id, k, a FROM t").await;
+        (rel, dir)
+    }
+
+    fn text_row(values: &[&str]) -> Vec<Vec<ScalarValue>> {
+        vec![values.iter().map(|v| ScalarValue::Text(v.to_string())).collect()]
+    }
+
+    const TABLE_NAME_AS_ALIAS_IN_FROM: &str =
+        "CREATE VIEW w AS SELECT v.a AS ta, t.a AS ua FROM v LEFT JOIN u AS t ON v.k = t.id";
+
+    #[test]
+    fn view_alias_table_name_as_alias_next_to_a_view_in_from() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make_alias_tables().await;
+            ok(&rel, TABLE_NAME_AS_ALIAS_IN_FROM).await;
+
+            let s = sel(&rel, "SELECT * FROM w").await;
+            assert_eq!(s.columns.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec!["ta", "ua"]);
+            assert_eq!(s.rows, text_row(&["from_t", "from_u"]));
+        })
+    }
+
+    #[test]
+    fn view_alias_table_name_as_alias_next_to_a_view_in_join() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make_alias_tables().await;
+            ok(&rel, "CREATE VIEW w2 AS SELECT t.a AS ua, v.a AS ta FROM u AS t LEFT JOIN v ON t.k = v.id").await;
+
+            assert_eq!(sel(&rel, "SELECT * FROM w2").await.rows, text_row(&["from_u", "from_t"]));
+        })
+    }
+
+    #[test]
+    fn view_alias_same_alias_on_two_levels() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make_alias_tables().await;
+            ok(&rel, "CREATE VIEW v2 AS SELECT x.id AS id, x.k AS k, x.a AS a FROM t AS x").await;
+            ok(&rel, "CREATE VIEW w3 AS SELECT v2.a AS ta, x.a AS ua FROM v2 LEFT JOIN u AS x ON v2.k = x.id").await;
+
+            assert_eq!(sel(&rel, "SELECT * FROM w3").await.rows, text_row(&["from_t", "from_u"]));
+        })
+    }
+
+    #[test]
+    fn view_alias_collision_two_levels_down() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make_alias_tables().await;
+            ok(&rel, TABLE_NAME_AS_ALIAS_IN_FROM).await;
+            ok(&rel, "CREATE VIEW x AS SELECT * FROM w").await;
+
+            assert_eq!(sel(&rel, "SELECT * FROM x").await.rows, text_row(&["from_t", "from_u"]));
+            ok(&rel, "CREATE TABLE z (id INTEGER PRIMARY KEY)").await;
+            ok(&rel, "DROP TABLE z").await;
         })
     }
 }

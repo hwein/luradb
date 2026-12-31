@@ -609,9 +609,9 @@ async fn store_upload(manager: &BackupManager, mut scratch: ScratchGuard) -> Res
 }
 
 /// Deletes the upload scratch file on every exit path, including the handler
-/// future being dropped mid-stream (client disconnect) — no error arm sees
-/// that one. Defused when `store_upload` hands the file over. `Drop`
-/// cannot await, hence the blocking remove.
+/// future being dropped mid-stream (server stop) — no error arm sees that
+/// one. Defused when `store_upload` hands the file over. `Drop` cannot
+/// await, hence the blocking remove.
 struct ScratchGuard {
     path: std::path::PathBuf,
     keep: bool,

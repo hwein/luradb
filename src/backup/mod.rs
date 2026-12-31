@@ -237,8 +237,8 @@ pub struct RestoreStatus {
     pub finished_at: Option<u64>,
 }
 
-/// Lifetime backup counters, updated by `start_backup`'s job task on
-/// completion. Held directly on `BackupManager` (not `MetricsStore`) so the
+/// Lifetime backup counters: jobs count when they end, starts the server
+/// refuses at once. Held directly on `BackupManager` (not `MetricsStore`) so the
 /// `/store-api/metrics` handler is the only cross-module coupling point.
 #[derive(Default)]
 struct BackupMetrics {

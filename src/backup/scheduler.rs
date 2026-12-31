@@ -149,9 +149,9 @@ impl BackupScheduler {
     }
 }
 
-/// Waits for a scheduled backup job to finish, then applies retention
-/// if — and only if — it succeeded and its backup is complete. Split out from `tick` so tests can await it
-/// directly instead of racing a detached task.
+/// Waits for a scheduled backup job to finish, then applies retention if —
+/// and only if — it succeeded and its backup is complete. Split out from
+/// `tick` so tests can await it directly instead of racing a detached task.
 async fn retain_after_success(
     manager: Arc<BackupManager>,
     id: String,

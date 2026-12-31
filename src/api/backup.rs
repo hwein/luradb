@@ -601,8 +601,8 @@ pub async fn upload_backup(
 }
 
 /// Hands the scratch file over to `finalize_upload`, which moves or removes
-/// it. The guard lets go first: if the client disconnects meanwhile, the
-/// finish goes on and still needs the file.
+/// it. The guard lets go first: if this future is dropped meanwhile (server
+/// stop), the finish goes on and still needs the file.
 async fn store_upload(manager: &BackupManager, mut scratch: ScratchGuard) -> Result<String, BackupError> {
     scratch.keep = true;
     manager.finalize_upload(scratch.path.clone()).await
@@ -1322,7 +1322,7 @@ mod tests {
         })
     }
 
-    // A client that disconnects once the finish has begun does not stop it.
+    // Dropping the request once the finish has begun does not stop it.
     #[test]
     fn backup_finish_dropped_upload_still_finishes() {
         crate::core::engine_runtime::block_on(async {

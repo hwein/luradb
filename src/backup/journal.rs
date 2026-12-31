@@ -1,8 +1,9 @@
 //! What a restore has changed, for its report after an abort, and its journal
-//! for the report after a crash: `<restore_id>.restore` in the backup
-//! directory gets a line ahead of every step that changes a domain. The next
-//! start only reports: a line does not prove that its step ran, nor that the
-//! domain is still the one the restore created.
+//! for the report after a crash or a stop of the server:
+//! `<restore_id>.restore` in the backup directory gets a line ahead of every
+//! step that changes a domain. The next start only reports: a line does not
+//! prove that its step ran, nor that the domain is still the one the restore
+//! created.
 
 use crate::control::Engine;
 use crate::core::engine_runtime::{self, spawn_io};

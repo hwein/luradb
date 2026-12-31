@@ -184,9 +184,9 @@ impl ServerHandle {
     /// pool, and only then drops the pool's senders, the last ones: the
     /// request loops end after the reads, the shards' first. Then joins the
     /// control-plane thread once it has seen the running jobs end, drained the
-    /// shards and shut the engines down, and ends the frontend runtime last: the shard and
-    /// control-plane threads run inside its handle. Must not be called from
-    /// within an async context.
+    /// shards and shut the engines down, and ends the frontend runtime last:
+    /// the shard and control-plane threads run inside its handle. Must not be
+    /// called from within an async context.
     pub fn shutdown(self) -> anyhow::Result<()> {
         let ServerHandle { listeners, frontend, mcp, reader, shards, control, control_thread, backup, .. } = self;
         if let Some(backup) = backup {

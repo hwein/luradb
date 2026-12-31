@@ -12,6 +12,8 @@ use crate::core::wal::WriteAheadLog;
 use crate::engines::json::{JsonDomainPurger, JsonEngine};
 use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
 use crate::engines::lsm::engine::{LsmEngineConfig, LsmEngineOptions, LsmStorageEngine, TestHook};
+use crate::engines::lsm::key::Timestamp;
+use crate::engines::lsm::memtable;
 use crate::engines::lsm::rate_limiter::DomainQuota;
 use crate::engines::lsm::reader::GetResult;
 use crate::engines::rel::{
@@ -2656,6 +2658,44 @@ fn shutdown_jobs_backup_stop_waits_and_removes_the_part_file() {
     })
 }
 
+/// Keys that expire between their listing and their export count towards a
+/// batch as well.
+#[test]
+fn shutdown_jobs_backup_stops_among_keys_that_expired_since_their_listing() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, false).await;
+        for key in ["k1", "k2", "k3"] {
+            src.put("default", key, "v").await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        let manager = unbatched_manager_over(&src, out.path());
+        let [job_start, domain, live, expired] = std::array::from_fn(|_| manager.park_stop_check_for_test());
+        let scope = BackupScope::KvDomain("default".to_string());
+        let (_, mut job) = manager.start_backup(scope, false, None).await.unwrap();
+        passes(&job_start).await;
+        passes(&domain).await;
+        live.reached_by(&mut job).await;
+        // Replaces the listed versions by expired ones of the same stamp.
+        let store = src.owners_kv("default").store("default").await.unwrap();
+        let version = src.owners_kv("default").engine().version();
+        for key in ["k2", "k3"] {
+            let (_, _, stamp) = store.get_with_stamp(key.as_bytes()).await.unwrap();
+            let stored_key = [store.domain().system_prefix.as_slice(), key.as_bytes()].concat();
+            let value = memtable::Value::Inline(b"v".to_vec(), Some(1));
+            version.memtable.set(stored_key, Timestamp::new(stamp), value);
+            assert_eq!(store.get(key.as_bytes()).await.unwrap(), GetResult::Absent);
+        }
+        live.release.notify_one();
+        expired.reached_by(&mut job).await;
+
+        let stops = waiting_stops(&manager).await;
+        expired.release.notify_one();
+        all_end(&manager, stops).await;
+        assert!(!job.await.unwrap());
+        assert_eq!(manager.checkpoints_reached_for_test()["batch"], 2);
+    })
+}
+
 #[test]
 fn shutdown_jobs_restore_stopped_after_a_write_keeps_its_journal() {
     crate::core::engine_runtime::block_on(async {
@@ -2703,6 +2743,45 @@ fn shutdown_jobs_restore_stopped_after_a_write_keeps_its_journal() {
         assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
         assert_d_restored(&dst).await;
         assert_eq!(dst.value("y", "ky").await.as_deref(), Some("v"));
+    })
+}
+
+/// After an error in applying a line, the rest of the archive is only read.
+#[test]
+fn shutdown_jobs_restore_stopped_while_it_reads_on_after_an_error_keeps_its_journal() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, path) = archived_d(BackupScope::All).await;
+        let ky = archive_lines(&path).iter().position(|line| line["k"] == hex::encode("ky")).unwrap();
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let _purging = dst.purging();
+        let mut manager = unbatched_manager_over(&dst, out.path());
+        let hook = Arc::new(TestHook::default());
+        Arc::get_mut(&mut manager).unwrap().set_apply_parked(Arc::clone(&hook));
+        let (id, mut job) = manager.start_restore("bk_src", RestoreMode::Replace, None, false).await.unwrap();
+        hook.reached_by(&mut job).await;
+        // Fails the first key-value line, that of `d`.
+        dst.control.delete_domain("d").await.unwrap();
+
+        // A checkpoint per line; the last one is that of the line after `ky`.
+        let mut passed: Vec<_> = (0..ky + 2).map(|_| manager.park_stop_check_for_test()).collect();
+        let last = passed.pop().unwrap();
+        hook.release.notify_one();
+        for check in passed {
+            check.reached_by(&mut job).await;
+            check.release.notify_one();
+        }
+        last.reached_by(&mut job).await;
+        assert_eq!(dst.value("y", "ky").await, None, "the restore still applies lines");
+
+        let stops = waiting_stops(&manager).await;
+        last.release.notify_one();
+        all_end(&manager, stops).await;
+        assert_stopped(&manager, &id);
+        assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+        let journal = std::fs::read_to_string(out.path().join(format!("{id}.restore"))).unwrap();
+        assert!(journal.lines().any(|line| line == r#"{"create":"y"}"#), "{journal}");
+        assert!(!journal.contains("delete"), "{journal}");
     })
 }
 
@@ -2829,7 +2908,7 @@ fn shutdown_jobs_every_checkpoint_kind_is_reached() {
         let status = restored_by(&manager, &backup, RestoreMode::Replace).await;
         assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
         let reached = manager.checkpoints_reached_for_test();
-        for (kind, least) in [("job", 1), ("scan", n), ("step", 3), ("apply", n)] {
+        for (kind, least) in [("job", 1), ("scan", n), ("step", 3), ("purge", 1), ("apply", n)] {
             assert!(reached.get(kind).is_some_and(|n| *n >= least), "{kind}: {reached:?}");
         }
         assert_eq!(reached["job"], 1);

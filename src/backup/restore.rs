@@ -665,10 +665,16 @@ impl<'a> VerifiedLines<'a> {
         Self { reader, scan, hasher: Sha256::new(), rest: scan.bytes, raw: Vec::new(), ended: false }
     }
 
-    /// Reads on to the checksum line, if the pass has not ended yet.
-    async fn read_to_end(&mut self) -> anyhow::Result<()> {
+    /// Reads on to the checksum line, if the pass has not ended yet; every
+    /// `batch_size`-th line is a checkpoint of `stop`.
+    async fn read_to_end(&mut self, stop: &JobStop, batch_size: usize) -> anyhow::Result<()> {
+        let mut line_count: usize = 0;
         while !self.ended {
             self.next().await?;
+            line_count += 1;
+            if line_count.is_multiple_of(batch_size) {
+                stop.check("apply").await?;
+            }
         }
         Ok(())
     }
@@ -905,7 +911,7 @@ async fn wait_for_purge(
 /// before it is applied, any other change at the checksum line. An error in
 /// applying a line stands only if the rest of the file, read without
 /// writing, confirms the archive as unchanged; the server's stop ends the
-/// pass where it is.
+/// pass where it is and leaves such an error to the log.
 async fn apply_pass(
     archive: &Archive,
     scan: &ArchiveScan,
@@ -922,8 +928,12 @@ async fn apply_pass(
         lines.reader.refill_parked = params.refill_parked.clone();
     }
     let applied = apply_lines(&mut lines, remap, params).await;
-    if applied.as_ref().is_err_and(|e| !BackupError::is_stopping(e)) {
-        lines.read_to_end().await?;
+    if let Some(cause) = applied.as_ref().err().filter(|e| !BackupError::is_stopping(e)) {
+        lines.read_to_end(params.stop, params.scan_batch_size).await.inspect_err(|e| {
+            if BackupError::is_stopping(e) {
+                tracing::warn!("[Restore] restoring archive '{}' had failed before the stop: {cause:#}", params.backup_id);
+            }
+        })?;
     }
     applied
 }

@@ -593,20 +593,20 @@ async fn write_kv_section(
         for (i, key) in keys.iter().enumerate() {
             coop.tick().await;
             let (result, expires_at) = store.get_with_snapshot(key, snapshot).await?;
-            let v = match result {
-                GetResult::Present(bytes) => Some(hex::encode(bytes)),
-                GetResult::Null => None,
-                // Raced away between the scan and the read despite the
-                // shared snapshot -- should not happen, skip defensively.
-                GetResult::Absent => continue,
-            };
-            write_line(
-                out,
-                hasher,
-                lines,
-                &KvLine { t: "kv".to_string(), domain: domain.name.clone(), k: hex::encode(key), v, expires_at },
-            )
-            .await?;
+            // Absent: the key expired since the scan.
+            if result != GetResult::Absent {
+                let v = match result {
+                    GetResult::Present(bytes) => Some(hex::encode(bytes)),
+                    _ => None,
+                };
+                write_line(
+                    out,
+                    hasher,
+                    lines,
+                    &KvLine { t: "kv".to_string(), domain: domain.name.clone(), k: hex::encode(key), v, expires_at },
+                )
+                .await?;
+            }
             maybe_pause(params.stop, "batch", i, params.scan_batch_size, params.scan_pause_ms).await?;
         }
     }

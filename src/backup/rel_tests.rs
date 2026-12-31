@@ -1047,7 +1047,7 @@ fn restore_changed_archive_reports_the_change_instead_of_a_table_error() {
 
         let dst = server(1, false, true).await;
         dst.create("f").await;
-        dst.sql("f", "CREATE TABLE old_t(id INTEGER PRIMARY KEY)", &[]).await;
+        dst.sql("f", "CREATE TABLE old_t (id INTEGER PRIMARY KEY)", &[]).await;
         let _purging = dst.purging();
         let params = dst.params(dir.path(), "bk_src", RestoreMode::Replace);
         let err = restore_during(params, || reseal(&path, &changed)).await.unwrap_err();

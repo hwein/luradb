@@ -3358,6 +3358,25 @@ pub(crate) mod tests {
         })
     }
 
+    #[test]
+    fn archive_line_read_reports_trailing_data_before_the_first_longer_line() {
+        crate::core::engine_runtime::block_on(async {
+            let src = with_d(&[("k", 2_000), ("k2", 3_000)]).await;
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_d", scope_d(), false).await;
+            let (i, n) = line_with(&body_of(&path), KEY_K);
+            let first = format!("invalid_backup_file: {}", too_long_text(i, n, 1_000));
+            assert_eq!(scan_error(&path, 1_000).await, Some(first));
+
+            let content = std::fs::read_to_string(&path).unwrap();
+            for len in [1, 1_000] {
+                std::fs::write(&path, format!("{content}{}\n", "x".repeat(len))).unwrap();
+                let error = scan_error(&path, 1_000).await;
+                assert_eq!(error.as_deref(), Some("invalid_backup_file: data after the checksum line"), "{len}");
+            }
+        })
+    }
+
     /// Restores `docs`, given as domain, key and length of the content, from a
     /// backup of `scope` over their domains with `batch_bytes` from the raw
     /// lines of the two `summed` keys plus `over`, the last document changed

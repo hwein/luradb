@@ -704,7 +704,7 @@ impl BackupManager {
                 scan_pause_ms: manager.scan_pause_ms,
                 line_limit: manager.line_limit,
                 batch_bytes: RESTORE_BATCH_BYTES,
-                journal:Some(journal.clone()),
+                journal: Some(journal.clone()),
                 #[cfg(test)]
                 prepare_parked: manager.prepare_parked.clone(),
                 #[cfg(test)]
@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_batch_bytes_of_a_server_are_16_mib() {
+    fn restore_batch_bytes_are_16_mib() {
         assert_eq!(RESTORE_BATCH_BYTES, 16_777_216);
     }
 }

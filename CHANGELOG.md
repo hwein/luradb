@@ -65,6 +65,10 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: queries over views return the columns of the right tables whatever table names and aliases the views use.
 - **BREAKING** API: error messages show the table aliases the server assigns when it inlines a view as #v followed by a number.
 - **BREAKING** API: a stored view whose definition is not a valid view body makes otherwise succeeding queries that read it or a view over it answer 400, and DROP TABLE, DROP COLUMN, RENAME and DROP VIEW answer 409 only for views that bound before the change and no longer do.
+- **BREAKING** API: a TIMESTAMP given as text with a day its month does not have, such as 2026-02-31, is rejected as a type mismatch, and a file import infers TEXT for a column that holds one.
+- **BREAKING** API: a TIMESTAMP given as milliseconds outside the years 0000 to 9999 is rejected as a type mismatch, also when a restore reads it from an archive.
+- **BREAKING** API: a `?col=` filter on a REAL column with NaN, an infinity or a number beyond the REAL range is rejected as a type mismatch.
+- **BREAKING** API: CREATE VIEW rejects a condition with such a TIMESTAMP, and a stored view with one answers every query with a type mismatch until it is dropped and created again with a valid value.
 
 ### Security
 

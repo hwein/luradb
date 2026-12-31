@@ -323,13 +323,13 @@ async fn build_shop(src: &Server) {
         src.sql("shop", sql, &[]).await;
     }
 
-    // Timestamps before 1970 and past the year 9999, REAL with a fraction
-    // and at 1e300, multi-byte text, NULLs.
+    // Timestamps before 1970 and at the end of the year 9999, REAL with a
+    // fraction and at 1e300, multi-byte text, NULLs.
     for i in 1..=25i64 {
         let ratio = if i == 3 { 1e300 } else { i as f64 * 0.25 + 0.125 };
         let stamp = match i {
             1 => json!(-12_345_678_901i64),
-            2 => json!(320_000_000_000_000i64),
+            2 => json!(253_402_300_799_999i64),
             _ => json!(1_700_000_000_000i64 + i),
         };
         let sql = if i % 4 == 0 {
@@ -1197,5 +1197,73 @@ fn replace_swaps_only_the_engines_of_the_archive_and_keeps_the_domain() {
         assert!(permission().await.is_some(), "permissions stay");
         let entry = dst.control.directory().get("r").cloned().unwrap();
         assert_eq!((entry.state, entry.created_at, entry.purging), (Lifecycle::Active, created_at, vec![]));
+    })
+}
+
+#[test]
+fn calendar_date_restore_default_with_an_invalid_day_fails_the_restore() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)", &[]).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = src.backup(dir.path(), "bk_default", BackupScope::RelDomain("f".to_string())).await;
+        let with_default = |id: &str, day: &str| {
+            let body = edited_body(&path, |line| {
+                if line["t"] == "rel-table" {
+                    assert_eq!(line["columns"][1]["name"], "ts");
+                    line["columns"][1]["default"] = json!({"kind": "literal", "value": day});
+                }
+            });
+            reseal(&dir.path().join(format!("{id}.ndjson")), &body);
+        };
+
+        with_default("bk_bad", "2026-02-31T00:00:00Z");
+        let dst = server(1, false, true).await;
+        let err = dst.restore(dir.path(), "bk_bad", RestoreMode::FailIfExists, None).await.unwrap_err();
+        let reason = "relational domain 'f', table 't': type mismatch in TIMESTAMP value for ts: \
+                      expected UTC ISO-8601 or millis, got unparseable";
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(dst.rel("f").get_object("f", "t").is_err());
+
+        with_default("bk_leap", "2024-02-29T00:00:00Z");
+        let dst = server(1, false, true).await;
+        dst.restore(dir.path(), "bk_leap", RestoreMode::FailIfExists, None).await.unwrap();
+        dst.sql("f", "INSERT INTO t (id) VALUES (1)", &[]).await;
+        assert_eq!(dst.rows("f", "SELECT ts FROM t").await, [[ScalarValue::Timestamp(1_709_164_800_000)]]);
+    })
+}
+
+#[test]
+fn timestamp_range_restore_row_outside_the_range_fails_the_restore() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("f").await;
+        src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)", &[]).await;
+        src.sql("f", "INSERT INTO t VALUES (1, 253402300799999)", &[]).await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = src.backup(dir.path(), "bk_edge", BackupScope::RelDomain("f".to_string())).await;
+        src.backup(dir.path(), "bk_over", BackupScope::RelDomain("f".to_string())).await;
+
+        let dst = server(1, false, true).await;
+        dst.restore(dir.path(), "bk_edge", RestoreMode::FailIfExists, None).await.unwrap();
+        assert_eq!(dst.rows("f", "SELECT ts FROM t").await, [[ScalarValue::Timestamp(253_402_300_799_999)]]);
+
+        let over = dir.path().join("bk_over.ndjson");
+        assert_ne!(over, path);
+        let body = edited_body(&over, |line| {
+            if line["t"] == "rel-row" {
+                assert_eq!(line["row"]["ts"], json!(253_402_300_799_999i64));
+                line["row"]["ts"] = json!(253_402_300_800_000i64);
+            }
+        });
+        reseal(&over, &body);
+        let dst = server(1, false, true).await;
+        let err = dst.restore(dir.path(), "bk_over", RestoreMode::FailIfExists, None).await.unwrap_err();
+        let message = err.to_string();
+        let reason = "type mismatch in TIMESTAMP value for ts: expected millis from -62167219200000 to \
+                      253402300799999 (years 0000 to 9999), got 253402300800000";
+        assert!(message.contains("'f'") && message.contains("'t'") && message.contains(reason), "{message}");
+        assert!(dst.rows("f", "SELECT id FROM t").await.is_empty());
     })
 }

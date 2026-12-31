@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.30.0",
+    "version": "0.31.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -4485,7 +4485,7 @@
             }
           },
           "400": {
-            "description": "Unknown filter column, or a filter/limit/offset parse/type error",
+            "description": "Unknown filter column, or a filter/limit/offset parse/type error, including a REAL filter that is not a finite number and a TIMESTAMP that is not a valid calendar date or lies outside the years 0000 to 9999",
             "content": {
               "text/plain": {
                 "schema": {

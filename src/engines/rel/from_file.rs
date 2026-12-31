@@ -1167,4 +1167,26 @@ mod tests {
             assert_eq!(rel.metrics.rel_catalog_objects("default"), Some(1));
         })
     }
+
+    #[test]
+    fn calendar_date_import_infers_text_for_a_column_with_an_invalid_date() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            let body = Bytes::from_static(b"d\n2026-02-28T10:00:00Z\n2026-02-31T10:00:00Z\n");
+            let result =
+                rel.create_table_from_file("default", "imp", FileFormat::Csv, true, None, body).await.unwrap();
+            assert_eq!((result.imported, result.failed), (2, 0));
+            let d = result.columns.iter().find(|c| c.name == "d").unwrap();
+            assert_eq!(d.col_type, ColumnType::Text);
+            let (_, rows) = select_all(&rel, "SELECT d FROM imp ORDER BY _row").await;
+            let text = |s: &str| vec![ScalarValue::Text(s.to_string())];
+            assert_eq!(rows, [text("2026-02-28T10:00:00Z"), text("2026-02-31T10:00:00Z")]);
+
+            let body = Bytes::from_static(b"d\n2024-02-29T10:00:00Z\n");
+            let result =
+                rel.create_table_from_file("default", "imp2", FileFormat::Csv, true, None, body).await.unwrap();
+            let d = result.columns.iter().find(|c| c.name == "d").unwrap();
+            assert_eq!(d.col_type, ColumnType::Timestamp);
+        })
+    }
 }

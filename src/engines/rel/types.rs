@@ -165,8 +165,10 @@ pub fn scalar_to_json(v: &ScalarValue) -> serde_json::Value {
 /// `i64` millis-UTC → `YYYY-MM-DDThh:mm:ss[.fff]Z`, the inverse of
 /// `dml.rs`'s hand-written ISO-8601 parser (`days_from_civil`). Always UTC
 /// (`Z` suffix); the `.fff` fraction is only emitted when non-zero, so a
-/// value with no millis roundtrips through the parser unchanged. Correct
-/// over the full `i64` range, including dates before 1970 (negative years).
+/// value with no millis roundtrips through the parser unchanged.
+/// Values the server accepts lie in the years 0000 to 9999; a value outside,
+/// stored by an earlier version, still formats, without zero padding, but
+/// cannot be entered again.
 fn format_iso8601_millis(millis: i64) -> String {
     const DAY_MS: i64 = 86_400_000;
     let days = millis.div_euclid(DAY_MS);
@@ -179,8 +181,8 @@ fn format_iso8601_millis(millis: i64) -> String {
     let date = if (0..=9999).contains(&y) {
         format!("{y:04}-{m:02}-{d:02}")
     } else {
-        // Outside the plain 4-digit range (astronomically distant dates from
-        // i64::MIN/MAX millis) — still well-formed, just not zero-padded.
+        // Only a value stored by an earlier version: not zero-padded, and
+        // not accepted as input.
         format!("{y}-{m:02}-{d:02}")
     };
     if ms == 0 {

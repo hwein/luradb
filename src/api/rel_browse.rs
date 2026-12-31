@@ -323,7 +323,7 @@ fn enforce_response_size(engine: &RelEngine, value: &Value) -> Result<(), ApiErr
     ),
     responses(
         (status = 200, description = "Matching rows as objects, with row_count/limit/offset/limit_applied", body = RowsResponse),
-        (status = 400, description = "Unknown filter column, or a filter/limit/offset parse/type error", body = String, content_type = "text/plain"),
+        (status = 400, description = "Unknown filter column, or a filter/limit/offset parse/type error, including a REAL filter that is not a finite number and a TIMESTAMP that is not a valid calendar date or lies outside the years 0000 to 9999", body = String, content_type = "text/plain"),
         (status = 404, description = "Domain or table not found", body = String, content_type = "text/plain"),
         (status = 410, description = "Domain is being deleted", body = String, content_type = "text/plain"),
         (status = 413, description = "Response exceeds max_response_bytes", body = String, content_type = "text/plain"),
@@ -1628,6 +1628,75 @@ mod tests {
                 .unwrap();
             let resp = send(Method::GET, "/store-api/rel/shop/tables/t/count", None, user_key).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "Read grant must allow the count");
+        })
+    }
+
+    #[test]
+    fn timestamp_range_rest_rows_reject_millis_outside_the_range() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_default_app().await;
+            sql(&app, "default", r#"{"sql": "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)"}"#).await;
+            sql(&app, "default", r#"{"sql": "INSERT INTO t VALUES (1, '2026-03-03T00:00:00Z')"}"#).await;
+            let rows = "/store-api/rel/default/tables/t/rows";
+            let one = "/store-api/rel/default/tables/t/rows/1";
+            let range = "millis from -62167219200000 to 253402300799999 (years 0000 to 9999)";
+            let text = |got: &str| format!("type mismatch in TIMESTAMP value for ts: expected {range}, got {got}");
+
+            let body = r#"{"id": 2, "ts": 253402300800000}"#;
+            let answer = request(&app, Method::POST, rows, Some(body)).await;
+            assert_eq!(answer, (StatusCode::BAD_REQUEST, text("253402300800000")));
+            let (status, body) = request(&app, Method::POST, rows, Some(r#"{"id": 3, "ts": 253402300799999}"#)).await;
+            assert!(status.is_success(), "{status} {body}");
+            let answer = request(&app, Method::PUT, one, Some(r#"{"ts": -62167219200001}"#)).await;
+            assert_eq!(answer, (StatusCode::BAD_REQUEST, text("-62167219200001")));
+            let (status, body) = request(&app, Method::GET, &format!("{rows}?ts=253402300800000"), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body.contains(&format!("expected {range}, got 253402300800000")), "{body}");
+
+            let (_, row) = req_json(&app, Method::GET, one, None).await;
+            assert_eq!(row["ts"], json!("2026-03-03T00:00:00Z"));
+            let (_, row) = req_json(&app, Method::GET, &format!("{rows}/3"), None).await;
+            assert_eq!(row["ts"], json!("9999-12-31T23:59:59.999Z"));
+            let (_, list) = req_json(&app, Method::GET, rows, None).await;
+            assert_eq!(list["row_count"], json!(2), "{list}");
+        })
+    }
+
+    #[test]
+    fn browse_value_rest_invalid_values_answer_400() {
+        crate::core::engine_runtime::block_on(async {
+            let (app, _dir) = make_default_app().await;
+            sql(&app, "default", r#"{"sql": "CREATE TABLE t (id INTEGER PRIMARY KEY, price REAL, ts TIMESTAMP)"}"#).await;
+            sql(&app, "default", r#"{"sql": "INSERT INTO t VALUES (1, 1.5, '2026-03-03T00:00:00Z')"}"#).await;
+            let rows = "/store-api/rel/default/tables/t/rows";
+
+            for raw in ["NaN", "1e999"] {
+                let answer = request(&app, Method::GET, &format!("{rows}?price={raw}"), None).await;
+                let text = format!("type mismatch in REST path/query value: expected Real, got {raw}");
+                assert_eq!(answer, (StatusCode::BAD_REQUEST, text));
+            }
+            let uri = format!("{rows}?ts=2026-02-31T00%3A00%3A00Z");
+            let (status, body) = request(&app, Method::GET, &uri, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.starts_with("type mismatch in TIMESTAMP value for "), "{body}");
+            assert!(body.ends_with(": expected UTC ISO-8601 or millis, got unparseable"), "{body}");
+
+            let text = "type mismatch in TIMESTAMP value for ts: expected UTC ISO-8601 or millis, got unparseable";
+            for (method, uri, body) in [
+                (Method::POST, rows.to_string(), r#"{"id": 2, "ts": "2026-02-31T00:00:00Z"}"#),
+                (Method::PUT, format!("{rows}/1"), r#"{"ts": "2026-02-31T00:00:00Z"}"#),
+            ] {
+                let answer = request(&app, method, &uri, Some(body)).await;
+                assert_eq!(answer, (StatusCode::BAD_REQUEST, text.to_string()), "{uri}");
+            }
+
+            let (_, list) = req_json(&app, Method::GET, rows, None).await;
+            assert_eq!(list["row_count"], json!(1), "{list}");
+            assert_eq!(list["rows"][0]["id"], json!(1));
+            assert_eq!(list["rows"][0]["ts"], json!("2026-03-03T00:00:00Z"));
+            let (status, filtered) = req_json(&app, Method::GET, &format!("{rows}?price=1.5"), None).await;
+            assert_eq!(status, StatusCode::OK, "{filtered}");
+            assert_eq!(filtered["rows"], list["rows"]);
         })
     }
 }

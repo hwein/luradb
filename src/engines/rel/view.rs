@@ -1553,4 +1553,46 @@ mod tests {
             assert!(matches!(e, RelStoreError::Syntax { .. }), "got: {e}");
         })
     }
+
+    #[test]
+    fn calendar_date_view_with_an_invalid_timestamp_fails_and_can_be_replaced() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, '2026-03-03T00:00:00Z')").await;
+            ok(&rel, "CREATE TABLE t2 (id INTEGER PRIMARY KEY)").await;
+
+            match err(&rel, "CREATE VIEW bad AS SELECT id FROM t WHERE ts = '2026-02-31T00:00:00Z'").await {
+                RelStoreError::TypeMismatch { expected, .. } => assert_eq!(expected, "UTC ISO-8601 or millis"),
+                other => panic!("{other}"),
+            }
+            match err(&rel, "CREATE VIEW far AS SELECT id FROM t WHERE ts < 253402300800000").await {
+                RelStoreError::TypeMismatch { expected, .. } => {
+                    assert!(expected.starts_with("millis from"), "{expected}")
+                }
+                other => panic!("{other}"),
+            }
+            assert!(rel.get_object("default", "bad").is_err());
+            assert!(rel.get_object("default", "far").is_err());
+
+            for (name, body) in [
+                ("v1", "SELECT id FROM t WHERE ts = '2026-02-31T00:00:00Z'"),
+                ("v2", "SELECT id FROM t WHERE ts IN ('2025-02-29T00:00:00Z')"),
+                ("v3", "SELECT id FROM t WHERE ts < 253402300800000"),
+                ("w", "SELECT id FROM v1"),
+            ] {
+                store_view(&rel, "default", name, body).await;
+            }
+            for name in ["v1", "v2", "v3", "w"] {
+                let e = err(&rel, &format!("SELECT * FROM {name}")).await;
+                assert!(matches!(e, RelStoreError::TypeMismatch { .. }), "{name}: {e}");
+            }
+            ok(&rel, "DROP TABLE t2").await;
+            for name in ["w", "v1", "v2", "v3"] {
+                ok(&rel, &format!("DROP VIEW {name}")).await;
+            }
+            ok(&rel, "CREATE VIEW v1 AS SELECT id FROM t WHERE ts = '2026-03-03T00:00:00Z'").await;
+            assert_eq!(ints(&sel(&rel, "SELECT * FROM v1").await.rows, 0), vec![1]);
+        })
+    }
 }

@@ -28,6 +28,11 @@ use std::sync::Arc;
 
 type LockMap = HashMap<(Vec<u8>, u32), Arc<tokio::sync::Mutex<()>>>;
 
+/// 0000-01-01T00:00:00.000Z
+const MIN_TIMESTAMP_MILLIS: i64 = -62_167_219_200_000;
+/// 9999-12-31T23:59:59.999Z
+const MAX_TIMESTAMP_MILLIS: i64 = 253_402_300_799_999;
+
 /// Lazily-filled map of `(system_prefix, table_id)` → async mutex. A tokio
 /// mutex (never a parking_lot guard held across `.await`) serializes
 /// check-then-write races per table.
@@ -943,7 +948,10 @@ pub(super) fn coerce_literal(t: ColumnType, lit: &Literal, ctx: &str) -> Result<
         Literal::Integer(x) => match t.physical_type() {
             ColumnType::Integer => Ok(ScalarValue::Integer(*x)),
             ColumnType::Real => Ok(ScalarValue::Real(*x as f64)),
-            ColumnType::Timestamp => Ok(ScalarValue::Timestamp(*x)),
+            ColumnType::Timestamp if (MIN_TIMESTAMP_MILLIS..=MAX_TIMESTAMP_MILLIS).contains(x) => {
+                Ok(ScalarValue::Timestamp(*x))
+            }
+            ColumnType::Timestamp => Err(timestamp_out_of_range(ctx, *x)),
             _ => Err(type_mismatch(t, "integer", ctx)),
         },
         Literal::Real(f) => match t.physical_type() {
@@ -977,7 +985,13 @@ pub(crate) fn coerce_json(t: ColumnType, v: &Value, ctx: &str) -> Result<ScalarV
             // `Number::from_f64`), so `as_f64()` is always finite here; the only
             // reachable non-finite source, a REAL literal, is rejected in the lexer.
             ColumnType::Real => n.as_f64().map(ScalarValue::Real).ok_or_else(|| type_mismatch(t, "real", ctx)),
-            ColumnType::Timestamp => n.as_i64().map(ScalarValue::Timestamp).ok_or_else(|| type_mismatch(t, "timestamp", ctx)),
+            ColumnType::Timestamp => match n.as_i64() {
+                Some(ms) if (MIN_TIMESTAMP_MILLIS..=MAX_TIMESTAMP_MILLIS).contains(&ms) => {
+                    Ok(ScalarValue::Timestamp(ms))
+                }
+                Some(ms) => Err(timestamp_out_of_range(ctx, ms)),
+                None => Err(type_mismatch(t, "timestamp", ctx)),
+            },
             _ => Err(type_mismatch(t, "number", ctx)),
         },
         Value::String(s) => match t.physical_type() {
@@ -1004,6 +1018,14 @@ fn timestamp_mismatch(ctx: &str) -> RelStoreError {
         context: format!("TIMESTAMP value for {ctx}"),
         expected: "UTC ISO-8601 or millis".to_string(),
         actual: "unparseable".to_string(),
+    }
+}
+
+fn timestamp_out_of_range(ctx: &str, ms: i64) -> RelStoreError {
+    RelStoreError::TypeMismatch {
+        context: format!("TIMESTAMP value for {ctx}"),
+        expected: "millis from -62167219200000 to 253402300799999 (years 0000 to 9999)".to_string(),
+        actual: ms.to_string(),
     }
 }
 
@@ -1294,7 +1316,8 @@ fn now_millis() -> i64 {
 }
 
 /// Parses the UTC subset `YYYY-MM-DDThh:mm:ss[.fff][Z]` (also space for `T`,
-/// missing `Z` = UTC) to epoch millis. Non-UTC offsets / bad format → `None`.
+/// missing `Z` = UTC) to epoch millis. Non-UTC offsets, bad format or a day its
+/// month does not have → `None`.
 fn parse_iso8601_millis(s: &str) -> Option<i64> {
     let s = s.trim();
     let sep = s.find(['T', ' '])?;
@@ -1307,7 +1330,7 @@ fn parse_iso8601_millis(s: &str) -> Option<i64> {
     // Year bounded to the plain 4-digit range (matches `format_iso8601_millis`'s
     // zero-padded output in types.rs) so `days_from_civil` below can never
     // overflow i64, however many digits `parse_digits` accepted.
-    if dp.next().is_some() || !(0..=9999).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+    if dp.next().is_some() || !(0..=9999).contains(&y) || !(1..=12).contains(&mo) || !(1..=days_in_month(y, mo)).contains(&d) {
         return None;
     }
 
@@ -1341,6 +1364,15 @@ fn parse_iso8601_millis(s: &str) -> Option<i64> {
     let days = days_from_civil(y, mo, d);
     let secs = days * 86_400 + hh as i64 * 3_600 + mi as i64 * 60 + ss as i64;
     Some(secs * 1_000 + frac_ms)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        4 | 6 | 9 | 11 => 30,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
 }
 
 fn parse_digits<T: std::str::FromStr>(s: &str) -> Option<T> {
@@ -2495,6 +2527,102 @@ mod tests {
                     }
                     (outcome, _) => panic!("{insert}: {outcome:?}"),
                 }
+            }
+        })
+    }
+
+    #[test]
+    fn calendar_date_parser_rejects_days_beyond_the_month() {
+        for day in [
+            "2026-02-29", "2026-02-30", "2026-02-31", "2025-02-29", "1900-02-29", "2100-02-29",
+            "2026-04-31", "2026-06-31", "2026-09-31", "2026-11-31", "2026-01-00", "2026-01-01-01",
+        ] {
+            assert_eq!(parse_iso8601_millis(&format!("{day}T00:00:00Z")), None, "{day}");
+        }
+        for (day, ms) in [
+            ("2026-02-28", 1_772_236_800_000),
+            ("2024-02-29", 1_709_164_800_000),
+            ("2000-02-29", 951_782_400_000),
+            ("0000-02-29", -62_162_121_600_000),
+            ("2026-04-30", 1_777_507_200_000),
+            ("2026-01-31", 1_769_817_600_000),
+            ("2026-12-31", 1_798_675_200_000),
+        ] {
+            assert_eq!(parse_iso8601_millis(&format!("{day}T00:00:00Z")), Some(ms), "{day}");
+        }
+        for month in [3, 5, 7, 8, 10] {
+            assert!(parse_iso8601_millis(&format!("2026-{month:02}-31T00:00:00Z")).is_some(), "month {month}");
+        }
+    }
+
+    #[test]
+    fn calendar_date_sql_rejects_invalid_dates_and_stores_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, '2026-03-03T00:00:00Z')").await;
+
+            let text = "type mismatch in TIMESTAMP value for ts: expected UTC ISO-8601 or millis, got unparseable";
+            for (sql, params) in [
+                ("INSERT INTO t VALUES (2, '2026-02-31T00:00:00Z')", vec![]),
+                ("INSERT INTO t VALUES (?, ?)", vec![json!(3), json!("2025-02-29T00:00:00Z")]),
+                ("UPDATE t SET ts = '2026-04-31T00:00:00Z' WHERE id = 1", vec![]),
+            ] {
+                assert_eq!(err(&rel, sql, &params).await.to_string(), text, "{sql}");
+            }
+            for sql in [
+                "SELECT id FROM t WHERE ts = '2026-02-31T00:00:00Z'",
+                "SELECT id FROM t WHERE ts IN ('2026-02-31T00:00:00Z')",
+            ] {
+                match err(&rel, sql, &[]).await {
+                    RelStoreError::TypeMismatch { expected, .. } => assert_eq!(expected, "UTC ISO-8601 or millis"),
+                    other => panic!("{sql}: {other}"),
+                }
+            }
+            let stored = sel(&rel, "SELECT id, ts FROM t", &[]).await.rows;
+            assert_eq!(stored, [[ScalarValue::Integer(1), ScalarValue::Timestamp(1_772_496_000_000)]]);
+
+            ok(&rel, "INSERT INTO t VALUES (4, '2024-02-29T00:00:00Z')").await;
+            let leap = sel(&rel, "SELECT ts FROM t WHERE id = 4", &[]).await.rows;
+            assert_eq!(leap, [[ScalarValue::Timestamp(1_709_164_800_000)]]);
+        })
+    }
+
+    #[test]
+    fn timestamp_range_sql_and_params_reject_millis_outside_years_0000_to_9999() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _d) = make().await;
+            ok(&rel, "CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)").await;
+            ok(&rel, "INSERT INTO t VALUES (1, 253402300799999)").await;
+            ok(&rel, "INSERT INTO t VALUES (2, -62167219200000)").await;
+
+            let range = "millis from -62167219200000 to 253402300799999 (years 0000 to 9999)";
+            let over = format!("type mismatch in TIMESTAMP value for ts: expected {range}, got 253402300800000");
+            let under = format!("type mismatch in TIMESTAMP value for ts: expected {range}, got -62167219200001");
+            for (sql, params, text) in [
+                ("INSERT INTO t VALUES (3, 253402300800000)", vec![], &over),
+                ("INSERT INTO t VALUES (4, -62167219200001)", vec![], &under),
+                ("INSERT INTO t VALUES (?, ?)", vec![json!(5), json!(253_402_300_800_000i64)], &over),
+                ("UPDATE t SET ts = 253402300800000 WHERE id = 1", vec![], &over),
+            ] {
+                assert_eq!(&err(&rel, sql, &params).await.to_string(), text, "{sql}");
+            }
+            match err(&rel, "SELECT id FROM t WHERE ts < 253402300800000", &[]).await {
+                RelStoreError::TypeMismatch { expected, .. } => assert_eq!(expected, range),
+                other => panic!("{other}"),
+            }
+
+            let stored = sel(&rel, "SELECT id, ts FROM t ORDER BY id", &[]).await.rows;
+            assert_eq!(
+                stored,
+                [
+                    [ScalarValue::Integer(1), ScalarValue::Timestamp(253_402_300_799_999)],
+                    [ScalarValue::Integer(2), ScalarValue::Timestamp(-62_167_219_200_000)],
+                ]
+            );
+            for (row, text) in [(0, "9999-12-31T23:59:59.999Z"), (1, "0000-01-01T00:00:00Z")] {
+                assert_eq!(crate::engines::rel::scalar_to_json(&stored[row][1]), json!(text));
+                assert_eq!(ScalarValue::Timestamp(parse_iso8601_millis(text).unwrap()), stored[row][1]);
             }
         })
     }

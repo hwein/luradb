@@ -205,6 +205,7 @@ impl RelEngine {
 /// raw; TIMESTAMP tries millis first, then falls back to a string so
 /// `coerce_json`'s ISO-8601 parser can take over — same rule set as
 /// `/sql`'s `params` binding, just fed from a string instead of a JSON body.
+/// REAL rejects NaN and the infinities, which JSON cannot carry.
 pub(super) fn parse_raw_value(col_type: ColumnType, raw: &str) -> Result<Value, RelStoreError> {
     let mismatch = || RelStoreError::TypeMismatch {
         context: "REST path/query value".to_string(),
@@ -213,7 +214,7 @@ pub(super) fn parse_raw_value(col_type: ColumnType, raw: &str) -> Result<Value, 
     };
     Ok(match col_type.physical_type() {
         ColumnType::Integer => Value::from(raw.parse::<i64>().map_err(|_| mismatch())?),
-        ColumnType::Real => Value::from(raw.parse::<f64>().map_err(|_| mismatch())?),
+        ColumnType::Real => Value::from(raw.parse::<f64>().ok().filter(|f| f.is_finite()).ok_or_else(mismatch)?),
         ColumnType::Boolean => match raw {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
@@ -283,6 +284,49 @@ mod tests {
             assert_eq!(result.rows.len(), 1, "exactly the row with amount=50 must match");
             let idx = result.columns.iter().position(|(n, _)| n.as_str() == "id").unwrap();
             assert_eq!(result.rows[0][idx], ScalarValue::Integer(1));
+        })
+    }
+
+    /// The `id` of every row `browse_rows` returns for `?column=raw`.
+    async fn filtered_ids(rel: &RelEngine, table: &str, column: &str, raw: &str) -> Result<Vec<ScalarValue>, RelStoreError> {
+        let filters = HashMap::from([(column.to_string(), raw.to_string())]);
+        let (result, ..) = rel.browse_rows("default", table, &filters, &[], None, None, LinkAuth::full()).await?;
+        let id = result.columns.iter().position(|(n, _)| n == "id").unwrap();
+        Ok(result.rows.iter().map(|row| row[id].clone()).collect())
+    }
+
+    #[test]
+    fn browse_value_engine_rejects_non_finite_real_filters() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            rel.execute("default", "CREATE TABLE p (id INTEGER PRIMARY KEY, price REAL)", &[]).await.unwrap();
+            rel.execute("default", "INSERT INTO p VALUES (1, 1.5), (2, 1e308)", &[]).await.unwrap();
+
+            for raw in ["NaN", "nan", "inf", "-inf", "+inf", "infinity", "-Infinity", "1e999", "-1e999"] {
+                let e = filtered_ids(&rel, "p", "price", raw).await.expect_err(raw);
+                assert_eq!(e.to_string(), format!("type mismatch in REST path/query value: expected Real, got {raw}"));
+            }
+            assert_eq!(filtered_ids(&rel, "p", "price", "1.5").await.unwrap(), [ScalarValue::Integer(1)]);
+            assert_eq!(filtered_ids(&rel, "p", "price", "1e308").await.unwrap(), [ScalarValue::Integer(2)]);
+        })
+    }
+
+    #[test]
+    fn browse_value_engine_rejects_invalid_calendar_date_filters() {
+        crate::core::engine_runtime::block_on(async {
+            let (rel, _dir) = make_engine().await;
+            rel.execute("default", "CREATE TABLE e (id INTEGER PRIMARY KEY, ts TIMESTAMP)", &[]).await.unwrap();
+            let insert = "INSERT INTO e VALUES (1, '2026-03-03T00:00:00Z'), (2, '2024-02-29T00:00:00Z')";
+            rel.execute("default", insert, &[]).await.unwrap();
+
+            match filtered_ids(&rel, "e", "ts", "2026-02-31T00:00:00Z").await {
+                Err(RelStoreError::TypeMismatch { expected, .. }) => assert_eq!(expected, "UTC ISO-8601 or millis"),
+                other => panic!("{other:?}"),
+            }
+            let leap = filtered_ids(&rel, "e", "ts", "2024-02-29T00:00:00Z").await.unwrap();
+            assert_eq!(leap, [ScalarValue::Integer(2)]);
+            let millis = filtered_ids(&rel, "e", "ts", "1772496000000").await.unwrap();
+            assert_eq!(millis, [ScalarValue::Integer(1)]);
         })
     }
 }

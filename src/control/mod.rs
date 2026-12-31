@@ -2697,9 +2697,13 @@ mod tests {
                 let (control, name) = (Arc::clone(&s.control), second.clone());
                 async move { control.delete_domain(&name).await }
             });
-            while s.state(&second) != Some(Lifecycle::Deleting) {
-                tokio::task::yield_now().await;
-            }
+            let deleting = async {
+                while s.state(&second) != Some(Lifecycle::Deleting) {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // Upper bound against hanging only.
+            compio::time::timeout(Duration::from_secs(10), deleting).await.expect("the domain never turned Deleting");
             settle().await;
             assert!(!delete.is_finished(), "the delete waits for the write in flight on the owner");
             drop(in_flight);

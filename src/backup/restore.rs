@@ -2550,7 +2550,10 @@ mod tests {
 
             let dst = instance(false).await;
             dst.create("d").await;
-            let to_create = check_targets(&scan, RestoreMode::Replace, &None, &dst.control).await.unwrap();
+            let checks = check_targets(&scan, RestoreMode::Replace, &None, &dst.control);
+            // Upper bound against hanging only.
+            let checked = compio::time::timeout(Duration::from_secs(10), checks).await;
+            let to_create = checked.expect("the checks wait for a purge").unwrap();
             assert_eq!(
                 write_plan(&scan, &None, &to_create),
                 "domain 'd': empty kv; domain 'default': empty kv; domain 'y': create"

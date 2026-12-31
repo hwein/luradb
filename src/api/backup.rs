@@ -667,9 +667,10 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<u64, 
 /// A restore applies checks of a direct write to the archive. A table beyond
 /// the column, index or table limits or with a primary key or AUTOINCREMENT
 /// column that CREATE TABLE rejects, or an AUTOINCREMENT state out of range,
-/// fails the job. A value over lsm.max_value_size, a user with an invalid
-/// name, a permission of an unknown user and a permission on an invalid
-/// domain name are counted in failed and listed in errors.
+/// fails the job. A value over lsm.max_value_size, a document with a reserved
+/// top-level field, a document nested deeper than 121 levels, a user with an
+/// invalid name, a permission of an unknown user and a permission on an
+/// invalid domain name are counted in failed and listed in errors.
 /// A restore reads the archive through the file it verified: once the job
 /// has opened it, replacing or deleting the file has no effect, and reading
 /// content that differs from the verified archive fails the job.

@@ -1,7 +1,9 @@
-//! Restore pipeline: a full checksum-verification pass,
-//! domain preparation (`fail_if_exists`/`replace`), then a streaming apply
-//! pass in archive order (domains already exist by then -> indexes -> data).
+//! Restore pipeline: a full verification pass over the archive, checks of the
+//! target domains, then the first write: domain preparation
+//! (`fail_if_exists`/`replace`) and a streaming apply pass in archive order
+//! (domains already exist by then -> indexes -> data).
 
+use super::journal::{self, affected_entries, next_steps, plan_text, Header, Progress, RestoreFailed, Step};
 use super::writer::{
     is_supported_format, maybe_pause, ChecksumLine, DocLine, JsonDomainLine, JsonIndexLine, KvDomainLine, KvLine,
     ManifestLine, RelDefault, RelDomainLine, RelRowLine, RelSeqLine, RelTableLine, RelViewLine,
@@ -10,17 +12,21 @@ use super::{BackupError, MAX_LINE_BYTES};
 use crate::auth::handlers::{bad_request, valid_name, INVALID_USER_NAME, USER_NOT_FOUND};
 use crate::auth::middleware::split_permission_domain;
 use crate::auth::{DomainPermission, UserRecord};
-use crate::control::{AuthChange, ConditionalWrites, ControlPlane, Engine, Lifecycle};
+use crate::control::{AuthChange, ConditionalWrites, ControlPlane, DomainError, Engine, Lifecycle};
 use crate::engines::json::JsonEngine;
 use crate::engines::lsm::domain::{now_secs, DomainStore};
 #[cfg(test)]
 use crate::engines::lsm::engine::TestHook;
+use crate::engines::rel::archive::check_autoincrement_state;
+use crate::engines::rel::catalog::find_writable;
 use crate::engines::rel::dml::coerce_json;
-use crate::engines::rel::{ColumnInput, ColumnType, DefaultValue, IndexInput, RelEngine, TableInput};
+use crate::engines::rel::{
+    CatalogEntry, ColumnInput, ColumnType, DefaultValue, IndexInput, RelEngine, RelStoreError, TableInput, TableSchema,
+};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use crate::core::engine_runtime;
 use std::time::{Duration, Instant};
@@ -60,6 +66,15 @@ pub(crate) struct RestoreParams<'a> {
     pub control: &'a ControlPlane,
     pub scan_batch_size: usize,
     pub scan_pause_ms: u64,
+    /// `<restore_id>.restore`, created before the first write; the caller
+    /// removes it once the restore has ended.
+    pub journal: Option<PathBuf>,
+    /// Parks after every check, before the first write to a domain.
+    #[cfg(test)]
+    pub prepare_parked: Option<Arc<TestHook>>,
+    /// Parks before every step that changes a domain, its journal line written.
+    #[cfg(test)]
+    pub step_parked: Option<Arc<TestHook>>,
     /// Parks the apply pass before its first read of the archive.
     #[cfg(test)]
     pub apply_parked: Option<Arc<TestHook>>,
@@ -97,32 +112,99 @@ fn short_label(mut key: String) -> String {
     key
 }
 
-/// Runs the full restore: checksum-verify the archive, prepare (create or
-/// replace) every target domain, then stream-apply the data. Each domain
-/// goes to the data shard that owns it on this server, whatever shard count
-/// wrote the archive. Per-entry KV, JSON and auth failures are counted in the
-/// returned [`RestoreOutcome`] and the job keeps going; an `Err` here means
-/// an engine-level failure, a failed relational line or a file that changed
-/// after its verification aborted the whole job. Both passes read the one
-/// file opened here, whatever happens to its name meanwhile.
+/// Runs the full restore: check the archive and every target domain without
+/// writing, prepare (create or empty) every target domain, then stream-apply
+/// the data. Each domain goes to the data shard that owns it on this server,
+/// whatever shard count wrote the archive. Per-entry KV, JSON and auth
+/// failures are counted in the returned [`RestoreOutcome`] and the job keeps
+/// going; an `Err` means that a check failed and nothing changed, or, as a
+/// [`RestoreFailed`], that the job aborted after it changed a domain. Then the
+/// domains it created are deleted again. Both passes read the one file opened
+/// here, whatever happens to its name meanwhile.
 pub(crate) async fn run_restore(params: RestoreParams<'_>) -> anyhow::Result<RestoreOutcome> {
+    let started_at = now_secs();
+    let control = params.control;
     let archive = Archive::open(&params.dir.join(format!("{}.ndjson", params.backup_id))).await?;
 
-    let scan = verify_and_scan(&archive).await?;
+    let checks = ArchiveChecks {
+        into_domain: params.into_domain,
+        rel: control.shard_owners().find_map(|owners| owners.rel.as_deref()),
+    };
+    let mut scan = verify_and_scan(&archive, Some(&checks)).await?;
     // An archive with JSON or relational data cannot be applied without that
     // engine — silently dropping it would be data loss. Its domain lines
     // alone need no engine.
-    if scan.json_data && !json_enabled(params.control) {
+    if scan.json_data && !json_enabled(control) {
         return Err(BackupError::JsonEngineDisabled.into());
     }
-    if scan.rel_data && !params.control.shard_owners().any(|owners| owners.rel.is_some()) {
+    if scan.rel_data && checks.rel.is_none() {
         return Err(BackupError::RelEngineDisabled.into());
     }
     let remap = build_remap(params.into_domain, &scan)?;
+    if let Some(refusal) = scan.refusal.take() {
+        return Err(refusal);
+    }
+    check_targets(&scan, params.mode, &remap, control).await?;
 
-    prepare_domains(&scan, params.mode, &remap, params.control).await?;
+    tracing::info!(
+        "[Restore] archive '{}' passed all checks; writing starts: {}",
+        params.backup_id,
+        write_plan(&scan, &remap, control)
+    );
+    if let Some(path) = &params.journal {
+        let header = Header {
+            restore_id: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            backup_id: params.backup_id.to_string(),
+            into_domain: params.into_domain.map(str::to_string),
+            started_at,
+        };
+        journal::create(path, &header).await?;
+    }
+    #[cfg(test)]
+    if let Some(hook) = &params.prepare_parked {
+        hook.pause().await;
+    }
 
-    apply_pass(&archive, &scan, &remap, &params).await
+    let mut progress = Progress::default();
+    let restored = async {
+        prepare_domains(&scan, &remap, &params, &mut progress).await?;
+        apply_pass(&archive, &scan, &remap, &params).await
+    }
+    .await;
+    match restored {
+        Err(cause) if !progress.is_empty() => Err(abort(cause, &progress, &params).await.into()),
+        restored => restored,
+    }
+}
+
+/// Deletes the domains the failed restore created and says what became of
+/// each domain it changed.
+async fn abort(cause: anyhow::Error, progress: &Progress, params: &RestoreParams<'_>) -> RestoreFailed {
+    let mut deletions = BTreeMap::new();
+    for domain in progress.created_domains() {
+        let deleted: anyhow::Result<()> = async {
+            begin_step(params, Step::Delete { delete: domain.to_string() }).await?;
+            Ok(params.control.delete_domain(domain).await?)
+        }
+        .await;
+        if let Err(e) = deleted {
+            deletions.insert(domain.to_string(), e.to_string());
+        }
+    }
+    let affected = affected_entries(progress, &deletions);
+    RestoreFailed { cause, affected, next: next_steps(params.backup_id, params.into_domain) }
+}
+
+/// Writes `step` to the journal; the caller takes it only after that.
+async fn begin_step(params: &RestoreParams<'_>, step: Step) -> anyhow::Result<()> {
+    if let Some(path) = &params.journal {
+        journal::record(path, &step).await?;
+    }
+    #[cfg(test)]
+    if let Some(hook) = &params.step_parked {
+        hook.pause().await;
+    }
+    Ok(())
 }
 
 fn json_enabled(control: &ControlPlane) -> bool {
@@ -139,6 +221,67 @@ fn rel_of<'c>(control: &'c ControlPlane, domain: &str) -> anyhow::Result<&'c Arc
     control.owners_of(domain).rel.as_ref().ok_or_else(|| BackupError::RelEngineDisabled.into())
 }
 
+/// What [`verify_and_scan`] checks beyond format and checksum.
+pub(crate) struct ArchiveChecks<'a> {
+    pub into_domain: Option<&'a str>,
+    /// Checks the relational lines, with limits every data shard shares;
+    /// without it they stay unchecked.
+    pub rel: Option<&'a RelEngine>,
+}
+
+/// Checks the relational lines of an archive in order, without writing, as
+/// the apply pass will find them: every target domain starts out empty there.
+struct RelPrecheck<'a> {
+    into_domain: Option<&'a str>,
+    rel: &'a RelEngine,
+    /// The tables and views so far, by domain of the archive.
+    objects: HashMap<String, HashMap<String, CatalogEntry>>,
+}
+
+impl RelPrecheck<'_> {
+    /// Fails with the error the apply pass would fail with at this line.
+    fn check(&mut self, t: &str, value: Value) -> anyhow::Result<()> {
+        match t {
+            "rel-table" => {
+                let line: RelTableLine = parse_line(value)?;
+                let target = self.into_domain.unwrap_or(&line.domain);
+                let failure = |e: &dyn std::fmt::Display| rel_failure(target, "table", &line.name, e);
+                let (input, indexes) = table_input(&line).map_err(|e| failure(&e))?;
+                let objects = self.objects.entry(line.domain.clone()).or_default();
+                self.rel.catalog().add_restored_table(objects, target, &input, &indexes).map_err(|e| failure(&e))
+            }
+            "rel-view" => {
+                let line: RelViewLine = parse_line(value)?;
+                let target = self.into_domain.unwrap_or(&line.domain);
+                let objects = self.objects.entry(line.domain.clone()).or_default();
+                let added = self.rel.catalog().add_restored_view(objects, target, &line.name);
+                added.map_err(|e| rel_failure(target, "view", &line.name, e))
+            }
+            "rel-row" => {
+                let line: RelRowLine = parse_line(value)?;
+                self.check_table(&line.domain, &line.table, |schema| self.rel.check_restored_row(schema, &line.row))
+            }
+            "rel-seq" => {
+                let line: RelSeqLine = parse_line(value)?;
+                self.check_table(&line.domain, &line.table, |schema| check_autoincrement_state(schema, line.hw))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Runs `check` on `table`, which must come before its data.
+    fn check_table(
+        &self,
+        domain: &str,
+        table: &str,
+        check: impl FnOnce(&TableSchema) -> Result<(), RelStoreError>,
+    ) -> anyhow::Result<()> {
+        let target = self.into_domain.unwrap_or(domain);
+        let checked = find_writable(self.objects.get(domain), target, table).and_then(check);
+        checked.map_err(|e| rel_failure(target, "table", table, e))
+    }
+}
+
 pub(crate) struct ArchiveScan {
     /// Every domain of the archive with the engines it has domain lines of
     /// and, from version 3 on, their `require_conditional_writes`; domain
@@ -147,6 +290,8 @@ pub(crate) struct ArchiveScan {
     /// Whether the archive holds JSON or relational data lines.
     json_data: bool,
     rel_data: bool,
+    /// Why the first relational line that would fail the apply pass would.
+    refusal: Option<anyhow::Error>,
     /// The verified checksum, in hex.
     sha256: String,
     /// Length of the archive up to and including the checksum line.
@@ -162,10 +307,20 @@ pub(crate) struct ArchiveScan {
 /// check can run before any write in pass 2. Data lines naming an
 /// undeclared domain are rejected here: the apply pass takes its target from
 /// the data line, so an archive could otherwise write past those checks into
-/// a live domain. Also reused as-is by the upload endpoint's validation pass
-/// (`crate::api::backup`), which only needs the checksum/manifest check.
-pub(crate) async fn verify_and_scan(archive: &Archive) -> anyhow::Result<ArchiveScan> {
+/// a live domain. With `checks`, the first relational line the apply pass
+/// would fail at goes into [`ArchiveScan::refusal`]; a wrong checksum or
+/// format fails the scan itself. The upload endpoint
+/// (`crate::api::backup`) passes no `checks`: an archive need not fit this
+/// server.
+pub(crate) async fn verify_and_scan(
+    archive: &Archive,
+    checks: Option<&ArchiveChecks<'_>>,
+) -> anyhow::Result<ArchiveScan> {
     let mut reader = ArchiveReader::new(archive);
+    let mut precheck = checks.and_then(|checks| {
+        Some(RelPrecheck { into_domain: checks.into_domain, rel: checks.rel?, objects: HashMap::new() })
+    });
+    let mut refusal = None;
 
     let mut hasher = Sha256::new();
     let mut line_count: u64 = 0;
@@ -251,7 +406,12 @@ pub(crate) async fn verify_and_scan(archive: &Archive) -> anyhow::Result<Archive
             }
             "kv" => collect_ref(&value, &mut kv_refs),
             "doc" | "json-index" => collect_ref(&value, &mut json_refs),
-            "rel-table" | "rel-view" | "rel-row" | "rel-seq" => collect_ref(&value, &mut rel_refs),
+            "rel-table" | "rel-view" | "rel-row" | "rel-seq" => {
+                collect_ref(&value, &mut rel_refs);
+                if let (Some(precheck), None) = (&mut precheck, &refusal) {
+                    refusal = precheck.check(&t, value).err();
+                }
+            }
             _ => {}
         }
 
@@ -290,6 +450,7 @@ pub(crate) async fn verify_and_scan(archive: &Archive) -> anyhow::Result<Archive
         domains,
         json_data: !json_refs.is_empty(),
         rel_data: !rel_refs.is_empty(),
+        refusal,
         sha256,
         bytes,
         manifest: manifest_line.expect("checked above: the first line is always a manifest when the checksum matched"),
@@ -529,38 +690,97 @@ fn remapped<'a>(remap: &'a Option<(String, String)>, archived_name: &'a str) -> 
     }
 }
 
-/// Phase A (checks only, nothing is written yet) then phase B (create every
-/// missing target domain, or, with `replace`, clear the engines the archive
-/// has of an existing one) — kept as two full sweeps so `fail_if_exists`
-/// truly aborts before the first write: if any domain in phase A already
-/// exists, we return before phase B ever runs.
-async fn prepare_domains(
+/// Checks, without writing, that every target domain can be created or
+/// emptied: with `fail_if_exists` none may exist, a name to create must be
+/// valid and have an internal prefix of its own, and writes must be let in.
+/// With `replace` it waits for the deletion of a target to end, unless an
+/// engine that is off holds it up.
+async fn check_targets(
     scan: &ArchiveScan,
     mode: RestoreMode,
     remap: &Option<(String, String)>,
     control: &ControlPlane,
 ) -> anyhow::Result<()> {
-    if mode == RestoreMode::FailIfExists {
-        if let Some(name) = scan.domains.keys().map(|name| remapped(remap, name)).find(|t| control.directory().get(t).is_some()) {
-            return Err(BackupError::DomainExists(name.to_string()).into());
+    let directory = control.directory();
+    let mut to_create = Vec::new();
+    let mut deleting = Vec::new();
+    for target in scan.domains.keys().map(|name| remapped(remap, name)) {
+        let existing = directory.get(target);
+        match (mode, existing.map(|entry| entry.state)) {
+            (RestoreMode::FailIfExists, Some(_)) => return Err(BackupError::DomainExists(target.to_string()).into()),
+            (RestoreMode::Replace, Some(Lifecycle::Active)) => continue,
+            _ => {}
+        }
+        control.check_name(target)?;
+        control.check_prefix(target, &to_create)?;
+        to_create.push(target);
+        if let Some(entry) = existing {
+            let enabled = control.owners_of(target).engines();
+            if let Some(off) = entry.purging.iter().filter(|engine| !enabled.contains(engine)).min() {
+                anyhow::bail!(
+                    "domain '{target}' is being deleted and waits for the {} engine, which is switched off; start the \
+                     server with that engine enabled, or restore a single-domain archive into another domain with \
+                     into_domain",
+                    off.as_str()
+                );
+            }
+            deleting.push(target);
         }
     }
+    for target in deleting {
+        wait_for_purge(target, PURGE_WAIT_TIMEOUT, || control.directory().get(target).is_none()).await?;
+    }
+    // Last: the watch may have started to refuse writes during the wait.
+    control.resources().check_write()?;
+    Ok(())
+}
 
+/// What the restore is about to do to each target domain, for the log.
+fn write_plan(scan: &ArchiveScan, remap: &Option<(String, String)>, control: &ControlPlane) -> String {
+    let directory = control.directory();
+    plan_text(scan.domains.iter().map(|(name, engines)| {
+        let target = remapped(remap, name);
+        let exists = directory.get(target).is_some();
+        (target, exists.then(|| engines.iter().map(|(engine, _)| *engine).collect()))
+    }))
+}
+
+/// Creates every missing target domain and, with `replace`, clears the
+/// engines the archive has of an existing one, each change noted in the
+/// journal before and in `progress` after it. [`check_targets`] passed, but a
+/// client may have created or deleted a domain since: one that
+/// `fail_if_exists` finds now is not touched either.
+async fn prepare_domains(
+    scan: &ArchiveScan,
+    remap: &Option<(String, String)>,
+    params: &RestoreParams<'_>,
+    progress: &mut Progress,
+) -> anyhow::Result<()> {
+    let control = params.control;
     for (name, engines) in &scan.domains {
         let target = remapped(remap, name);
         let existing = control.directory().get(target).map(|entry| entry.state);
-        match (mode, existing) {
+        match (params.mode, existing) {
             (RestoreMode::FailIfExists, Some(_)) => return Err(BackupError::DomainExists(target.to_string()).into()),
-            (RestoreMode::Replace, Some(Lifecycle::Active)) => replace_engines(target, engines, control).await?,
-            (_, existing) => {
-                if existing.is_some() {
-                    wait_for_purge(target, PURGE_WAIT_TIMEOUT, || control.directory().get(target).is_none()).await?;
-                }
+            (RestoreMode::Replace, Some(Lifecycle::Active)) => {
+                replace_engines(target, engines, params, progress).await?;
+            }
+            _ => {
                 let mut setting = ConditionalWrites::default();
                 for (engine, value) in engines {
                     setting.set(*engine, value.unwrap_or(false));
                 }
-                control.create_domain(target, setting).await?;
+                begin_step(params, Step::Create { create: target.to_string() }).await?;
+                match control.create_domain(target, setting).await {
+                    Ok(_) => progress.created(target),
+                    Err(e) => {
+                        // Any other error leaves a domain of this name to its owner.
+                        if matches!(e, DomainError::Failed(_)) {
+                            progress.create_failed(target);
+                        }
+                        return Err(e.into());
+                    }
+                }
             }
         }
     }
@@ -571,9 +791,18 @@ async fn prepare_domains(
 /// plane, and waits until each enabled one is active again; the domain and
 /// its other engines stay as they are. Archives before version 3 keep the
 /// engines' `require_conditional_writes`.
-async fn replace_engines(target: &str, engines: &[(Engine, Option<bool>)], control: &ControlPlane) -> anyhow::Result<()> {
+async fn replace_engines(
+    target: &str,
+    engines: &[(Engine, Option<bool>)],
+    params: &RestoreParams<'_>,
+    progress: &mut Progress,
+) -> anyhow::Result<()> {
+    let control = params.control;
     for (engine, setting) in engines {
+        begin_step(params, Step::Empty { empty: target.to_string(), engine: *engine }).await?;
+        progress.emptied(target, *engine, false);
         control.clear_engine(*engine, target, *setting).await?;
+        progress.emptied(target, *engine, true);
     }
     let owners = control.owners_of(target);
     let enabled = owners.engines();
@@ -1108,6 +1337,9 @@ mod tests {
                 control: &self.control,
                 scan_batch_size: 500,
                 scan_pause_ms: 0,
+                journal: None,
+                prepare_parked: None,
+                step_parked: None,
                 apply_parked: None,
                 refill_parked: None,
             }
@@ -1195,6 +1427,16 @@ mod tests {
             body.insert(3, line.to_vec());
             body
         }
+    }
+
+    /// An instance with the key `old` in its domain `d`, purging until the
+    /// handle drops.
+    async fn target_with_old(with_json: bool) -> (Instance, compio::runtime::JoinHandle<()>) {
+        let dst = instance(with_json).await;
+        dst.create("d").await;
+        dst.store("d").await.put(b"old", b"0").await.unwrap();
+        let purging = dst.purging();
+        (dst, purging)
     }
 
     fn assert_changed(result: anyhow::Result<RestoreOutcome>) {
@@ -2288,6 +2530,27 @@ mod tests {
     }
 
     #[test]
+    fn restore_abort_plan_names_what_the_restore_writes() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(false).await;
+            for name in ["d", "y"] {
+                src.create(name).await;
+                src.store(name).await.put(b"k", b"v").await.unwrap();
+            }
+            let out = tempfile::TempDir::new().unwrap();
+            let path = src.backup(out.path(), "bk_src", BackupScope::All, false).await;
+            let scan = verify_and_scan(&Archive::open(&path).await.unwrap(), None).await.unwrap();
+
+            let dst = instance(false).await;
+            dst.create("d").await;
+            assert_eq!(
+                write_plan(&scan, &None, &dst.control),
+                "domain 'd': empty kv; domain 'default': empty kv; domain 'y': create"
+            );
+        })
+    }
+
+    #[test]
     fn restore_same_archive_applies_the_verified_file_after_a_rename() {
         crate::core::engine_runtime::block_on(async {
             let src = archived_d().await;
@@ -2310,10 +2573,7 @@ mod tests {
     fn restore_same_archive_applies_the_verified_file_after_a_delete() {
         crate::core::engine_runtime::block_on(async {
             let src = archived_d().await;
-            let dst = instance(false).await;
-            dst.create("d").await;
-            dst.store("d").await.put(b"old", b"0").await.unwrap();
-            let _purging = dst.purging();
+            let (dst, _purging) = target_with_old(false).await;
             let params = src.params(&dst, RestoreMode::Replace);
             let outcome = restore_during(params, || std::fs::remove_file(&src.path).unwrap()).await.unwrap();
             assert_eq!((outcome.imported, outcome.failed), (2, 0));
@@ -2327,9 +2587,10 @@ mod tests {
     fn restore_same_archive_fails_on_a_file_cut_in_place() {
         crate::core::engine_runtime::block_on(async {
             let src = archived_d().await;
-            let dst = instance(false).await;
-            let params = src.params(&dst, RestoreMode::FailIfExists);
+            let (dst, _purging) = target_with_old(false).await;
+            let params = src.params(&dst, RestoreMode::Replace);
             assert_changed(restore_during(params, || std::fs::write(&src.path, unsealed(&src.body[..3])).unwrap()).await);
+            assert_eq!(dst.kv("d", "old").await, GetResult::Absent);
             assert_eq!(dst.kv("d", "a").await, present("1"));
             assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
         })
@@ -2354,10 +2615,7 @@ mod tests {
     fn restore_same_archive_fails_on_a_value_changed_in_place() {
         crate::core::engine_runtime::block_on(async {
             let src = archived_d().await;
-            let dst = instance(false).await;
-            dst.create("d").await;
-            dst.store("d").await.put(b"old", b"0").await.unwrap();
-            let _purging = dst.purging();
+            let (dst, _purging) = target_with_old(false).await;
             let mut body = src.body.clone();
             body[3] = kv_line("d", "b", "3");
             let params = src.params(&dst, RestoreMode::Replace);
@@ -2371,10 +2629,11 @@ mod tests {
     /// Puts `line` between `a` and `b` in place: the restore must stop there.
     async fn stops_at(line: &[u8]) {
         let src = archived_d().await;
-        let dst = instance(false).await;
+        let (dst, _purging) = target_with_old(false).await;
         let body = src.with_line_before_b(line);
-        let params = src.params(&dst, RestoreMode::FailIfExists);
+        let params = src.params(&dst, RestoreMode::Replace);
         assert_changed(restore_during(params, || reseal(&src.path, &body)).await);
+        assert_eq!(dst.kv("d", "old").await, GetResult::Absent);
         assert_eq!(dst.kv("d", "a").await, present("1"));
         assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
     }
@@ -2459,17 +2718,18 @@ mod tests {
             let value = line + content[line..].find(&hex::encode([b'v'; 100])).unwrap();
             assert!(line > 2 * ARCHIVE_CHUNK);
 
-            let dst = instance(false).await;
+            let (dst, _purging) = target_with_old(false).await;
             let hook = Arc::new(TestHook::default());
             let params = RestoreParams {
                 refill_parked: Some(Arc::clone(&hook)),
-                ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+                ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
             };
             let change = || {
                 let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
                 file.write_all_at(hex::encode([b'w'; 100]).as_bytes(), value as u64).unwrap();
             };
             assert_changed(while_parked(run_bounded(params), &hook, change).await);
+            assert_eq!(dst.kv("d", "old").await, GetResult::Absent);
             assert_eq!(dst.kv("d", "k000").await, GetResult::Present(vec![b'v'; 100]));
         })
     }
@@ -2529,7 +2789,16 @@ mod tests {
             let status = manager.get_restore_status(&id).unwrap();
             assert_eq!(status.state, RestoreState::Failed);
             assert_eq!((status.imported, status.skipped, status.failed), (0, 0, 0));
-            assert_eq!(status.errors, [("_restore_".to_string(), ARCHIVE_CHANGED.to_string())]);
+            let affected = "domain 'd': created by the restore and is being deleted, together with its permissions";
+            let entry = |key: &str, text: &str| (key.to_string(), text.to_string());
+            assert_eq!(
+                status.errors,
+                [
+                    entry("_restore_", ARCHIVE_CHANGED),
+                    entry("_affected_", affected),
+                    entry("_next_", &next_steps("bk_src", None)),
+                ]
+            );
         })
     }
 
@@ -2548,10 +2817,11 @@ mod tests {
             assert!(j3.contains("\"j3\""), "{j3}");
             *j3 = j3.replace("{\"x\":1}", "{\"x\":2}");
 
-            let dst = instance(true).await;
-            let params = dst.params(out.path(), "bk_src", RestoreMode::FailIfExists);
+            let (dst, _purging) = target_with_old(true).await;
+            dst.json().put_document("d", "old", json!({"x": 0})).await.unwrap();
+            let params = dst.params(out.path(), "bk_src", RestoreMode::Replace);
             assert_changed(restore_during(params, || reseal(&path, &body)).await);
-            for key in ["j1", "j2", "j3"] {
+            for key in ["old", "j1", "j2", "j3"] {
                 assert!(dst.json().get_document("d", key).await.unwrap().is_none(), "{key}");
             }
         })
@@ -2564,9 +2834,10 @@ mod tests {
             let verified = std::fs::metadata(&src.path).unwrap().len() as usize;
             let big = kv_line("d", "big", &"x".repeat(verified));
             let changed = unsealed(&src.with_line_before_b(big.as_bytes()));
-            let dst = instance(false).await;
-            let params = src.params(&dst, RestoreMode::FailIfExists);
+            let (dst, _purging) = target_with_old(false).await;
+            let params = src.params(&dst, RestoreMode::Replace);
             assert_changed(restore_during(params, || std::fs::write(&src.path, changed).unwrap()).await);
+            assert_eq!(dst.kv("d", "old").await, GetResult::Absent);
             assert_eq!(dst.kv("d", "a").await, present("1"));
             assert_eq!(dst.kv("d", "big").await, GetResult::Absent);
             assert_eq!(dst.kv("d", "b").await, GetResult::Absent);
@@ -2595,8 +2866,8 @@ mod tests {
                 // The line and its `\n`, padded with blanks behind the object.
                 let line = format!("{:<width$}", kv_line("d", "z", "9"), width = left + over - 1);
                 let changed = unsealed(&src.with_line_before_b(line.as_bytes()));
-                let dst = instance(false).await;
-                let params = src.params(&dst, RestoreMode::FailIfExists);
+                let (dst, _purging) = target_with_old(false).await;
+                let params = src.params(&dst, RestoreMode::Replace);
                 assert_changed(restore_during(params, || std::fs::write(&src.path, changed).unwrap()).await);
                 assert_eq!(dst.kv("d", "z").await, stored, "{over} bytes over");
                 assert_eq!(dst.kv("d", "b").await, GetResult::Absent);

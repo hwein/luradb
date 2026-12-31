@@ -545,8 +545,12 @@ impl RelCatalog {
     }
 
     fn check_object_limit(&self, dom: &RelDomain) -> Result<(), RelStoreError> {
-        let object_count = self.entries.read().get(&dom.system_prefix).map_or(0, |m| m.len());
-        if object_count >= self.limits.max_tables_per_domain {
+        self.check_object_count(self.entries.read().get(&dom.system_prefix).map_or(0, |m| m.len()))
+    }
+
+    /// Fails when a domain with `count` tables and views takes no further one.
+    fn check_object_count(&self, count: usize) -> Result<(), RelStoreError> {
+        if count >= self.limits.max_tables_per_domain {
             return Err(RelStoreError::LimitExceeded {
                 which: "max_tables_per_domain".to_string(),
                 max: self.limits.max_tables_per_domain,
@@ -575,13 +579,45 @@ impl RelCatalog {
         input: TableInput,
         indexes: Vec<IndexInput>,
     ) -> Result<TableSchema, RelStoreError> {
-        let name = normalize_identifier(&input.name)?;
+        let mut schema = self.check_restored_table(&input, &indexes)?;
         let _guard = self.ddl_lock.lock().await;
         let dom = domains.require_active(domain)?;
         let prefix = dom.system_prefix.clone();
-        if self.entries.read().get(&prefix).is_some_and(|m| m.contains_key(&name)) {
-            return Err(RelStoreError::TableAlreadyExists { domain: dom.name.clone(), name });
+        self.check_restored_table_fits(self.entries.read().get(&prefix), &dom.name, &schema)?;
+
+        let last = self.last_allocated_id(&dom.name, &prefix);
+        let new_last = (last as u64)
+            .checked_add(1 + schema.indexes.len() as u64)
+            .filter(|v| *v <= u32::MAX as u64)
+            .ok_or_else(|| RelStoreError::IdSpaceExhausted(dom.name.clone()))? as u32;
+        schema.table_id += last;
+        for ix in &mut schema.indexes {
+            ix.index_id += last;
         }
+
+        let name = schema.name.clone();
+        let entry = CatalogEntry::Table(schema.clone());
+        self.engine
+            .write_batch(vec![
+                BatchOp::Put { key: seq_key(&dom.name), value: serde_json::to_vec(&new_last)? },
+                BatchOp::Put { key: cat_key(&prefix, &name), value: serde_json::to_vec(&entry)? },
+            ])
+            .await?;
+        self.seq.write().insert(dom.name.clone(), new_last);
+        let count = self.cache_insert(prefix, name, entry);
+        self.metrics.record_rel_ddl_create();
+        self.metrics.set_rel_catalog_objects(&dom.name, count as u64);
+        Ok(schema)
+    }
+
+    /// The checks of [`Self::restore_table`] that need no catalog; returns
+    /// the table with ids counted from 1.
+    pub(crate) fn check_restored_table(
+        &self,
+        input: &TableInput,
+        indexes: &[IndexInput],
+    ) -> Result<TableSchema, RelStoreError> {
+        let name = normalize_identifier(&input.name)?;
         // Before the loop: its duplicate-name check is quadratic.
         if input.columns.len() > self.limits.max_columns {
             return Err(RelStoreError::LimitExceeded {
@@ -622,47 +658,87 @@ impl RelCatalog {
                 max: self.limits.max_indexes_per_table,
             });
         }
-        self.check_object_limit(&dom)?;
-
-        let last = self.last_allocated_id(&dom.name, &prefix);
-        let new_last = (last as u64)
-            .checked_add(1 + indexes.len() as u64)
-            .filter(|v| *v <= u32::MAX as u64)
-            .ok_or_else(|| RelStoreError::IdSpaceExhausted(dom.name.clone()))? as u32;
         let mut metas: Vec<IndexMeta> = Vec::with_capacity(indexes.len());
-        for (i, ix) in indexes.into_iter().enumerate() {
+        for (ix, index_id) in indexes.iter().zip(2..) {
             let index_name = normalize_identifier(&ix.name)?;
-            if self.index_name_taken(&prefix, &index_name) || metas.iter().any(|m| m.name == index_name) {
-                return Err(RelStoreError::IndexAlreadyExists { domain: dom.name.clone(), name: index_name });
-            }
             let column = ix.column.to_ascii_lowercase();
             if !columns.iter().any(|c| c.name == column) {
                 return Err(RelStoreError::ColumnNotFound { table: name, name: column });
             }
-            metas.push(IndexMeta { name: index_name, index_id: last + 2 + i as u32, column, unique: ix.unique });
+            metas.push(IndexMeta { name: index_name, index_id, column, unique: ix.unique });
         }
-
-        let schema = TableSchema {
-            name: name.clone(),
-            table_id: last + 1,
+        Ok(TableSchema {
+            name,
+            table_id: 1,
             schema_version: 1,
             next_col_id: columns.len() as u16 + 1,
             columns,
             indexes: metas,
             created_at: now_secs(),
-        };
-        let entry = CatalogEntry::Table(schema.clone());
-        self.engine
-            .write_batch(vec![
-                BatchOp::Put { key: seq_key(&dom.name), value: serde_json::to_vec(&new_last)? },
-                BatchOp::Put { key: cat_key(&prefix, &name), value: serde_json::to_vec(&entry)? },
-            ])
-            .await?;
-        self.seq.write().insert(dom.name.clone(), new_last);
-        let count = self.cache_insert(prefix, name, entry);
-        self.metrics.record_rel_ddl_create();
-        self.metrics.set_rel_catalog_objects(&dom.name, count as u64);
-        Ok(schema)
+        })
+    }
+
+    /// The checks of [`Self::restore_table`] against `objects`, those of
+    /// `domain`.
+    fn check_restored_table_fits(
+        &self,
+        objects: Option<&HashMap<String, CatalogEntry>>,
+        domain: &str,
+        schema: &TableSchema,
+    ) -> Result<(), RelStoreError> {
+        if objects.is_some_and(|m| m.contains_key(&schema.name)) {
+            return Err(RelStoreError::TableAlreadyExists { domain: domain.to_string(), name: schema.name.clone() });
+        }
+        self.check_object_count(objects.map_or(0, |m| m.len()))?;
+        for (i, ix) in schema.indexes.iter().enumerate() {
+            let taken = objects.is_some_and(|m| has_index(m, &ix.name));
+            if taken || schema.indexes[..i].iter().any(|other| other.name == ix.name) {
+                return Err(RelStoreError::IndexAlreadyExists { domain: domain.to_string(), name: ix.name.clone() });
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds a table of a backup to `objects`, the tables and views the backup
+    /// has of `domain` before it. Fails as [`Self::restore_table`] fails in a
+    /// domain that holds just these; writes nothing.
+    pub(crate) fn add_restored_table(
+        &self,
+        objects: &mut HashMap<String, CatalogEntry>,
+        domain: &str,
+        input: &TableInput,
+        indexes: &[IndexInput],
+    ) -> Result<(), RelStoreError> {
+        let schema = self.check_restored_table(input, indexes)?;
+        self.check_restored_table_fits(Some(objects), domain, &schema)?;
+        objects.insert(schema.name.clone(), CatalogEntry::Table(schema));
+        Ok(())
+    }
+
+    /// [`Self::add_restored_table`] for a view, without its text.
+    pub(crate) fn add_restored_view(
+        &self,
+        objects: &mut HashMap<String, CatalogEntry>,
+        domain: &str,
+        name: &str,
+    ) -> Result<(), RelStoreError> {
+        let name = normalize_identifier(name)?;
+        self.check_view_fits(objects, domain, &name)?;
+        let view = ViewSchema { name: name.clone(), sql: String::new(), created_at: now_secs() };
+        objects.insert(name, CatalogEntry::View(view));
+        Ok(())
+    }
+
+    fn check_view_fits(
+        &self,
+        objects: &HashMap<String, CatalogEntry>,
+        domain: &str,
+        name: &str,
+    ) -> Result<(), RelStoreError> {
+        if objects.contains_key(name) {
+            return Err(RelStoreError::ObjectAlreadyExists { domain: domain.to_string(), name: name.to_string() });
+        }
+        self.check_object_count(objects.len())
     }
 
     /// The catalog objects stored under `prefix` as of `snapshot`, read from
@@ -718,18 +794,7 @@ impl RelCatalog {
         let current = self.entries.read().get(&prefix).cloned().unwrap_or_default();
         validate(&current)?;
 
-        if current.contains_key(&name) {
-            return Err(RelStoreError::ObjectAlreadyExists {
-                domain: dom.name.clone(),
-                name,
-            });
-        }
-        if current.len() >= self.limits.max_tables_per_domain {
-            return Err(RelStoreError::LimitExceeded {
-                which: "max_tables_per_domain".to_string(),
-                max: self.limits.max_tables_per_domain,
-            });
-        }
+        self.check_view_fits(&current, &dom.name, &name)?;
 
         let view = ViewSchema {
             name: name.clone(),
@@ -770,7 +835,7 @@ impl RelCatalog {
     /// The id of the table [`Self::writable_table`] returns.
     pub(super) fn writable_table_id(&self, dom: &RelDomain, name: &str) -> Result<u32, RelStoreError> {
         let cache = self.entries.read();
-        Ok(find_writable(cache.get(&dom.system_prefix), dom, name)?.table_id)
+        Ok(find_writable(cache.get(&dom.system_prefix), &dom.name, name)?.table_id)
     }
 
     /// The table row statements on `name` write to and the targets of its link
@@ -782,7 +847,7 @@ impl RelCatalog {
     ) -> Result<(TableSchema, LinkTargets), RelStoreError> {
         let cache = self.entries.read();
         let objects = cache.get(&dom.system_prefix);
-        let table = find_writable(objects, dom, name)?;
+        let table = find_writable(objects, &dom.name, name)?;
         let target_id = |column: &ColumnDef| match objects?.get(&column.link_target()?.to_ascii_lowercase())? {
             CatalogEntry::Table(target) => Some((column.col_id, target.table_id)),
             CatalogEntry::View(_) => None,
@@ -1194,12 +1259,7 @@ impl RelCatalog {
     /// (index names share one domain-wide namespace, addressed by `DROP
     /// INDEX name` alone — no table qualifier).
     fn index_name_taken(&self, prefix: &[u8], name: &str) -> bool {
-        self.entries.read().get(prefix).is_some_and(|m| {
-            m.values().any(|e| match e {
-                CatalogEntry::Table(t) => t.indexes.iter().any(|ix| ix.name == name),
-                CatalogEntry::View(_) => false,
-            })
-        })
+        self.entries.read().get(prefix).is_some_and(|m| has_index(m, name))
     }
 
     /// Finds the table owning a domain-wide-unique index name.
@@ -1653,18 +1713,25 @@ impl RelCatalog {
     }
 }
 
-/// Looks `name` up (case-insensitively) among the objects of `dom` as the
+fn has_index(objects: &HashMap<String, CatalogEntry>, name: &str) -> bool {
+    objects.values().any(|e| match e {
+        CatalogEntry::Table(t) => t.indexes.iter().any(|ix| ix.name == name),
+        CatalogEntry::View(_) => false,
+    })
+}
+
+/// Looks `name` up (case-insensitively) among the objects of `domain` as the
 /// target of a row statement.
-fn find_writable<'a>(
+pub(crate) fn find_writable<'a>(
     objects: Option<&'a HashMap<String, CatalogEntry>>,
-    dom: &RelDomain,
+    domain: &str,
     name: &str,
 ) -> Result<&'a TableSchema, RelStoreError> {
     let key = name.to_ascii_lowercase();
     match objects.and_then(|m| m.get(&key)) {
         Some(CatalogEntry::Table(t)) => Ok(t),
         Some(CatalogEntry::View(_)) => Err(RelStoreError::NotWritable { name: name.to_string() }),
-        None => Err(RelStoreError::TableNotFound { domain: dom.name.clone(), name: key }),
+        None => Err(RelStoreError::TableNotFound { domain: domain.to_string(), name: key }),
     }
 }
 
@@ -2827,6 +2894,60 @@ mod tests {
 
             c.drop_object(&d, "default", "v").await.unwrap();
             c.restore_table(&d, "default", one("b"), vec![]).await.unwrap();
+        })
+    }
+
+    // Restored tables take their ids from the counter of the domain, one per
+    // table and index, and leave it behind them.
+    #[test]
+    fn restore_precheck_restored_tables_get_ids_of_their_own() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            let ids = |schema: &TableSchema| -> Vec<u32> {
+                std::iter::once(schema.table_id).chain(schema.indexes.iter().map(|ix| ix.index_id)).collect()
+            };
+            let columns = || vec![pk_int("id"), col("a"), col("b")];
+            let first = vec![index("first_a", "a"), index("first_b", "b")];
+            let first = c.restore_table(&d, "default", table("first", columns()), first).await.unwrap();
+            assert_eq!(ids(&first), [1, 2, 3]);
+            let second = c.restore_table(&d, "default", table("second", columns()), vec![index("second_a", "A")]).await;
+            assert_eq!(ids(&second.unwrap()), [4, 5]);
+            assert_eq!(ids(&schema_of(&c, &d, "default", "second")), [4, 5]);
+            assert_eq!(c.allocated_id_high_watermark(&d.require_active("default").unwrap()), 5);
+            let third = c.create_table(&d, "default", table("third", vec![pk_int("id")])).await.unwrap();
+            assert_eq!(ids(&third), [6]);
+        })
+    }
+
+    // The checks ahead of a restore and the restore itself refuse a table for
+    // the same reason.
+    #[test]
+    fn restore_precheck_refuses_a_table_for_the_reason_the_restore_does() {
+        crate::core::engine_runtime::block_on(async {
+            let (_e, d, c, _dir) = make_catalog().await;
+            let columns = || vec![pk_int("id"), col("a")];
+            let mut objects = HashMap::new();
+            let taken = (table("taken", columns()), vec![index("ix", "a")]);
+            c.add_restored_table(&mut objects, "default", &taken.0, &taken.1).unwrap();
+            c.restore_table(&d, "default", taken.0, taken.1).await.unwrap();
+            let refused = [
+                (table("Taken", columns()), vec![], "table 'taken' already exists in domain 'default'"),
+                (table("t", columns()), vec![index("IX", "a")], "index 'ix' already exists in domain 'default'"),
+                (
+                    table("t", columns()),
+                    vec![index("two", "a"), index("two", "id")],
+                    "index 'two' already exists in domain 'default'",
+                ),
+                (table("t", columns()), vec![index("i", "gone")], "column 'gone' not found on table 't'"),
+                (table("t", vec![col("a")]), vec![], "invalid schema: table 't' must have exactly one primary key (has 0)"),
+            ];
+            for (input, indexes, reason) in refused {
+                let checked = c.add_restored_table(&mut objects, "default", &input, &indexes).unwrap_err();
+                assert_eq!(checked.to_string(), reason);
+                let restored = c.restore_table(&d, "default", input, indexes).await.unwrap_err();
+                assert_eq!(restored.to_string(), reason);
+            }
+            assert_eq!(objects.len(), 1);
         })
     }
 

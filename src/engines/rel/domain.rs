@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 const SYS_REL_DOMAIN_PREFIX: &[u8] = b"__sys:rel_domain:";
+/// Length of every [`RelDomain::system_prefix`].
+pub(super) const SYSTEM_PREFIX_LEN: usize = 16;
 #[cfg(test)]
 pub(crate) const DEFAULT_DOMAIN: &str = "default";
 
@@ -48,7 +50,7 @@ impl RelDomain {
     fn new(name: &str) -> Self {
         Self {
             name: name.to_string(),
-            system_prefix: format!("{:016x}", fnv64(name.as_bytes())).into_bytes(),
+            system_prefix: format!("{:0SYSTEM_PREFIX_LEN$x}", fnv64(name.as_bytes())).into_bytes(),
             created_at: now_secs(),
             state: RelDomainState::Active,
         }

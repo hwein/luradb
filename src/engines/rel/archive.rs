@@ -42,6 +42,18 @@ impl RowScan<'_> {
     }
 }
 
+/// Refuses an AUTOINCREMENT high-water mark for a table without such a column
+/// and one no integer key can reach.
+pub(crate) fn check_autoincrement_state(schema: &TableSchema, hw: u64) -> Result<(), RelStoreError> {
+    if !schema.columns.iter().any(|c| c.autoincrement) {
+        return Err(RelStoreError::InvalidSchema(format!("table '{}' has no AUTOINCREMENT column", schema.name)));
+    }
+    if hw > i64::MAX as u64 {
+        return Err(RelStoreError::InvalidSchema(format!("AUTOINCREMENT state {hw} exceeds {}", i64::MAX)));
+    }
+    Ok(())
+}
+
 impl RelEngine {
     fn system_prefix_of(&self, domain: &str) -> Result<Vec<u8>, RelStoreError> {
         self.domains
@@ -100,21 +112,7 @@ impl RelEngine {
     ) -> Result<u64, RelStoreError> {
         let table = self.lock_table(domain, table).await?;
         let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
-        let mut plans = Vec::with_capacity(rows.len());
-        for row in &rows {
-            if let Some(unknown) = row.keys().find(|name| !schema.columns.iter().any(|c| &c.name == *name)) {
-                return Err(RelStoreError::ColumnNotFound { table: schema.name.clone(), name: unknown.clone() });
-            }
-            let mut values = HashMap::with_capacity(schema.columns.len());
-            for c in &schema.columns {
-                let value = match row.get(&c.name) {
-                    Some(v) => coerce_json(c.col_type, v, &c.name)?,
-                    None => ScalarValue::Null,
-                };
-                values.insert(c.col_id, value);
-            }
-            plans.push(RowPlan::new(values));
-        }
+        let plans = rows.iter().map(|row| self.restored_row(schema, row)).collect::<Result<Vec<_>, _>>()?;
 
         let snapshot = self.engine.snapshot().await;
         let mut ops: Vec<BatchOp> = Vec::new();
@@ -144,19 +142,37 @@ impl RelEngine {
         Ok(plans.len() as u64)
     }
 
+    /// Fails as [`Self::restore_rows`] fails for `row` whatever the table
+    /// holds; `schema` may carry any ids.
+    pub(crate) fn check_restored_row(&self, schema: &TableSchema, row: &Map<String, Value>) -> Result<(), RelStoreError> {
+        self.restored_row(schema, row).map(drop)
+    }
+
+    /// A row of a backup, checked on its own.
+    fn restored_row(&self, schema: &TableSchema, row: &Map<String, Value>) -> Result<RowPlan, RelStoreError> {
+        if let Some(unknown) = row.keys().find(|name| !schema.columns.iter().any(|c| &c.name == *name)) {
+            return Err(RelStoreError::ColumnNotFound { table: schema.name.clone(), name: unknown.clone() });
+        }
+        let mut values = HashMap::with_capacity(schema.columns.len());
+        for c in &schema.columns {
+            let value = match row.get(&c.name) {
+                Some(v) => coerce_json(c.col_type, v, &c.name)?,
+                None => ScalarValue::Null,
+            };
+            values.insert(c.col_id, value);
+        }
+        self.check_row_alone(schema, &values)?;
+        Ok(RowPlan::new(values))
+    }
+
     /// Raises the AUTOINCREMENT high-water mark of `table` to `hw`, and at
     /// least to its largest positive primary key, so a later insert never
-    /// hands out a key a row already has. Never lowers it. Refuses a table
-    /// without AUTOINCREMENT and an `hw` no integer key can reach.
+    /// hands out a key a row already has. Never lowers it. Refuses what
+    /// [`check_autoincrement_state`] refuses.
     pub(crate) async fn raise_autoincrement(&self, domain: &str, table: &str, hw: u64) -> Result<(), RelStoreError> {
         let table = self.lock_table(domain, table).await?;
         let (schema, prefix) = (&table.schema, &table.dom.system_prefix);
-        if !schema.columns.iter().any(|c| c.autoincrement) {
-            return Err(RelStoreError::InvalidSchema(format!("table '{}' has no AUTOINCREMENT column", schema.name)));
-        }
-        if hw > i64::MAX as u64 {
-            return Err(RelStoreError::InvalidSchema(format!("AUTOINCREMENT state {hw} exceeds {}", i64::MAX)));
-        }
+        check_autoincrement_state(schema, hw)?;
         let pk = schema.columns.iter().find(|c| c.primary_key).expect("table has a PK");
         let snapshot = self.engine.snapshot().await;
         let snap = snapshot.snapshot();

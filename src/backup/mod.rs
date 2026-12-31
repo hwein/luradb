@@ -3,15 +3,19 @@
 //! `BackupManager` owns the global backup/restore job slot, ID assignment,
 //! the on-disk backup listing, retention, and the in-RAM restore-status
 //! registry. The actual NDJSON export/import pipelines live in `writer`/
-//! `restore`; the cron subset and minute-tick scheduler live in `cron`/
-//! `scheduler`. HTTP handlers live in `crate::api::backup`.
+//! `restore`, what a restore changed in `journal`; the cron subset and
+//! minute-tick scheduler live in `cron`/`scheduler`. HTTP handlers live in
+//! `crate::api::backup`.
 
 pub mod cron;
+mod journal;
 #[cfg(test)]
 mod rel_tests;
 pub mod restore;
 pub mod scheduler;
 pub mod writer;
+
+pub use journal::log_interrupted_restores;
 
 use crate::config::BackupConfig;
 use crate::control::ControlPlane;
@@ -296,27 +300,49 @@ pub struct BackupManager {
     /// [`restore::RestoreParams::apply_parked`] of the restores started here.
     #[cfg(test)]
     apply_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
+    /// Likewise, [`restore::RestoreParams::prepare_parked`].
+    #[cfg(test)]
+    prepare_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
+    /// Likewise, [`restore::RestoreParams::step_parked`].
+    #[cfg(test)]
+    step_parked: Option<Arc<crate::engines::lsm::engine::TestHook>>,
 }
 
 impl BackupManager {
-    /// Creates the manager, ensures `config.dir` exists, and drops `.part`
-    /// leftovers from a previous process.
+    /// Creates the manager, ensures `config.dir` exists, drops `.part`
+    /// leftovers from a previous process, and reports the restores it left
+    /// unfinished as failed.
     pub fn new(config: &BackupConfig, control: Arc<ControlPlane>) -> anyhow::Result<Arc<Self>> {
         let dir = PathBuf::from(&config.dir);
         std::fs::create_dir_all(&dir)?;
         sweep_scratch_files(&dir);
+        let restores = take_interrupted_restores(&dir);
         Ok(Arc::new(Self {
             dir,
             scan_batch_size: SCAN_BATCH_SIZE,
             scan_pause_ms: SCAN_PAUSE_MS,
             control,
             slot: parking_lot::Mutex::new(None),
-            restores: parking_lot::RwLock::new(HashMap::new()),
+            restores: parking_lot::RwLock::new(restores),
             upload_lock: parking_lot::Mutex::new(()),
             metrics: BackupMetrics::default(),
             #[cfg(test)]
             apply_parked: None,
+            #[cfg(test)]
+            prepare_parked: None,
+            #[cfg(test)]
+            step_parked: None,
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prepare_parked(&mut self, hook: Arc<crate::engines::lsm::engine::TestHook>) {
+        self.prepare_parked = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_step_parked(&mut self, hook: Arc<crate::engines::lsm::engine::TestHook>) {
+        self.step_parked = Some(hook);
     }
 
     #[cfg(test)]
@@ -491,6 +517,7 @@ impl BackupManager {
         let job_backup_id = backup_id.to_string();
         let handle = compio::runtime::spawn(async move {
             let _guard = SlotGuard(Arc::clone(&manager));
+            let journal = manager.dir.join(format!("{job_restore_id}.restore"));
             let params = restore::RestoreParams {
                 dir: &manager.dir,
                 backup_id: &job_backup_id,
@@ -500,12 +527,22 @@ impl BackupManager {
                 control: &manager.control,
                 scan_batch_size: manager.scan_batch_size,
                 scan_pause_ms: manager.scan_pause_ms,
+                journal: Some(journal.clone()),
+                #[cfg(test)]
+                prepare_parked: manager.prepare_parked.clone(),
+                #[cfg(test)]
+                step_parked: manager.step_parked.clone(),
                 #[cfg(test)]
                 apply_parked: manager.apply_parked.clone(),
                 #[cfg(test)]
                 refill_parked: None,
             };
             let result = restore::run_restore(params).await;
+            // Before the end shows: a crash in between leaves no journal of a
+            // finished restore.
+            if let Err(e) = journal::remove(&journal).await {
+                tracing::warn!("[Restore] cannot remove restore journal '{}': {e}", journal.display());
+            }
             let mut restores = manager.restores.write();
             if let Some(status) = restores.get_mut(&job_restore_id) {
                 status.finished_at = Some(now_secs());
@@ -521,9 +558,14 @@ impl BackupManager {
                         );
                     }
                     Err(e) => {
-                        status.errors.push(("_restore_".to_string(), e.to_string()));
+                        let reason = e.to_string();
+                        let (cause, errors) = match e.downcast::<journal::RestoreFailed>() {
+                            Ok(failed) => (failed.cause, failure_entries(&reason, failed.affected, failed.next)),
+                            Err(e) => (e, vec![("_restore_".to_string(), reason)]),
+                        };
+                        status.errors = errors;
                         status.state = RestoreState::Failed;
-                        tracing::warn!("[Restore] job '{job_restore_id}' failed: {e:#}");
+                        tracing::warn!("[Restore] job '{job_restore_id}' failed: {cause:#}");
                     }
                 }
             }
@@ -707,6 +749,46 @@ fn sweep_scratch_files(dir: &Path) {
             Err(e) => tracing::warn!("[Backup] cannot remove leftover scratch file '{name}': {e}"),
         }
     }
+}
+
+/// The `errors` of a restore that may have changed domains.
+fn failure_entries(reason: &str, affected: Vec<String>, next: String) -> Vec<(String, String)> {
+    let entry = |key: &str, text: String| (key.to_string(), text);
+    let mut errors = vec![entry("_restore_", reason.to_string())];
+    errors.extend(affected.into_iter().map(|text| entry("_affected_", text)));
+    errors.push(entry("_next_", next));
+    errors
+}
+
+/// The restores whose journals lie in `dir`, as failed ones by id, each
+/// logged and its journal removed. Changes no domain, and no error stops the
+/// start.
+fn take_interrupted_restores(dir: &Path) -> HashMap<String, RestoreStatus> {
+    let (interrupted, messages) = journal::read_interrupted_restores(dir);
+    for message in messages {
+        tracing::warn!("{message}");
+    }
+    let mut statuses = HashMap::new();
+    for restore in interrupted {
+        if let Err(e) = restore.forget() {
+            tracing::warn!("[Restore] cannot remove restore journal '{}.restore': {e}", restore.header.restore_id);
+        }
+        let reason = "the server stopped while this restore was running or just after it ended; the domains below may \
+                      be affected";
+        let status = RestoreStatus {
+            restore_id: restore.header.restore_id.clone(),
+            backup_id: restore.header.backup_id.clone(),
+            state: RestoreState::Failed,
+            imported: 0,
+            skipped: 0,
+            failed: 0,
+            errors: failure_entries(reason, restore.affected(), restore.next()),
+            started_at: restore.header.started_at,
+            finished_at: Some(now_secs()),
+        };
+        statuses.insert(status.restore_id.clone(), status);
+    }
+    statuses
 }
 
 /// Drops the oldest **finished** statuses until one more entry fits under

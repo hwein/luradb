@@ -230,6 +230,8 @@ domain (`domain:<name>`) or one engine of one domain (`kv:<name>`,
 `replace` it empties and refills exactly the engines the archive holds and
 keeps the domain and its permissions.
 
+Back up the current state before a restore with replace, and do not write to its target domains while it runs: a restore checks the whole archive before its first write, but one that fails after it (a full disk, an I/O error, a crash) leaves the domains it emptied empty or partly restored; the job lists them, and restoring the same archive again with replace completes it.
+
 KVREF and JSONREF columns point to keys and documents of the same domain.
 After a restore they resolve when those keys and documents were restored too
 or already exist; otherwise they count as missing and keep their stored value.

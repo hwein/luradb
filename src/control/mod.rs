@@ -811,6 +811,19 @@ impl ControlPlane {
         }
     }
 
+    /// Fails when the internal prefix of `name` belongs to another domain in
+    /// any state, to the configured default domain, which the next start
+    /// creates if it is missing, or to one of `planned`.
+    pub(crate) fn check_prefix(&self, name: &str, planned: &[&str]) -> Result<(), DomainError> {
+        let directory = self.directory();
+        let taken = directory.domains().map(|entry| entry.name.as_str());
+        let taken = taken.chain([self.rules.default_domain.as_str()]).chain(planned.iter().copied());
+        match domains::sharing_prefix(taken, name) {
+            Some(other) => Err(DomainError::Collides { name: name.to_string(), other: other.to_string() }),
+            None => Ok(()),
+        }
+    }
+
     /// Creates a domain in every enabled engine.
     pub async fn create_domain(
         &self,
@@ -954,20 +967,13 @@ impl Worker {
         Ok(())
     }
 
-    /// Fails when a domain in any state has `name` or its internal prefix, or
-    /// the configured default domain, which the next start creates if it is
-    /// missing, has that prefix.
+    /// Fails when a domain in any state has `name`, or when
+    /// [`ControlPlane::check_prefix`] refuses it.
     fn check_free(&self, name: &str) -> Result<(), DomainError> {
-        let directory = self.control.directory();
-        match directory.get(name) {
-            Some(entry) if entry.state == Lifecycle::Deleting => return Err(DomainError::Deleting(name.to_string())),
-            Some(_) => return Err(DomainError::Exists(name.to_string())),
-            None => {}
-        }
-        let taken = directory.domains().map(|entry| entry.name.as_str());
-        match domains::sharing_prefix(taken.chain([self.control.rules.default_domain.as_str()]), name) {
-            Some(other) => Err(DomainError::Collides { name: name.to_string(), other: other.to_string() }),
-            None => Ok(()),
+        match self.control.directory().get(name) {
+            Some(entry) if entry.state == Lifecycle::Deleting => Err(DomainError::Deleting(name.to_string())),
+            Some(_) => Err(DomainError::Exists(name.to_string())),
+            None => self.control.check_prefix(name, &[]),
         }
     }
 

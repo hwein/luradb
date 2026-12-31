@@ -2679,6 +2679,54 @@ mod tests {
         });
     }
 
+    // A start with backups reports the journal of an interrupted restore as a
+    // failed job and changes no domain; one without leaves it in place, and
+    // one that cannot be read stops no start.
+    #[test]
+    fn restore_abort_a_real_start_reports_an_interrupted_restore() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |backup: bool| {
+            let mut cfg = test_config(dir.path());
+            cfg.backup.enabled = backup;
+            cfg
+        };
+        let backups = dir.path().join("backups");
+        let journal = backups.join("rs_x.restore");
+        let interrupt = || {
+            let header = json!({ "restore_id": "rs_x", "backup_id": "bk_a", "into_domain": null, "started_at": 7 });
+            std::fs::write(&journal, format!("{header}\n{{\"create\":\"y\"}}\n")).unwrap();
+        };
+        serve_on(config(true), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &with_body("POST", "/store-api/domains", r#"{"name": "y"}"#)).await.0, 201);
+        });
+
+        interrupt();
+        serve_on(config(true), dir.path(), |addr| async move {
+            let (status, body) = request(addr, &get("/store-api/restores/rs_x")).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let restore: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(restore["state"], json!("failed"));
+            let y = "domain 'y': may have been created by the restore and may hold only part of the archive; it was \
+                     not deleted";
+            assert_eq!(restore["errors"][1], json!({ "key": "_affected_", "error": y }));
+            assert_eq!(request(addr, &get("/store-api/domains/y")).await.0, 200);
+        });
+        assert!(!journal.exists());
+
+        interrupt();
+        serve_on(config(false), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &get("/store-api/restores/rs_x")).await.0, 503);
+        });
+        assert!(journal.exists());
+
+        std::fs::create_dir(backups.join("rs_bad.restore")).unwrap();
+        serve_on(config(true), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &get("/health")).await.0, 200);
+            assert_eq!(request(addr, &get("/store-api/restores/rs_bad")).await.0, 404);
+        });
+        assert!(backups.join("rs_bad.restore").is_dir());
+    }
+
     // With `domains.max_name_length = 80`, a name of 80 characters works in
     // every engine and takes permissions on each engine and on the whole
     // domain; one of 81 does not, and user names stay at 50 at most.

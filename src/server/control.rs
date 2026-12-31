@@ -665,6 +665,7 @@ fn init_backup(
 ) -> anyhow::Result<Option<Arc<backup::BackupManager>>> {
     if !cfg.backup.enabled {
         tracing::info!("Backup disabled by config.");
+        backup::log_interrupted_restores(&cfg.backup.dir);
         return Ok(None);
     }
     // Anyone who reaches the port can then pull full data exports.

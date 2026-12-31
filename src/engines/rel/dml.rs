@@ -9,7 +9,7 @@
 use super::ast::{Assignment, CompareOp, Delete, Expr, Insert, Literal, Operand, Select, Statement, Update};
 use super::catalog::{ColumnDef, DefaultValue, LinkTargets, TableSchema};
 use super::cross_engine::{JsonResolution, KvResolution, LinkAuth};
-use super::domain::RelDomain;
+use super::domain::{RelDomain, SYSTEM_PREFIX_LEN};
 use super::error::RelStoreError;
 use super::eval::{eval, Bool3, Pred, PredOperand};
 use super::keys;
@@ -295,13 +295,7 @@ impl RelEngine {
             return Err(RelStoreError::DuplicateKey { table: schema.name.clone() });
         }
 
-        let row_bytes = encode_row(schema, &row.values);
-        if row_bytes.len() > self.max_row_size {
-            return Err(RelStoreError::RowTooLarge {
-                size: row_bytes.len(),
-                max: self.max_row_size,
-            });
-        }
+        let row_bytes = self.encode_guarded(schema, &row.values)?;
 
         let unique = self.check_row_unique(schema, &row.values, prefix, &pk_enc, seen_unique).await?;
         if checks == InsertChecks::All {
@@ -366,13 +360,7 @@ impl RelEngine {
             self.validate_not_null_and_text(schema, &new)?;
             let pk_enc = pk_enc_of(schema, &new)?;
 
-            let row_bytes = encode_row(schema, &new);
-            if row_bytes.len() > self.max_row_size {
-                return Err(RelStoreError::RowTooLarge {
-                    size: row_bytes.len(),
-                    max: self.max_row_size,
-                });
-            }
+            let row_bytes = self.encode_guarded(schema, &new)?;
             let row_key = keys::row_key(prefix, schema.table_id, &pk_enc);
             self.guard_key_len(&row_key)?;
 
@@ -765,6 +753,31 @@ impl RelEngine {
             return Err(RelStoreError::KeyTooLong { len: key.len(), max: self.max_key_length });
         }
         Ok(())
+    }
+
+    /// The encoded row, unless it is over the row size limit.
+    fn encode_guarded(&self, schema: &TableSchema, values: &HashMap<u16, ScalarValue>) -> Result<Vec<u8>, RelStoreError> {
+        let bytes = encode_row(schema, values);
+        if bytes.len() > self.max_row_size {
+            return Err(RelStoreError::RowTooLarge { size: bytes.len(), max: self.max_row_size });
+        }
+        Ok(bytes)
+    }
+
+    /// The checks of [`Self::stage_insert_row`] that need the row alone,
+    /// without domain or stored data: the keys have the same length in every
+    /// domain and under every id.
+    pub(super) fn check_row_alone(
+        &self,
+        schema: &TableSchema,
+        values: &HashMap<u16, ScalarValue>,
+    ) -> Result<(), RelStoreError> {
+        self.validate_not_null_and_text(schema, values)?;
+        let pk_enc = pk_enc_of(schema, values)?;
+        let prefix = [0; SYSTEM_PREFIX_LEN];
+        self.guard_key_len(&keys::row_key(&prefix, schema.table_id, &pk_enc))?;
+        self.encode_guarded(schema, values)?;
+        row_index_keys(schema, values, &prefix, &pk_enc).iter().try_for_each(|key| self.guard_key_len(key))
     }
 
     /// Commits a DML `WriteBatch` under the engine-global write guard, first
@@ -1732,6 +1745,53 @@ mod tests {
             let huge = "y".repeat(300); // ROW key > max_key_length (256)
             assert!(matches!(err(&rel3, &format!("INSERT INTO t VALUES ('{huge}')"), &[]).await, RelStoreError::KeyTooLong { .. }));
         })
+    }
+
+    // A backup row is refused ahead of the restore exactly where an INSERT
+    // refuses it: by the length of its keys and by its size.
+    #[test]
+    fn restore_precheck_row_limits_are_those_of_an_insert() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let rel = boot(RelStoreConfig { max_row_size: 400, ..config_in(dir.path()) }).await;
+            ok(&rel, "CREATE TABLE t (k TEXT PRIMARY KEY, i TEXT, s TEXT)").await;
+            ok(&rel, "CREATE INDEX t_i ON t (i)").await;
+            let (_, schema) = table_of(&rel, "t");
+            for (column, limit, lengths) in [("k", "key", 200..300), ("i", "key", 200..300), ("s", "row", 300..400)] {
+                let (mut taken, mut refused) = (0, 0);
+                for len in lengths {
+                    let mut row = json!({"k": format!("{column}{len}"), "i": "", "s": ""});
+                    row[column] = json!("x".repeat(len));
+                    let values = [row["k"].clone(), row["i"].clone(), row["s"].clone()];
+                    let inserted = rel.execute("default", "INSERT INTO t VALUES (?, ?, ?)", &values).await;
+                    let checked = rel.check_restored_row(&schema, row.as_object().unwrap());
+                    match (inserted, checked) {
+                        (Ok(_), Ok(())) => taken += 1,
+                        (Err(inserted), Err(checked)) => {
+                            let matches = match limit {
+                                "key" => matches!(checked, RelStoreError::KeyTooLong { .. }),
+                                _ => matches!(checked, RelStoreError::RowTooLarge { .. }),
+                            };
+                            assert!(matches, "{column}, {len}: {checked}");
+                            assert_eq!(checked.to_string(), inserted.to_string());
+                            refused += 1;
+                        }
+                        (inserted, checked) => panic!("{column}, {len}: {inserted:?}, {checked:?}"),
+                    }
+                }
+                assert!(taken > 0 && refused > 0, "{column}: {taken} taken, {refused} refused");
+            }
+            ok(&rel, "DELETE FROM t").await;
+            let at_the_limit = json!({"k": "a", "s": "x".repeat(400 - row_len(&schema, "a", ""))});
+            assert_eq!(rel.restore_rows("default", "t", vec![at_the_limit.as_object().unwrap().clone()]).await.unwrap(), 1);
+        })
+    }
+
+    /// The encoded length of a row of the table with the text columns `k`,
+    /// `i` and `s`, `i` being NULL.
+    fn row_len(schema: &TableSchema, k: &str, s: &str) -> usize {
+        let text = |s: &str| ScalarValue::Text(s.to_string());
+        encode_row(schema, &values_by_col_id(schema, &[text(k), ScalarValue::Null, text(s)])).len()
     }
 
     // A row whose key for the second index is too long leaves no batch

@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.31.0",
+    "version": "0.32.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -780,7 +780,7 @@
         "tags": [
           "Backup"
         ],
-        "summary": "Starts a restore job from an existing backup archive. The single-domain\nremap and format-version checks happen synchronously here; a domain\nalready existing (`fail_if_exists`) only surfaces asynchronously via\n`GET /restores/{id}`.\nA restore applies checks of a direct write to the archive. A table beyond\nthe column, index or table limits or with a primary key or AUTOINCREMENT\ncolumn that CREATE TABLE rejects, or an AUTOINCREMENT state out of range,\nfails the job. A value over lsm.max_value_size, a user with an invalid\nname, a permission of an unknown user and a permission on an invalid\ndomain name are counted in failed and listed in errors.\nA restore reads the archive through the file it verified: once the job\nhas opened it, replacing or deleting the file has no effect, and reading\ncontent that differs from the verified archive fails the job.",
+        "summary": "Starts a restore job from an existing backup archive. The single-domain\nremap and format-version checks happen synchronously here; a domain\nalready existing (`fail_if_exists`) only surfaces asynchronously via\n`GET /restores/{id}`.\nA restore applies checks of a direct write to the archive. A table beyond\nthe column, index or table limits or with a primary key or AUTOINCREMENT\ncolumn that CREATE TABLE rejects, or an AUTOINCREMENT state out of range,\nfails the job. A value over lsm.max_value_size, a user with an invalid\nname, a permission of an unknown user and a permission on an invalid\ndomain name are counted in failed and listed in errors.\nA restore reads the archive through the file it verified: once the job\nhas opened it, replacing or deleting the file has no effect, and reading\ncontent that differs from the verified archive fails the job.\nA restore checks the whole archive before its first write; a refused\ntable, view, row or AUTOINCREMENT state, an invalid or taken domain name\nor refused writes fail the job and change no domain. If it fails after\nits first write, it deletes the domains it created, and errors lists each\ndomain it emptied or created under _affected_ and the next steps under\n_next_. After a crash, the next start lists the domains it may have changed.\nBack up the current state before a restore with mode replace, and do not\nwrite to its target domains while it runs.",
         "operationId": "restore_backup",
         "parameters": [
           {
@@ -5162,7 +5162,7 @@
         "tags": [
           "Backup"
         ],
-        "summary": "Live status of a restore job. Lives in RAM only — gone\nafter a restart; the outcome is also in the log.",
+        "summary": "Status of a restore job, kept in RAM until the next restart. A restore\nthat a crash or stop interrupted shows up after the restart as failed,\nlisting the domains it may have changed; the log names them as well.",
         "operationId": "get_restore_status",
         "parameters": [
           {

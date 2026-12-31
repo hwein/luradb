@@ -69,6 +69,8 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: a TIMESTAMP given as milliseconds outside the years 0000 to 9999 is rejected as a type mismatch, also when a restore reads it from an archive.
 - **BREAKING** API: a `?col=` filter on a REAL column with NaN, an infinity or a number beyond the REAL range is rejected as a type mismatch.
 - **BREAKING** API: CREATE VIEW rejects a condition with such a TIMESTAMP, and a stored view with one answers every query with a type mismatch until it is dropped and created again with a valid value.
+- **BREAKING** API: a restore checks the whole archive before its first write, and a refused table, view, row or AUTOINCREMENT state, an invalid or taken domain name or refused writes fail the job without changing any domain.
+- **BREAKING** API: a restore that fails after its first write deletes the domains it created and lists the domains it emptied or created under _affected_ and the next steps under _next_ in errors; after a crash, the next start reports the interrupted job as failed.
 
 ### Security
 

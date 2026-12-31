@@ -566,7 +566,7 @@ pub async fn upload_backup(
 
     let verified = async {
         let archive = restore::Archive::open(&scratch.path).await?;
-        restore::verify_and_scan(&archive).await
+        restore::verify_and_scan(&archive, None).await
     };
     let manifest = match verified.await {
         Ok(scan) => scan.manifest,
@@ -657,6 +657,14 @@ async fn stream_body_to_file(path: &std::path::Path, body: Body) -> Result<(), A
 /// A restore reads the archive through the file it verified: once the job
 /// has opened it, replacing or deleting the file has no effect, and reading
 /// content that differs from the verified archive fails the job.
+/// A restore checks the whole archive before its first write; a refused
+/// table, view, row or AUTOINCREMENT state, an invalid or taken domain name
+/// or refused writes fail the job and change no domain. If it fails after
+/// its first write, it deletes the domains it created, and errors lists each
+/// domain it emptied or created under _affected_ and the next steps under
+/// _next_. After a crash, the next start lists the domains it may have changed.
+/// Back up the current state before a restore with mode replace, and do not
+/// write to its target domains while it runs.
 pub async fn restore_backup(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -703,8 +711,9 @@ pub async fn restore_backup(
     ),
     tag = "Backup"
 )]
-/// Live status of a restore job. Lives in RAM only — gone
-/// after a restart; the outcome is also in the log.
+/// Status of a restore job, kept in RAM until the next restart. A restore
+/// that a crash or stop interrupted shows up after the restart as failed,
+/// listing the domains it may have changed; the log names them as well.
 pub async fn get_restore_status(
     State(state): State<AppState>,
     Path(id): Path<String>,

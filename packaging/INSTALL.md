@@ -181,6 +181,10 @@ The service stops with its own exit code in two cases:
 
 The unit allows three starts within five minutes, manual ones included; after that systemd refuses further starts until `sudo systemctl reset-failed luradb`.
 
+## Backup and restore
+
+Before a restore with mode replace, back up the current state (POST /store-api/backups), and pause backup schedules that cover the target domains or keep a copy of the archive. While the restore runs, clients should not write to its target domains: they see emptied or partly filled domains. A restore checks the whole archive before its first write; if it fails after that (a full disk, an I/O error), the domains it emptied stay empty or partly restored, and the domains it created are deleted together with their permissions. The restore job (GET /store-api/restores/{id}) names each affected domain under _affected_ in errors and the next steps under _next_: fix the cause, then restore the same archive again with mode replace (and the same into_domain). If an engine is switched off, a deleted domain stays in deletion until the server starts with that engine, and a restore onto that name fails at once. After a crash or a stop, the server deletes nothing on its own: the next start logs a warning and reports the interrupted job as failed under its id, naming the domains the restore may have emptied or created. A restore needs a writable backup directory.
+
 ## Update
 
 ```sh

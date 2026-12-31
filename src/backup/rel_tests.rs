@@ -2,9 +2,10 @@
 //! by `writer` from servers of one or more data shards, restored by
 //! `restore` into fresh servers and compared through SQL and the catalog.
 
+use super::journal::{next_steps, read_interrupted_restores, RestoreFailed};
 use super::restore::{run_restore, RestoreMode, RestoreOutcome, RestoreParams};
 use super::writer::{resolve_scope, run_backup, BackupParams};
-use super::{BackupError, BackupManager, BackupScope, RestoreState};
+use super::{log_interrupted_restores, BackupError, BackupManager, BackupScope, RestoreState, RestoreStatus};
 use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, RelStoreConfig};
 use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
 use crate::core::wal::WriteAheadLog;
@@ -181,6 +182,9 @@ impl Server {
             control: &self.control,
             scan_batch_size: 7,
             scan_pause_ms: 0,
+            journal: None,
+            prepare_parked: None,
+            step_parked: None,
             apply_parked: None,
             refill_parked: None,
         }
@@ -922,8 +926,7 @@ fn restore_checks_archive_with_a_refused_table_fails_the_job_naming_domain_and_t
         assert_eq!((status.imported, status.skipped, status.failed), (0, 0, 0));
         let reason = "relational domain 'f', table 't': invalid schema: primary key 'id' must be Integer or Text";
         assert_eq!(status.errors, [("_restore_".to_string(), reason.to_string())]);
-        assert!(dst.catalog("f").is_empty());
-        assert!(dst.control.directory().get("f").is_some());
+        assert!(dst.control.directory().get("f").is_none());
     })
 }
 
@@ -954,13 +957,12 @@ fn restore_checks_seq_out_of_range_or_without_autoincrement_fails_the_restore_an
             "relational domain 'f', table 't': invalid schema: AUTOINCREMENT state 9223372036854775808 exceeds \
              9223372036854775807"
         );
-        let insert = dst.sql("f", "INSERT INTO t (v) VALUES (7)", &[]).await;
-        assert_eq!(last_pk(insert), Some(ScalarValue::Integer(1)));
+        assert!(dst.control.directory().get("f").is_none());
 
         with_hw("bk_max", max);
-        let dst = server(1, false, true).await;
-        dst.restore(dir.path(), "bk_max", RestoreMode::FailIfExists, None).await.unwrap();
-        let again = dst.backup(dir.path(), "bk_again", BackupScope::RelDomain("f".to_string())).await;
+        let restored = server(1, false, true).await;
+        restored.restore(dir.path(), "bk_max", RestoreMode::FailIfExists, None).await.unwrap();
+        let again = restored.backup(dir.path(), "bk_again", BackupScope::RelDomain("f".to_string())).await;
         let seq = archive_lines(&again).into_iter().find(|line| line["t"] == "rel-seq").unwrap();
         assert_eq!((seq["table"].as_str(), seq["hw"].as_u64()), (Some("t"), Some(max)));
 
@@ -973,13 +975,28 @@ fn restore_checks_seq_out_of_range_or_without_autoincrement_fails_the_restore_an
             err.to_string(),
             "relational domain 'f', table 'u': invalid schema: table 'u' has no AUTOINCREMENT column"
         );
-        let u = match dst.rel("f").get_object("f", "u").unwrap() {
-            CatalogEntry::Table(u) => u,
-            other => panic!("expected a table, got {other:?}"),
+        assert!(dst.control.directory().get("f").is_none());
+
+        // The engine itself refuses both and keeps the state.
+        let states = async || {
+            let cut = restored.control.consistent_cut(Engine::Rel).await.unwrap();
+            let snapshot = cut.read_of(restored.control.shard_of("f"));
+            let mut states = Vec::new();
+            for table in ["t", "u"] {
+                let CatalogEntry::Table(table) = restored.rel("f").get_object("f", table).unwrap() else {
+                    panic!("{table} is no table")
+                };
+                states.push(restored.rel("f").autoincrement_hw_at("f", table.table_id, snapshot).await.unwrap());
+            }
+            states
         };
-        let cut = dst.control.consistent_cut(Engine::Rel).await.unwrap();
-        let snapshot = cut.read_of(dst.control.shard_of("f"));
-        assert_eq!(dst.rel("f").autoincrement_hw_at("f", u.table_id, snapshot).await.unwrap(), 0);
+        assert_eq!(states().await, [max, 0]);
+        let err = restored.rel("f").raise_autoincrement("f", "t", max + 1).await.unwrap_err();
+        let over = "invalid schema: AUTOINCREMENT state 9223372036854775808 exceeds 9223372036854775807";
+        assert_eq!(err.to_string(), over);
+        let err = restored.rel("f").raise_autoincrement("f", "u", 5).await.unwrap_err();
+        assert_eq!(err.to_string(), "invalid schema: table 'u' has no AUTOINCREMENT column");
+        assert_eq!(states().await, [max, 0]);
     })
 }
 
@@ -1003,7 +1020,10 @@ fn restore_changed_archive_reports_the_change_instead_of_a_table_error() {
         let size = std::fs::metadata(&path).unwrap().len();
 
         let dst = server(1, false, true).await;
-        let params = dst.params(dir.path(), "bk_src", RestoreMode::FailIfExists);
+        dst.create("f").await;
+        dst.sql("f", "CREATE TABLE old_t (id INTEGER PRIMARY KEY)", &[]).await;
+        let _purging = dst.purging();
+        let params = dst.params(dir.path(), "bk_src", RestoreMode::Replace);
         let err = restore_during(params, || reseal(&path, &changed)).await.unwrap_err();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         assert_eq!(err.to_string(), ARCHIVE_CHANGED);
@@ -1065,7 +1085,8 @@ fn restore_changed_archive_stops_at_every_kind_of_line_for_an_engine_it_lacks() 
         // The same for a key of a domain the archive has only relational data of.
         let mut body = edited_body(&rel_only, |_| {});
         body.push(json!({"t": "kv", "domain": "docs", "k": "6b", "v": "76", "expires_at": 0}).to_string());
-        let params = dst.params(dir.path(), "bk_rel", RestoreMode::FailIfExists);
+        dst.create("docs").await;
+        let params = dst.params(dir.path(), "bk_rel", RestoreMode::Replace);
         let err = restore_during(params, || reseal(&rel_only, &body)).await.unwrap_err();
         assert_eq!(err.to_string(), ARCHIVE_CHANGED);
         let store = dst.owners_kv("docs").store("docs").await.unwrap();
@@ -1224,7 +1245,7 @@ fn calendar_date_restore_default_with_an_invalid_day_fails_the_restore() {
         let reason = "relational domain 'f', table 't': type mismatch in TIMESTAMP value for ts: \
                       expected UTC ISO-8601 or millis, got unparseable";
         assert!(err.to_string().contains(reason), "{err}");
-        assert!(dst.rel("f").get_object("f", "t").is_err());
+        assert_eq!(dst.state("f"), None);
 
         with_default("bk_leap", "2024-02-29T00:00:00Z");
         let dst = server(1, false, true).await;
@@ -1262,6 +1283,969 @@ fn timestamp_range_restore_row_outside_the_range_fails_the_restore() {
         let reason = "type mismatch in TIMESTAMP value for ts: expected millis from -62167219200000 to \
                       253402300799999 (years 0000 to 9999), got 253402300800000";
         assert!(message.contains("'f'") && message.contains("'t'") && message.contains(reason), "{message}");
-        assert!(dst.rows("f", "SELECT id FROM t").await.is_empty());
+        assert_eq!(dst.state("f"), None);
+    })
+}
+
+impl Server {
+    async fn put(&self, domain: &str, key: &str, value: &str) {
+        self.owners_kv(domain).store(domain).await.unwrap().put(key.as_bytes(), value.as_bytes()).await.unwrap();
+    }
+
+    /// The value of `key` in `domain`; `None` without one.
+    async fn value(&self, domain: &str, key: &str) -> Option<String> {
+        match self.owners_kv(domain).store(domain).await.unwrap().get(key.as_bytes()).await.unwrap() {
+            GetResult::Present(value) => Some(String::from_utf8(value).unwrap()),
+            _ => None,
+        }
+    }
+
+    fn state(&self, domain: &str) -> Option<Lifecycle> {
+        self.control.directory().get(domain).map(|entry| entry.state)
+    }
+}
+
+/// Domain `a` with key `k`, document `j` and table `t` holding `value`, the
+/// table once per id of `ids`.
+async fn domain_a(server: &Server, value: &str, ids: &[i64]) {
+    server.create("a").await;
+    server.put("a", "k", value).await;
+    server.json("a").put_document("a", "j", json!({"v": value})).await.unwrap();
+    server.sql("a", "CREATE TABLE t (id INTEGER PRIMARY KEY, f TEXT)", &[]).await;
+    for id in ids {
+        server.sql("a", "INSERT INTO t VALUES (?, ?)", &[json!(id), json!(value)]).await;
+    }
+}
+
+/// The archive `bk_src` of the domains `a`, `default` and `z`.
+async fn archived_a_and_z() -> (tempfile::TempDir, PathBuf) {
+    let src = server(1, true, true).await;
+    domain_a(&src, "new", &[1, 2]).await;
+    src.create("z").await;
+    for sql in [
+        "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, f TEXT NOT NULL)",
+        "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
+        "CREATE TABLE s (id INTEGER PRIMARY KEY, g TEXT)",
+        "CREATE INDEX s_g ON s (g)",
+        "CREATE VIEW v AS SELECT id FROM t",
+    ] {
+        src.sql("z", sql, &[]).await;
+    }
+    let out = tempfile::TempDir::new().unwrap();
+    let path = src.backup(out.path(), "bk_src", BackupScope::All).await;
+    (out, path)
+}
+
+/// A server whose domain `a` holds other data than the archive.
+async fn target_with_a() -> Server {
+    let dst = server(1, true, true).await;
+    domain_a(&dst, "old", &[1]).await;
+    dst
+}
+
+fn journals_in(dir: &Path) -> Vec<String> {
+    let names = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.ends_with(".restore")).collect()
+}
+
+/// Asserts that a restore into [`target_with_a`] left no trace.
+async fn assert_nothing_changed(dst: &Server, out: &Path) {
+    assert_eq!(dst.value("a", "k").await.as_deref(), Some("old"));
+    assert_eq!(dst.json("a").get_document("a", "j").await.unwrap().unwrap().content, json!({"v": "old"}));
+    let row = [ScalarValue::Integer(1), ScalarValue::Text("old".to_string())];
+    assert_eq!(dst.rows("a", "SELECT * FROM t").await, [row]);
+    assert_eq!(dst.state("z"), None);
+    assert_eq!(journals_in(out), Vec::<String>::new());
+}
+
+/// Rewrites the archive at `path` with its lines as `edit` leaves them.
+fn edit_archive(path: &Path, edit: impl FnOnce(&mut Vec<Value>)) {
+    let mut lines = archive_lines(path);
+    lines.retain(|line| line["t"] != "checksum");
+    edit(&mut lines);
+    reseal(path, &lines.iter().map(Value::to_string).collect::<Vec<_>>());
+}
+
+/// The last line of kind `t` of `domain` whose `field` is `name`.
+fn line_of<'a>(lines: &'a mut [Value], t: &str, domain: &str, field: &str, name: &str) -> &'a mut Value {
+    let found = lines.iter_mut().rfind(|line| line["t"] == t && line["domain"] == domain && line[field] == name);
+    found.unwrap_or_else(|| panic!("no {t} line of {name} in {domain}"))
+}
+
+/// Restores the edited archive with `replace` over other data, which must
+/// refuse it and leave everything as it was.
+async fn refused_unchanged(edit: impl FnOnce(&mut Vec<Value>)) -> anyhow::Error {
+    let (out, path) = archived_a_and_z().await;
+    edit_archive(&path, edit);
+    let dst = target_with_a().await;
+    let _purging = dst.purging();
+    let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+    assert_nothing_changed(&dst, out.path()).await;
+    err
+}
+
+#[test]
+fn restore_precheck_unknown_column_type_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let bogus = |lines: &mut Vec<Value>| {
+            let table = line_of(lines, "rel-table", "z", "name", "t");
+            assert_eq!(table["columns"][1]["name"], "f");
+            table["columns"][1]["type"] = json!("bogus");
+        };
+        let err = refused_unchanged(bogus).await;
+        assert_eq!(err.to_string(), "relational domain 'z', table 't': unknown type 'bogus' of column 'f'");
+
+        let (out, path) = archived_a_and_z().await;
+        edit_archive(&path, bogus);
+        let content = std::fs::read_to_string(&path).unwrap();
+        let (new, other) = (format!("\"v\":\"{}\"", hex::encode("new")), format!("\"v\":\"{}\"", hex::encode("nex")));
+        assert!(content.contains(&new));
+        std::fs::write(&path, content.replace(&new, &other)).unwrap();
+        let dst = target_with_a().await;
+        let _purging = dst.purging();
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+        assert_eq!(err.to_string(), "invalid_backup_file: checksum mismatch");
+        assert_nothing_changed(&dst, out.path()).await;
+    })
+}
+
+#[test]
+fn restore_precheck_refused_primary_key_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let err = refused_unchanged(|lines| {
+            let table = line_of(lines, "rel-table", "z", "name", "s");
+            assert_eq!(table["columns"][0]["name"], "id");
+            table["columns"][0]["type"] = json!("REAL");
+        })
+        .await;
+        let reason = "relational domain 'z', table 's': invalid schema: primary key 'id' must be Integer or Text";
+        assert_eq!(err.to_string(), reason);
+    })
+}
+
+#[test]
+fn restore_precheck_table_limit_is_checked_on_both_sides() {
+    crate::core::engine_runtime::block_on(async {
+        let with_copies = |count: usize| {
+            move |lines: &mut Vec<Value>| {
+                lines.retain(|line| {
+                    line["domain"] != "z" || !["rel-view", "rel-row", "rel-seq"].contains(&line["t"].as_str().unwrap())
+                });
+                let mut copy = line_of(lines, "rel-table", "z", "name", "s").clone();
+                copy["indexes"] = json!([]);
+                for i in 0..count {
+                    copy["name"] = json!(format!("s{i}"));
+                    lines.push(copy.clone());
+                }
+            }
+        };
+        let (out, path) = archived_a_and_z().await;
+        edit_archive(&path, with_copies(254));
+        let dst = target_with_a().await;
+        let _purging = dst.purging();
+        dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap();
+        assert_eq!(dst.catalog("z").len(), 256);
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("new"));
+
+        let err = refused_unchanged(with_copies(255)).await;
+        let reason = "relational domain 'z', table 's254': limit exceeded: max_tables_per_domain (max 256)";
+        assert_eq!(err.to_string(), reason);
+    })
+}
+
+#[test]
+fn restore_precheck_taken_object_or_index_name_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let err = refused_unchanged(|lines| line_of(lines, "rel-view", "z", "name", "v")["name"] = json!("t")).await;
+        assert_eq!(err.to_string(), "relational domain 'z', view 't': object 't' already exists in domain 'z'");
+
+        let err = refused_unchanged(|lines| {
+            let indexes = json!([{"name": "s_g", "column": "f", "unique": false}]);
+            line_of(lines, "rel-table", "z", "name", "t")["indexes"] = indexes;
+        })
+        .await;
+        assert_eq!(err.to_string(), "relational domain 'z', table 's': index 's_g' already exists in domain 'z'");
+    })
+}
+
+#[test]
+fn restore_precheck_row_without_a_not_null_value_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let err =
+            refused_unchanged(|lines| line_of(lines, "rel-row", "z", "table", "t")["row"]["f"] = Value::Null).await;
+        assert_eq!(err.to_string(), "relational domain 'z', table 't': column 'f' of table 't' must not be NULL");
+    })
+}
+
+#[test]
+fn restore_precheck_row_with_an_unknown_column_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let err = refused_unchanged(|lines| line_of(lines, "rel-row", "z", "table", "t")["row"]["nope"] = json!(1)).await;
+        assert_eq!(err.to_string(), "relational domain 'z', table 't': column 'nope' not found on table 't'");
+    })
+}
+
+#[test]
+fn restore_precheck_row_of_a_missing_table_or_a_view_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let row_of = |table: &'static str| {
+            move |lines: &mut Vec<Value>| {
+                lines.push(json!({"t": "rel-row", "domain": "z", "table": table, "row": {"id": 1}}));
+            }
+        };
+        let err = refused_unchanged(row_of("ghost")).await;
+        assert_eq!(err.to_string(), "relational domain 'z', table 'ghost': table 'ghost' not found in domain 'z'");
+        let err = refused_unchanged(row_of("v")).await;
+        assert_eq!(err.to_string(), "relational domain 'z', table 'v': 'v' is a view and is not writable");
+    })
+}
+
+#[test]
+fn restore_precheck_autoincrement_state_out_of_range_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let over = i64::MAX as u64 + 1;
+        let err = refused_unchanged(|lines| line_of(lines, "rel-seq", "z", "table", "t")["hw"] = json!(over)).await;
+        assert_eq!(
+            err.to_string(),
+            "relational domain 'z', table 't': invalid schema: AUTOINCREMENT state 9223372036854775808 exceeds \
+             9223372036854775807"
+        );
+    })
+}
+
+#[test]
+fn restore_precheck_malformed_row_line_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let err = refused_unchanged(|lines| {
+            line_of(lines, "rel-row", "z", "table", "t").as_object_mut().unwrap().remove("row");
+        })
+        .await;
+        assert!(matches!(backup_error(&err), Some(BackupError::InvalidBackupFile(_))), "{err}");
+        assert!(err.to_string().starts_with("invalid_backup_file: malformed line in backup archive:"), "{err}");
+    })
+}
+
+#[test]
+fn restore_precheck_invalid_domain_name_creates_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, false).await;
+        src.create("a").await;
+        src.put("a", "k", "new").await;
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain("a".to_string())).await;
+        edit_archive(&path, |lines| {
+            let at = lines.iter().position(|line| line["t"] == "kv-domain").unwrap();
+            let mut invalid = lines[at].clone();
+            invalid["name"] = json!("b.c");
+            lines.insert(at + 1, invalid);
+        });
+        let reason = "invalid domain name 'b.c': allowed are [a-zA-Z0-9_-], 1 to 50 characters";
+
+        let dst = server(1, false, false).await;
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::FailIfExists, None).await.unwrap_err();
+        assert_eq!(err.to_string(), reason);
+        assert_eq!(dst.state("a"), None);
+
+        dst.create("a").await;
+        dst.put("a", "k", "old").await;
+        let _purging = dst.purging();
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+        assert_eq!(err.to_string(), reason);
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("old"));
+    })
+}
+
+#[test]
+fn restore_precheck_name_on_a_taken_prefix_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let [a, b] = testing::names_sharing_a_prefix();
+        let src = server(1, false, false).await;
+        for name in ["-", b] {
+            src.create(name).await;
+            src.put(name, "k", "new").await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::All).await;
+
+        let dst = server(1, false, false).await;
+        dst.create(a).await;
+        dst.create("-").await;
+        dst.put("-", "k", "old").await;
+        let _purging = dst.purging();
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+        assert_eq!(err.to_string(), testing::collision_text(b, a));
+        assert_eq!(dst.value("-", "k").await.as_deref(), Some("old"));
+        assert_eq!(dst.state(b), None);
+    })
+}
+
+#[test]
+fn restore_precheck_refused_writes_change_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_a_and_z().await;
+        let dst = target_with_a().await;
+        let _purging = dst.purging();
+        let resources = dst.control.resources();
+        resources.block_for_test(false, false);
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap_err();
+        assert_eq!(err.to_string(), resources.check_write().unwrap_err().to_string());
+        resources.unblock_for_test();
+        assert_nothing_changed(&dst, out.path()).await;
+    })
+}
+
+/// The archive `bk_src` of a server without the JSON engine, with `new` under
+/// `k` in `a` and `x` under `k` in `b`.
+async fn archived_a_and_b() -> tempfile::TempDir {
+    let src = server(1, false, true).await;
+    for (name, value) in [("a", "new"), ("b", "x")] {
+        src.create(name).await;
+        src.put(name, "k", value).await;
+    }
+    let out = tempfile::TempDir::new().unwrap();
+    src.backup(out.path(), "bk_src", BackupScope::All).await;
+    out
+}
+
+/// A server with `old` under `k` in `a` and with `b` being deleted.
+async fn target_with_b_deleted(json: bool) -> Server {
+    let dst = server(1, json, true).await;
+    dst.create("a").await;
+    dst.put("a", "k", "old").await;
+    dst.create("b").await;
+    dst.control.delete_domain("b").await.unwrap();
+    dst
+}
+
+#[test]
+fn restore_precheck_waits_for_deleted_targets_before_the_first_write() {
+    crate::core::engine_runtime::block_on(async {
+        let out = archived_a_and_b().await;
+        let dst = target_with_b_deleted(true).await;
+        let mut restore = pin!(dst.restore(out.path(), "bk_src", RestoreMode::Replace, None));
+        // Nothing purges `b` yet: the restore cannot end, whatever the bound.
+        let early = compio::time::timeout(Duration::from_secs(2), restore.as_mut()).await;
+        assert!(early.is_err(), "the restore ended while its target was being deleted");
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("old"));
+
+        let _purging = dst.purging();
+        restore.await.unwrap();
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("new"));
+        assert_eq!(dst.value("b", "k").await.as_deref(), Some("x"));
+    })
+}
+
+#[test]
+fn restore_precheck_deleted_target_waiting_for_a_switched_off_engine_fails_at_once() {
+    crate::core::engine_runtime::block_on(async {
+        let out = archived_a_and_b().await;
+        let dst = target_with_b_deleted(false).await;
+        let _purging = dst.purging();
+        let restore = dst.restore(out.path(), "bk_src", RestoreMode::Replace, None);
+        // Upper bound against hanging only.
+        let ended = compio::time::timeout(Duration::from_secs(5), restore).await;
+        assert_eq!(
+            ended.expect("the restore waits for an engine that is off").unwrap_err().to_string(),
+            "domain 'b' is being deleted and waits for the json engine, which is switched off; start the server with \
+             that engine enabled, or restore a single-domain archive into another domain with into_domain"
+        );
+        assert_eq!(dst.value("a", "k").await.as_deref(), Some("old"));
+    })
+}
+
+#[test]
+fn restore_precheck_two_new_names_on_one_prefix_create_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let [a, b] = testing::names_sharing_a_prefix();
+        let src = server(1, false, false).await;
+        src.create(a).await;
+        src.put(a, "k", "new").await;
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain(a.to_string())).await;
+        edit_archive(&path, |lines| {
+            let mut copies: Vec<Value> = lines[1..].to_vec();
+            for copy in &mut copies {
+                let field = if copy["t"] == "kv-domain" { "name" } else { "domain" };
+                assert_eq!(copy[field], a);
+                copy[field] = json!(b);
+            }
+            lines.extend(copies);
+        });
+
+        let dst = server(1, false, false).await;
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::FailIfExists, None).await.unwrap_err();
+        assert_eq!(err.to_string(), testing::collision_text(a.max(b), a.min(b)));
+        assert_eq!((dst.state(a), dst.state(b)), (None, None));
+    })
+}
+
+#[test]
+fn restore_precheck_refused_row_in_a_domain_replace_empties_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let err = refused_unchanged(|lines| line_of(lines, "rel-row", "a", "table", "t")["row"]["nope"] = json!(1)).await;
+        assert_eq!(err.to_string(), "relational domain 'a', table 't': column 'nope' not found on table 't'");
+    })
+}
+
+#[test]
+fn restore_precheck_names_the_into_domain_target() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, true).await;
+        src.create("z").await;
+        src.sql("z", "CREATE TABLE t (id INTEGER PRIMARY KEY, f TEXT NOT NULL)", &[]).await;
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::RelDomain("z".to_string())).await;
+        edit_archive(&path, |lines| {
+            line_of(lines, "rel-table", "z", "name", "t")["columns"][1]["type"] = json!("bogus");
+        });
+
+        let dst = server(1, false, true).await;
+        let err = dst.restore(out.path(), "bk_src", RestoreMode::FailIfExists, Some("z2")).await.unwrap_err();
+        assert_eq!(err.to_string(), "relational domain 'z2', table 't': unknown type 'bogus' of column 'f'");
+        assert_eq!(dst.state("z2"), None);
+    })
+}
+
+/// The end of `restore`, once `act` has run beside it.
+async fn beside<T>(restore: impl Future<Output = T>, act: impl Future<Output = ()>) -> T {
+    match select(pin!(restore), pin!(act)).await {
+        Either::Left(_) => panic!("the restore ended before the test had acted"),
+        Either::Right(((), restore)) => restore.await,
+    }
+}
+
+/// The affected domains and the way on that a restore aborted with.
+fn aborted(err: &anyhow::Error) -> (Vec<&str>, &str) {
+    let failed = err.downcast_ref::<RestoreFailed>().unwrap_or_else(|| panic!("no abort after a write: {err}"));
+    (failed.affected.iter().map(String::as_str).collect(), &failed.next)
+}
+
+const D_EMPTIED: &str = "domain 'd': engines kv, json, rel were emptied and hold at most part of the archive";
+const DEFAULT_EMPTIED: &str =
+    "domain 'default': engines kv, json, rel were emptied and hold at most part of the archive";
+
+/// Domain `d` with a key, a document and a table named `key`, `doc` and
+/// `table`, the table with one row.
+async fn domain_d(server: &Server, key: &str, doc: &str, table: &str) {
+    server.create("d").await;
+    server.put("d", key, "v").await;
+    server.json("d").put_document("d", doc, json!({"n": 1})).await.unwrap();
+    server.sql("d", &format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY)"), &[]).await;
+    server.sql("d", &format!("INSERT INTO {table} VALUES (1)"), &[]).await;
+}
+
+/// The archive `bk_src` of `d` as [`domain_d`] builds it and, for the scope
+/// `all`, of `default` and of `y` with the key `ky`.
+async fn archived_d(scope: BackupScope) -> (tempfile::TempDir, PathBuf) {
+    let src = server(1, true, true).await;
+    domain_d(&src, "k1", "j1", "t").await;
+    src.create("y").await;
+    src.put("y", "ky", "v").await;
+    let out = tempfile::TempDir::new().unwrap();
+    let path = src.backup(out.path(), "bk_src", scope).await;
+    (out, path)
+}
+
+/// Asserts that `d` holds what the archive has of it and nothing older.
+async fn assert_d_restored(dst: &Server) {
+    assert_eq!(dst.value("d", "k1").await.as_deref(), Some("v"));
+    assert_eq!(dst.value("d", "old").await, None);
+    assert!(dst.json("d").get_document("d", "j1").await.unwrap().is_some());
+    assert!(dst.json("d").get_document("d", "j2").await.unwrap().is_none());
+    assert_eq!(dst.rows("d", "SELECT id FROM t").await, [[ScalarValue::Integer(1)]]);
+    assert!(dst.rel("d").get_object("d", "u").is_err());
+}
+
+#[test]
+fn restore_abort_after_a_change_in_place_lists_the_domains_and_a_second_replace_completes() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, path) = archived_d(BackupScope::All).await;
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let _purging = dst.purging();
+        let original = std::fs::read(&path).unwrap();
+        let change = || {
+            edit_archive(&path, |lines| {
+                let k1 = lines.iter_mut().find(|line| line["t"] == "kv" && line["k"] == hex::encode("k1")).unwrap();
+                k1["v"] = json!(hex::encode("w"));
+            })
+        };
+        let err = restore_during(dst.params(out.path(), "bk_src", RestoreMode::Replace), change).await.unwrap_err();
+        assert_eq!(err.to_string(), ARCHIVE_CHANGED);
+        let y = "domain 'y': created by the restore and is being deleted, together with its permissions";
+        assert_eq!(aborted(&err), (vec![D_EMPTIED, DEFAULT_EMPTIED, y], next_steps("bk_src", None).as_str()));
+        assert_ne!(dst.state("y"), Some(Lifecycle::Active));
+
+        std::fs::write(&path, original).unwrap();
+        dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap();
+        assert_d_restored(&dst).await;
+        assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+        assert_eq!(dst.value("y", "ky").await.as_deref(), Some("v"));
+    })
+}
+
+#[test]
+fn restore_abort_in_preparation_deletes_the_domains_it_created() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, false).await;
+        for name in ["a", "c"] {
+            src.create(name).await;
+            src.put(name, "k", name).await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::All).await;
+
+        // With every engine on: a deletion ends only once each one has purged.
+        let dst = server(1, true, true).await;
+        let _purging = dst.purging();
+        dst.control.delete_domain("default").await.unwrap();
+        // Upper bound against hanging only.
+        let gone = async {
+            while dst.state("default").is_some() {
+                compio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        compio::time::timeout(Duration::from_secs(10), gone).await.expect("default is never purged");
+
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            prepare_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            assert_eq!(dst.state("a"), None);
+            dst.create("c").await;
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert_eq!(err.to_string(), "domain_exists: c");
+        let a = "domain 'a': created by the restore and is being deleted, together with its permissions";
+        assert_eq!(aborted(&err).0, [a]);
+        assert_ne!(dst.state("a"), Some(Lifecycle::Active));
+        assert_eq!((dst.state("c"), dst.value("c", "k").await), (Some(Lifecycle::Active), None));
+        assert_eq!(dst.state("default"), None);
+
+        dst.restore(out.path(), "bk_src", RestoreMode::Replace, None).await.unwrap();
+        for name in ["a", "c"] {
+            assert_eq!(dst.value(name, "k").await.as_deref(), Some(name));
+        }
+    })
+}
+
+#[test]
+fn restore_abort_lists_a_created_domain_it_could_not_delete() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        src.create("d").await;
+        src.put("d", "k1", "v").await;
+        src.create("y").await;
+        src.sql("y", "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+        src.sql("y", "INSERT INTO t VALUES (1)", &[]).await;
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::All).await;
+
+        let dst = server(1, true, true).await;
+        dst.create("d").await;
+        dst.put("d", "old", "v").await;
+        let purging = dst.purging();
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            apply_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            // `y` stays in deletion.
+            drop(purging);
+            dst.control.delete_domain("y").await.unwrap();
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert!(err.to_string().starts_with("relational domain 'y', table 't': "), "{err}");
+        let y = "domain 'y': created by the restore and holds at most part of the archive; deleting it failed: domain \
+                 'y' is being deleted";
+        assert_eq!(aborted(&err).0, [D_EMPTIED, DEFAULT_EMPTIED, y]);
+    })
+}
+
+fn manager_over(dst: &Server, dir: &Path) -> Arc<BackupManager> {
+    let config = BackupConfig { enabled: true, dir: dir.to_string_lossy().into_owned(), schedule: Vec::new() };
+    BackupManager::new(&config, Arc::clone(&dst.control)).unwrap()
+}
+
+/// The status of a restore of `backup` through `manager` once it ended.
+async fn restored_by(manager: &Arc<BackupManager>, backup: &str, mode: RestoreMode) -> RestoreStatus {
+    let (id, job) = manager.start_restore(backup, mode, None, false).await.unwrap();
+    // Upper bound against hanging only.
+    compio::time::timeout(Duration::from_secs(10), job).await.expect("the job never ends").unwrap();
+    manager.get_restore_status(&id).unwrap()
+}
+
+fn entries(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected.iter().map(|(key, text)| (key.to_string(), text.to_string())).collect()
+}
+
+fn counts(status: &RestoreStatus) -> (u64, u64, u64) {
+    (status.imported, status.skipped, status.failed)
+}
+
+/// Writes the archive `id` of domain `f`, whose table `t` has two rows, with
+/// `row` in place of the second.
+async fn archive_f(dir: &Path, id: &str, row: Value) {
+    let src = server(1, false, true).await;
+    src.create("f").await;
+    src.sql("f", "CREATE TABLE t (id INTEGER PRIMARY KEY, n TEXT NOT NULL)", &[]).await;
+    src.sql("f", "INSERT INTO t VALUES (1, 'one'), (2, 'two')", &[]).await;
+    let path = src.backup(dir, id, BackupScope::RelDomain("f".to_string())).await;
+    edit_archive(&path, |lines| line_of(lines, "rel-row", "f", "table", "t")["row"] = row);
+}
+
+#[test]
+fn restore_abort_job_lists_the_affected_domains() {
+    crate::core::engine_runtime::block_on(async {
+        let out = tempfile::TempDir::new().unwrap();
+        archive_f(out.path(), "bk_twice", json!({"id": 1, "n": "two"})).await;
+        let dst = server(1, false, true).await;
+        let status = restored_by(&manager_over(&dst, out.path()), "bk_twice", RestoreMode::FailIfExists).await;
+
+        assert_eq!((status.state, counts(&status)), (RestoreState::Failed, (0, 0, 0)));
+        let expected = entries(&[
+            ("_restore_", "relational domain 'f', table 't': duplicate primary key in table 't'"),
+            ("_affected_", "domain 'f': created by the restore and is being deleted, together with its permissions"),
+            ("_next_", &next_steps("bk_twice", None)),
+        ]);
+        assert_eq!(status.errors, expected);
+        assert_ne!(dst.state("f"), Some(Lifecycle::Active));
+        assert_eq!(journals_in(out.path()), Vec::<String>::new());
+    })
+}
+
+const INTERRUPTED: &str =
+    "the server stopped while this restore was running or just after it ended; the domains below may be affected";
+
+#[test]
+fn restore_abort_after_a_restart_reports_without_deleting() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::All).await;
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let _purging = dst.purging();
+        let mut manager = manager_over(&dst, out.path());
+        let hook = Arc::new(TestHook::default());
+        Arc::get_mut(&mut manager).unwrap().set_step_parked(Arc::clone(&hook));
+        let (id, job) = manager.start_restore("bk_src", RestoreMode::Replace, None, false).await.unwrap();
+        let journal = out.path().join(format!("{id}.restore"));
+        let until_y = async {
+            loop {
+                hook.reached.notified().await;
+                if std::fs::read_to_string(&journal).unwrap().contains(r#"{"create":"y"}"#) {
+                    break;
+                }
+                hook.release.notify_one();
+            }
+        };
+        match select(pin!(job), pin!(until_y)).await {
+            Either::Left(_) => panic!("the job ended before it was to create y"),
+            // The crash: the job is dropped with this statement.
+            Either::Right(_) => {}
+        }
+        drop(manager);
+
+        let restarted = manager_over(&dst, out.path());
+        let status = restarted.get_restore_status(&id).unwrap();
+        assert_eq!((status.state, counts(&status)), (RestoreState::Failed, (0, 0, 0)));
+        let may_be_emptied = |name: &str| {
+            format!("domain '{name}': engines kv, json, rel may have been emptied and may hold only part of the archive")
+        };
+        let y = "domain 'y': may have been created by the restore and may hold only part of the archive; it was not \
+                 deleted";
+        let expected = entries(&[
+            ("_restore_", INTERRUPTED),
+            ("_affected_", &may_be_emptied("d")),
+            ("_affected_", &may_be_emptied("default")),
+            ("_affected_", y),
+            ("_next_", &next_steps("bk_src", None)),
+        ]);
+        assert_eq!(status.errors, expected);
+        assert_eq!((dst.state("d"), dst.state("y")), (Some(Lifecycle::Active), None));
+        assert_eq!(journals_in(out.path()), Vec::<String>::new());
+
+        let status = restored_by(&restarted, "bk_src", RestoreMode::Replace).await;
+        assert_eq!(status.state, RestoreState::Complete, "{:?}", status.errors);
+        assert_d_restored(&dst).await;
+        assert_eq!(dst.value("y", "ky").await.as_deref(), Some("v"));
+    })
+}
+
+/// A restart ahead of the first step names no domain; the job keeps its
+/// number, its start and the domain it was to restore into.
+#[test]
+fn restore_abort_after_a_restart_before_the_first_step_names_no_domain() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::Domain("d".to_string())).await;
+        let dst = server(1, true, true).await;
+        let mut manager = manager_over(&dst, out.path());
+        let hook = Arc::new(TestHook::default());
+        Arc::get_mut(&mut manager).unwrap().set_prepare_parked(Arc::clone(&hook));
+        let into = Some("t2".to_string());
+        let (id, mut job) = manager.start_restore("bk_src", RestoreMode::FailIfExists, into, false).await.unwrap();
+        hook.reached_by(&mut job).await;
+        drop(job);
+
+        let status = manager_over(&dst, out.path()).get_restore_status(&id).unwrap();
+        let next = next_steps("bk_src", Some("t2"));
+        assert_eq!(status.errors, entries(&[("_restore_", INTERRUPTED), ("_next_", &next)]));
+        let started_at = manager.get_restore_status(&id).unwrap().started_at;
+        assert!(status.started_at >= started_at && Some(status.started_at) <= status.finished_at, "{status:?}");
+        assert_eq!((status.restore_id, status.backup_id), (id, "bk_src".to_string()));
+        assert_eq!(dst.state("t2"), None);
+    })
+}
+
+#[test]
+fn restore_abort_journal_is_removed_when_the_job_ends() {
+    crate::core::engine_runtime::block_on(async {
+        let out = tempfile::TempDir::new().unwrap();
+        archive_f(out.path(), "bk_good", json!({"id": 2, "n": "two"})).await;
+        archive_f(out.path(), "bk_null", json!({"id": 2, "n": null})).await;
+        archive_f(out.path(), "bk_twice", json!({"id": 1, "n": "two"})).await;
+        let jobs = [
+            ("bk_good", RestoreState::Complete, 0),
+            ("bk_null", RestoreState::Failed, 1),
+            ("bk_twice", RestoreState::Failed, 3),
+        ];
+        let mut ids = Vec::new();
+        for (backup, state, errors) in jobs {
+            let dst = server(1, false, true).await;
+            let manager = manager_over(&dst, out.path());
+            let status = restored_by(&manager, backup, RestoreMode::FailIfExists).await;
+            assert_eq!((status.state, status.errors.len()), (state, errors), "{backup}: {:?}", status.errors);
+            assert_eq!(journals_in(out.path()), Vec::<String>::new(), "{backup}");
+            let mut listed: Vec<String> = manager.list_backups().unwrap().into_iter().map(|b| b.id).collect();
+            listed.sort();
+            assert_eq!(listed, ["bk_good", "bk_null", "bk_twice"]);
+            ids.push(status.restore_id);
+        }
+        let restarted = manager_over(&server(1, false, true).await, out.path());
+        for id in ids {
+            assert!(restarted.get_restore_status(&id).is_none(), "{id}");
+        }
+    })
+}
+
+#[test]
+fn restore_abort_start_reads_a_torn_journal_and_keeps_the_domains() {
+    crate::core::engine_runtime::block_on(async {
+        let dst = server(1, false, false).await;
+        dst.create("y").await;
+        dst.put("y", "ky", "v").await;
+        let out = tempfile::TempDir::new().unwrap();
+        let path = out.path().join("rs_x.restore");
+        let header = json!({"restore_id": "rs_x", "backup_id": "bk_a", "into_domain": null, "started_at": 7});
+        let journal = |lines: &str| std::fs::write(&path, format!("{header}\n{lines}")).unwrap();
+        let affected = || {
+            let status = manager_over(&dst, out.path()).get_restore_status("rs_x").unwrap();
+            assert_eq!((status.state, status.started_at), (RestoreState::Failed, 7));
+            let affected = status.errors.into_iter().filter(|(key, _)| key == "_affected_");
+            affected.map(|(_, text)| text).collect::<Vec<_>>()
+        };
+
+        let torn = "{\"create\":\"y\"}\n{\"empty\":\"d\",\"eng";
+        journal(torn);
+        let y = "domain 'y': may have been created by the restore and may hold only part of the archive; it was not \
+                 deleted";
+        assert_eq!(affected(), [y]);
+        assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+        assert_eq!(dst.value("y", "ky").await.as_deref(), Some("v"));
+        assert!(!path.exists());
+
+        journal(torn);
+        let messages = log_interrupted_restores(out.path());
+        let start = "[Restore] job 'rs_x' (archive 'bk_a') may have been interrupted by a server stop; affected: \
+                     domain 'y': create;";
+        assert!(messages.len() == 1 && messages[0].starts_with(start), "{messages:?}");
+        assert!(messages[0].ends_with(&next_steps("bk_a", None)), "{messages:?}");
+        assert!(path.exists());
+
+        journal("{\"create\":\"y\"}\n{\"delete\":\"y\"}\n");
+        let deleting = "domain 'y': created by the restore; deleting it had begun, so it may be in deletion or gone";
+        assert_eq!(affected(), [deleting]);
+
+        let missing = out.path().join("missing");
+        assert_eq!(log_interrupted_restores(&missing), Vec::<String>::new());
+        assert!(!missing.exists());
+    })
+}
+
+#[test]
+fn restore_abort_start_reports_unreadable_journals_without_failing() {
+    crate::core::engine_runtime::block_on(async {
+        let out = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(out.path().join("rs_bad.restore")).unwrap();
+        for name in ["rs_empty.restore", "rs_other.txt", "other.restore"] {
+            std::fs::write(out.path().join(name), "").unwrap();
+        }
+        let (restores, messages) = read_interrupted_restores(out.path());
+        assert!(restores.is_empty());
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        for (message, name) in messages.iter().zip(["rs_bad.restore", "rs_empty.restore"]) {
+            assert!(message.starts_with(&format!("[Restore] cannot read restore journal '{name}': ")), "{message}");
+            assert!(message.ends_with("; it stays in place"), "{message}");
+        }
+
+        manager_over(&server(1, false, false).await, out.path());
+        assert!(out.path().join("rs_bad.restore").is_dir());
+        assert!(out.path().join("rs_empty.restore").is_file());
+
+        let messages = log_interrupted_restores(out.path().join("rs_empty.restore"));
+        let start = "[Restore] cannot look for restore journals in '";
+        assert!(messages.len() == 1 && messages[0].starts_with(start), "{messages:?}");
+    })
+}
+
+#[test]
+fn restore_abort_journal_that_cannot_be_created_changes_nothing() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        domain_a(&src, "new", &[1, 2]).await;
+        let out = tempfile::TempDir::new().unwrap();
+        src.backup(out.path(), "bk_src", BackupScope::Domain("a".to_string())).await;
+        let dst = target_with_a().await;
+        let _purging = dst.purging();
+        let journal = Some(out.path().join("missing").join("x.restore"));
+        let params = RestoreParams { journal, ..dst.params(out.path(), "bk_src", RestoreMode::Replace) };
+        let err = run_bounded(params).await.unwrap_err();
+        assert!(err.to_string().starts_with("cannot write restore journal '"), "{err}");
+        assert_nothing_changed(&dst, out.path()).await;
+    })
+}
+
+#[test]
+fn restore_abort_journal_line_that_cannot_be_written_stops_before_its_step() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::Domain("d".to_string())).await;
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let _purging = dst.purging();
+        let (journal, hook) = (out.path().join("rs_x.restore"), Arc::new(TestHook::default()));
+        let params = RestoreParams {
+            journal: Some(journal.clone()),
+            step_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            hook.release.notify_one();
+            hook.reached.notified().await;
+            std::fs::remove_file(&journal).unwrap();
+            std::fs::create_dir(&journal).unwrap();
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert!(err.to_string().starts_with("cannot write restore journal '"), "{err}");
+        let d = "domain 'd': engines kv, json were emptied and hold at most part of the archive";
+        assert_eq!(aborted(&err).0, [d]);
+        assert!(dst.rel("d").get_object("d", "u").is_ok());
+    })
+}
+
+/// A clear that fails leaves open whether it emptied the engine.
+#[test]
+fn restore_abort_names_an_engine_whose_clear_failed_as_maybe_emptied() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::Domain("d".to_string())).await;
+        let dst = server(1, true, true).await;
+        domain_d(&dst, "old", "j2", "u").await;
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            step_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::Replace)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            hook.release.notify_one();
+            hook.reached.notified().await;
+            dst.control.delete_domain("d").await.unwrap();
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert_eq!(err.to_string(), "domain 'd' is being deleted");
+        let d = "domain 'd': engines kv, json may have been emptied and may hold only part of the archive";
+        assert_eq!(aborted(&err).0, [d]);
+    })
+}
+
+/// A domain a client creates just ahead of the restore is not the restore's
+/// to delete.
+#[test]
+fn restore_abort_keeps_a_domain_a_client_created_first() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, _) = archived_d(BackupScope::KvDomain("y".to_string())).await;
+        let dst = server(1, false, false).await;
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            step_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            dst.create("y").await;
+            dst.put("y", "own", "v").await;
+            hook.release.notify_one();
+        };
+        let err = beside(run_bounded(params), act).await.unwrap_err();
+        assert_eq!(err.to_string(), "domain 'y' already exists");
+        assert!(err.downcast_ref::<RestoreFailed>().is_none(), "the restore changed nothing");
+        assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"));
+    })
+}
+
+/// The journal has one line per step, the deletion of a created domain
+/// included; without its line the domain is not deleted.
+#[test]
+fn restore_abort_deletes_a_created_domain_only_after_its_journal_line() {
+    crate::core::engine_runtime::block_on(async {
+        let (out, path) = archived_d(BackupScope::KvDomain("y".to_string())).await;
+        let original = std::fs::read(&path).unwrap();
+        for lost in [false, true] {
+            std::fs::write(&path, &original).unwrap();
+            let dst = server(1, false, false).await;
+            let (journal, hook) = (out.path().join(format!("rs_{lost}.restore")), Arc::new(TestHook::default()));
+            let params = RestoreParams {
+                journal: Some(journal.clone()),
+                step_parked: Some(Arc::clone(&hook)),
+                ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+            };
+            let act = async {
+                hook.reached.notified().await;
+                edit_archive(&path, |lines| lines.last_mut().unwrap()["v"] = json!(hex::encode("w")));
+                if lost {
+                    std::fs::remove_file(&journal).unwrap();
+                }
+                hook.release.notify_one();
+                if !lost {
+                    hook.reached.notified().await;
+                    let content = std::fs::read_to_string(&journal).unwrap();
+                    let steps: Vec<&str> = content.lines().skip(1).collect();
+                    assert_eq!(steps, [r#"{"create":"y"}"#, r#"{"delete":"y"}"#]);
+                    assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+                    hook.release.notify_one();
+                }
+            };
+            let err = beside(run_bounded(params), act).await.unwrap_err();
+            assert_eq!(err.to_string(), ARCHIVE_CHANGED);
+            let affected = aborted(&err).0;
+            assert_eq!(affected.len(), 1);
+            if lost {
+                let kept = "domain 'y': created by the restore and holds at most part of the archive; deleting it \
+                            failed: cannot write restore journal '";
+                assert!(affected[0].starts_with(kept), "{affected:?}");
+                assert_eq!(dst.state("y"), Some(Lifecycle::Active));
+            } else {
+                assert!(affected[0].ends_with("is being deleted, together with its permissions"), "{affected:?}");
+                assert_eq!(dst.state("y"), Some(Lifecycle::Deleting));
+            }
+        }
     })
 }

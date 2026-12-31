@@ -340,8 +340,7 @@ impl JsonEngine {
     }
 
     /// Lists all live document keys of a domain visible under `snapshot`
-    /// (backup export) — the snapshot-pinned counterpart of
-    /// the key-scan step in [`Self::bulk_export`], pairing with
+    /// (backup export), pairing with
     /// [`JsonEngine::get_document_with_snapshot`] for the per-document read.
     /// Unparseable LSM keys are skipped, like `bulk_export`.
     pub async fn scan_document_keys_with_snapshot(

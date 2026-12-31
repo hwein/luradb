@@ -339,6 +339,7 @@ pub(crate) async fn within_hang_limit(wait: impl std::future::Future<Output = ()
         let _ = expire.send(());
     });
     tokio::select! {
+        biased;
         _ = wait => {}
         _ = expired => panic!("{never}"),
     }

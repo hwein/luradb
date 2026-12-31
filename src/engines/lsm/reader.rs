@@ -1075,9 +1075,10 @@ impl WriteStamps {
         }
     }
 
-    /// Whether `ts` stamps a batch being applied right now. Call it only once
-    /// a MemTable version stamped `ts` was found: the insert's release then
-    /// covers the count raised before it.
+    /// Whether `ts` stamps a batch being applied right now; while one is, true
+    /// for any other write in flight too, which is not confirmed yet either.
+    /// Call it only once a MemTable version stamped `ts` was found: the
+    /// insert's release then covers the count raised before it.
     pub fn is_applying(&self, ts: Timestamp) -> bool {
         self.applying.load(atomic::Ordering::Acquire) > 0 && self.open.lock().contains(&ts.as_u64())
     }

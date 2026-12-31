@@ -413,7 +413,7 @@ mod tests {
     use super::super::tests::{create_index, delete_index, ended, entries_in, entry_in, found, waits_for};
     use super::*;
     use crate::config::{JsonLsmConfig, JsonStoreConfig};
-    use crate::engines::lsm::engine::TestHook;
+    use crate::engines::lsm::engine::{within_hang_limit, TestHook};
     use serde_json::{json, Value};
     use std::collections::HashMap;
 
@@ -452,6 +452,11 @@ mod tests {
             }
         }
         panic!("reindex task {task_id} did not finish");
+    }
+
+    /// Shuts the engine down, bounded against hanging only.
+    async fn shut_down(json: &JsonEngine) {
+        within_hang_limit(json.shutdown(), "the shutdown never ends").await;
     }
 
     fn city_query(value: &str) -> SearchQuery {
@@ -935,7 +940,7 @@ mod tests {
             let json = engine_in(dir.path(), 1000).await;
             json.create_index("default", "city", IndexFieldType::String).await.unwrap();
             put_raw(&json, &whole_entry(&json, &"x".repeat(700), "a")).await;
-            json.shutdown().await;
+            shut_down(&json).await;
             drop(json);
 
             let json = engine_in(dir.path(), 700).await;
@@ -947,7 +952,7 @@ mod tests {
                 "an index entry of 728 bytes matches no document and exceeds the key limit of 700 bytes; \
                  raise json.lsm.max_key_length to at least 728 and re-index"
             );
-            json.shutdown().await;
+            shut_down(&json).await;
         })
     }
 
@@ -985,14 +990,14 @@ mod tests {
             let fitting = entry(&json, &field, &value, &key);
             assert_eq!(fitting.len(), 740);
             put_raw(&json, &fitting).await;
-            json.shutdown().await;
+            shut_down(&json).await;
             drop(json);
 
             let json = engine_in(dir.path(), 700).await;
             let status = reindex(&json).await;
             assert!(matches!(status, ReindexStatus::Completed { processed: 1, skipped: 1, .. }), "got: {status:?}");
             assert_eq!(entries(&json, &field).await, [fitting]);
-            json.shutdown().await;
+            shut_down(&json).await;
         })
     }
 

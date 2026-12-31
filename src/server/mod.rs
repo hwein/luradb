@@ -1116,9 +1116,12 @@ mod tests {
     /// the process.
     pub(super) fn then_shutdown<T>(server: ServerHandle, client: impl FnOnce() -> T) -> T {
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(client));
-        let stopped = server.shutdown();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(server.shutdown()));
+        // Upper bound against hanging only.
+        let stopped = done_rx.recv_timeout(Duration::from_secs(30));
         let out = out.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        stopped.unwrap();
+        stopped.expect("shutdown did not finish").unwrap();
         out
     }
 

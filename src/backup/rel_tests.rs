@@ -2916,6 +2916,66 @@ fn shutdown_jobs_every_checkpoint_kind_is_reached() {
 }
 
 #[test]
+fn shutdown_jobs_restore_passes_one_checkpoint_per_batch() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, true).await;
+        src.create("a").await;
+        src.sql("a", "CREATE TABLE t (id INTEGER PRIMARY KEY)", &[]).await;
+        for i in 1..=5 {
+            src.put("a", &format!("k{i}"), "v").await;
+            src.json("a").put_document("a", &format!("j{i}"), json!({"n": i})).await.unwrap();
+            src.sql("a", "INSERT INTO t VALUES (?)", &[json!(i)]).await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::Domain("a".to_string())).await;
+        let lines = archive_lines(&path);
+        for t in ["kv", "doc", "rel-row"] {
+            assert_eq!(lines.iter().filter(|line| line["t"] == t).count(), 5, "{t}");
+        }
+
+        let dst = server(1, true, true).await;
+        let params = RestoreParams { scan_batch_size: 2, ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists) };
+        assert_eq!(run_bounded(params).await.unwrap().imported, 15);
+        // Every second line ahead of the checksum, every second key, and the
+        // documents and the rows in batches of 2, 2 and 1 each.
+        assert_eq!(dst.stop.reached.lock()["apply"], (lines.len() - 1) / 2 + 2 + 3 + 3);
+    })
+}
+
+/// After an error, the lines left are counted afresh, the checksum included.
+#[test]
+fn shutdown_jobs_restore_reads_on_with_one_checkpoint_per_batch() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, false, false).await;
+        src.create("a").await;
+        for i in 1..=5 {
+            src.put("a", &format!("k{i}"), "v").await;
+        }
+        let out = tempfile::TempDir::new().unwrap();
+        let path = src.backup(out.path(), "bk_src", BackupScope::KvDomain("a".to_string())).await;
+        let kinds: Vec<_> = archive_lines(&path).iter().map(|line| line["t"].as_str().unwrap().to_string()).collect();
+        assert_eq!(kinds, ["manifest", "kv-domain", "kv", "kv", "kv", "kv", "kv", "checksum"]);
+
+        let dst = server(1, false, false).await;
+        let hook = Arc::new(TestHook::default());
+        let params = RestoreParams {
+            scan_batch_size: 2,
+            apply_parked: Some(Arc::clone(&hook)),
+            ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+        };
+        let act = async {
+            hook.reached.notified().await;
+            // Fails the first key-value line.
+            dst.control.delete_domain("a").await.unwrap();
+            hook.release.notify_one();
+        };
+        beside(run_bounded(params), act).await.unwrap_err();
+        // One in the three lines up to the error, two in the five after it.
+        assert_eq!(dst.stop.reached.lock()["apply"], 1 + 2);
+    })
+}
+
+#[test]
 fn shutdown_jobs_stop_ends_after_a_job_that_panicked() {
     crate::core::engine_runtime::block_on(async {
         let src = server(1, true, true).await;

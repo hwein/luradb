@@ -10,6 +10,7 @@ use super::cron::CronSchedule;
 use super::{cron, BackupError, BackupManager, BackupScope, BackupState};
 use crate::config::BackupScheduleConfig;
 use crate::engines::lsm::domain::now_secs;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,7 +67,7 @@ impl BackupScheduler {
             // fire that slot (no catch-up). Sleeping to the boundary instead
             // of a flat 60s also avoids drifting by the tick's own duration
             // each round. A timer that wakes early is caught by `tick`.
-            let sleep_secs = 60 - (now_secs() % 60);
+            let sleep_secs = secs_to_next_minute(now_secs()).get();
             tokio::select! {
                 _ = compio::time::sleep(Duration::from_secs(sleep_secs)) => {}
                 _ = stop.changed() => break,
@@ -147,6 +148,12 @@ impl BackupScheduler {
             }
         }
     }
+}
+
+/// Seconds from `now` to the next minute boundary; a whole minute on one.
+/// Never zero: the loop would spin.
+fn secs_to_next_minute(now: u64) -> NonZeroU64 {
+    NonZeroU64::new(60 - (now % 60)).expect("a remainder is below 60")
 }
 
 /// Waits for a scheduled backup job to finish, then applies retention if —
@@ -507,6 +514,13 @@ mod tests {
 
             assert!(manager.running_job().is_none(), "a shutting-down scheduler must not start a backup");
         })
+    }
+
+    #[test]
+    fn test_secs_to_next_minute() {
+        for (now, secs) in [(0, 60), (1, 59), (59, 1), (60, 60), (90, 30), (1_800_000_045, 15)] {
+            assert_eq!(secs_to_next_minute(now).get(), secs, "{now}");
+        }
     }
 
     #[test]

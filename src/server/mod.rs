@@ -3259,13 +3259,15 @@ mod tests {
 
         let done = shut_down_until(server, "shard 0 stopping re-index");
         assert_eq!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        test_hook::record(&system_dir, "released".to_string());
         hook.release.notify_one();
         // Upper bound against hanging only.
         assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(true), "shutdown did not finish");
         let status = json.get_reindex_status("default", &task);
         let Some(ReindexStatus::Failed { error, processed: 0 }) = status else { panic!("got: {status:?}") };
         assert_eq!(error, "the server is shutting down; start the re-index again after the restart");
-        assert_recorded_in_order(&system_dir, &["shard 0 draining", "shard 0 re-index stopped", "shard 0 flushed"]);
+        let expected = ["shard 0 draining", "released", "shard 0 re-index stopped", "shard 0 flushed"];
+        assert_recorded_in_order(&system_dir, &expected);
     }
 
     // Backups and restores end before the resource watch and before any shard
@@ -3314,13 +3316,14 @@ mod tests {
 
         let done = shut_down_until(server, "stopping background jobs");
         assert_eq!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        test_hook::record(&system_dir, "released".to_string());
         hook.release.notify_one();
         // Upper bound against hanging only.
         assert_eq!(done.recv_timeout(Duration::from_secs(30)), Ok(true), "shutdown did not finish");
         for file in [format!("{id}.ndjson"), format!("{id}.ndjson.part")] {
             assert!(!backups.join(&file).exists(), "{file}");
         }
-        assert_recorded_in_order(&system_dir, &["background jobs stopped", "shard 0 draining"]);
+        assert_recorded_in_order(&system_dir, &["released", "background jobs stopped", "shard 0 draining"]);
     }
 
     // The backup schedules start nothing while the listeners still drain.

@@ -188,7 +188,7 @@ The unit allows three starts within five minutes, manual ones included; after th
 
 A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Before it stops, the start has only moved the write-ahead logs into the data files, as every start does.
 
-A relational catalog entry (the description of a table or view, or the counter a domain takes its table and index ids from) that cannot be read stops the whole server, also when only one domain is affected or a newer LuraDB version wrote the entry. The rows of the table stay on disk. There are two ways out.
+A relational catalog entry (the description of a table or view, or the counter a domain takes its table and index ids from) that cannot be read stops the whole server, also when only one domain is affected or a newer LuraDB version wrote the entry. The rows of the table stay on disk. There are two ways out. The unit allows three starts within five minutes, failed ones included: if systemd refuses one, run `sudo systemctl reset-failed luradb` and start again.
 
 **(a) Run without the relational engine.** Keys and documents are served, the relational routes answer 503, and the files of the relational engine stay untouched.
 
@@ -204,8 +204,9 @@ A relational catalog entry (the description of a table or view, or the counter a
 4. Under `[backup]`, set `enabled = true` and leave `dir` on the directory that holds the backups; a relative path counts from the working directory `/var/lib/luradb`. Remove the `[[backup.schedule]]` blocks until the restore is done: their retention works on the same directory and could delete the backup you are about to restore.
 5. Set `enabled = true` under `[rel]` and run `sudo systemctl start luradb`. `GET /store-api/backups` lists the backups.
 6. Restore the backup from before the damage: `POST /store-api/backups/{id}/restore` with `{"mode": "replace", "include_auth": true}`. Wait until `GET /store-api/restores/{id}` reports `complete`.
-7. If you took a backup in step 1, restore it afterwards in the same way. It replaces keys and documents only, so just the relational changes since the older backup are lost.
-8. Put the backup schedules back and restart the service. Delete the old data files once you have checked the restored data.
+7. If you took a backup in step 1, restore it afterwards in the same way. It brings back the current keys, documents, users and permissions; of what was added or changed since the older backup, only the relational part is lost.
+8. Delete the users and domains and revoke the permissions that were deleted or revoked since the older backup. The older backup brings them back, the users with their old API key, and the one from step 1 does not remove them.
+9. Put the backup schedules back and restart the service. Delete the old data files once you have checked the restored data.
 
 Users, API keys and permissions come along only with `include_auth`, set both for the backup and for the restore; it is off by default. The admins in `[auth]` come from the config.
 

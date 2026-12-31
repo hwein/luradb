@@ -61,5 +61,6 @@ fn halted_start_exits_with_code_5_and_reports_the_entry() {
     let reason = "relational catalog entry 'x' of an unknown domain";
     let errors: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
     assert!(matches!(errors[..], [error] if error.contains("unusable data in ") && error.contains(reason)), "{log}");
-    assert!(stderr.starts_with("Error: unusable data in ") && stderr.contains(reason), "{stderr}");
+    assert!(stderr.starts_with("Error: unusable data in "), "{stderr}");
+    assert_eq!((log.matches(reason).count(), stderr.matches(reason).count()), (1, 1), "{log}{stderr}");
 }

@@ -56,7 +56,9 @@ async fn shutdown_signal() {
     tracing::info!("Shutdown signal received. Starting graceful shutdown...");
 }
 
-/// Exit code 1 for a failed start, 4 when a volume lacks the room to recover, 5 when data the start needs is missing, unreadable or inconsistent; a failed sync exits with 3 from where it happens.
+/// Exit code 1 for a failed start, 4 when a volume lacks the room to recover,
+/// 5 when data the start needs is missing, unreadable or inconsistent; a failed
+/// sync exits with 3 from where it happens.
 fn main() -> ExitCode {
     let code = match run() {
         Ok(()) => ExitCode::SUCCESS,

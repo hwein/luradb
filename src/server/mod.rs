@@ -3082,21 +3082,17 @@ mod tests {
         assert_eq!(status, 507);
     }
 
-    /// The relational engine on `cfg`'s paths, like [`open_kv_engine`].
+    /// The relational engine of data shard `shard` on `cfg`'s paths, like
+    /// [`open_kv_engine`].
     async fn open_rel_engine(
         cfg: &LuraConfig,
-        shard: Option<usize>,
+        shard: usize,
     ) -> (Arc<crate::engines::lsm::engine::LsmStorageEngine>, Option<crate::core::storage_thread::TestHub>) {
         use crate::core::storage_thread::{TestHub, WalTarget};
         let wal_path = PathBuf::from(&cfg.rel.wal_path);
         let hub = wal_path.is_dir().then(|| TestHub::start(&[(WalTarget::Rel, &wal_path)]));
-        let (vlog_path, sstable_dir) = match shard {
-            Some(k) => (
-                layout::shard_file(Path::new(&cfg.rel.vlog_path), k),
-                layout::shard_dir(Path::new(&cfg.rel.sstable_dir), k),
-            ),
-            None => (PathBuf::from(&cfg.rel.vlog_path), PathBuf::from(&cfg.rel.sstable_dir)),
-        };
+        let vlog_path = layout::shard_file(Path::new(&cfg.rel.vlog_path), shard);
+        let sstable_dir = layout::shard_dir(Path::new(&cfg.rel.sstable_dir), shard);
         let wal = Arc::new(match &hub {
             Some(hub) => hub.wal(WalTarget::Rel),
             None => crate::core::wal::WriteAheadLog::new(&wal_path).await.unwrap(),
@@ -3111,12 +3107,12 @@ mod tests {
 
     const UNKNOWN_CATALOG_ENTRY: &[u8] = br#"{"kind":"materialized_view","name":"t"}"#;
 
-    /// Stores `value` as the only catalog entry of `cfg`'s one data shard;
-    /// the entry before.
-    fn replace_catalog_entry(cfg: &LuraConfig, value: &[u8]) -> Vec<u8> {
+    /// Stores `value` as the only catalog entry of data shard `shard`; the
+    /// entry before.
+    fn replace_catalog_entry(cfg: &LuraConfig, shard: usize, value: &[u8]) -> Vec<u8> {
         use crate::engines::StorageEngine;
         engine_runtime::block_on(async {
-            let (rel, _hub) = open_rel_engine(cfg, Some(0)).await;
+            let (rel, _hub) = open_rel_engine(cfg, shard).await;
             let keys = rel.scan_keys(b"CAT:").await.unwrap();
             let [key] = &keys[..] else { panic!("one entry expected: {keys:?}") };
             let before = rel.get(key).await.unwrap().expect("the entry");
@@ -3130,7 +3126,7 @@ mod tests {
     /// shard.
     fn relational_keys(cfg: &LuraConfig) -> [usize; 3] {
         engine_runtime::block_on(async {
-            let (rel, _hub) = open_rel_engine(cfg, Some(0)).await;
+            let (rel, _hub) = open_rel_engine(cfg, 0).await;
             let mut counts = [0; 3];
             for (count, prefix) in counts.iter_mut().zip([b"ROW:", b"IDX:", b"SEQ:"]) {
                 *count = rel.scan_keys(prefix).await.unwrap().len();
@@ -3184,7 +3180,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let config = |rel: bool| one_shard_config(dir.path(), rel);
         serve_on(config(true), dir.path(), fill_table_and_key);
-        let entry = replace_catalog_entry(&config(true), UNKNOWN_CATALOG_ENTRY);
+        let entry = replace_catalog_entry(&config(true), 0, UNKNOWN_CATALOG_ENTRY);
         assert_eq!(relational_keys(&config(true)), [3, 3, 1]);
 
         let err = halted_start(config(true), dir.path());
@@ -3208,8 +3204,43 @@ mod tests {
             assert_eq!(request(addr, &select).await.0, 503);
         });
 
-        replace_catalog_entry(&config(true), &entry);
+        replace_catalog_entry(&config(true), 0, &entry);
         serve_on(config(true), dir.path(), assert_table_has_three_rows);
+    }
+
+    // An unreadable entry on shard 1 alone stops the whole server and names
+    // that shard's directory; without the relational engine it starts.
+    #[test]
+    fn halted_start_of_one_shard_stops_the_server() {
+        use crate::control::slots::domain_name_for_shard;
+        let names = [domain_name_for_shard(0, 2, 5), domain_name_for_shard(1, 2, 5)];
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |rel: bool| {
+            let mut cfg = test_config(dir.path());
+            cfg.rel.enabled = rel;
+            cfg.multicore.shards = 2;
+            cfg
+        };
+        serve_on(config(true), dir.path(), |addr| async move {
+            for name in names {
+                let create = json!({ "name": name }).to_string();
+                assert_eq!(request(addr, &with_body("POST", "/store-api/domains", &create)).await.0, 201);
+                let table = sql_body("CREATE TABLE t (id INTEGER PRIMARY KEY)");
+                assert_eq!(request(addr, &with_body("POST", &format!("/store-api/rel/{name}/sql"), &table)).await.0, 200);
+            }
+        });
+        replace_catalog_entry(&config(true), 1, UNKNOWN_CATALOG_ENTRY);
+
+        let err = halted_start(config(true), dir.path());
+        assert_eq!(exit_code(&err), 5, "{err:#}");
+        let instance = layout::shard_dir(Path::new(&config(true).rel.sstable_dir), 1);
+        assert!(instance.ends_with("shard_1"), "{}", instance.display());
+        let text = format!("{err:#}");
+        assert!(text.contains(&format!("unusable data in {}: ", instance.display())), "{text}");
+
+        serve_on(config(false), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &get("/health")).await.0, 200);
+        });
     }
 
     /// A finished backup of everything, users included; its id.
@@ -3251,7 +3282,7 @@ mod tests {
             run_sql(addr, "INSERT INTO t (city) VALUES ('Porto')").await;
             id
         });
-        replace_catalog_entry(&config(true), UNKNOWN_CATALOG_ENTRY);
+        replace_catalog_entry(&config(true), 0, UNKNOWN_CATALOG_ENTRY);
         assert_eq!(exit_code(&halted_start(config(true), dir.path())), 5);
         let fresh = serve_on(config(false), dir.path(), |addr| async move {
             assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k2", "v2")).await.0, 200);

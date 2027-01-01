@@ -3130,7 +3130,7 @@ mod tests {
         use crate::control::resources::{tests::{FakeProbe, GB}, NoRoomToRecover};
         use crate::engines::lsm::format_upgrade::{size_to_convert, test_go_on, test_stop_after};
         let dir = old_data_directory();
-        let at =|name: &str| dir.path().join(name);
+        let at = |name: &str| dir.path().join(name);
         let size = |name: &str| std::fs::metadata(at(name)).unwrap().len();
         let logs = || -> u64 {
             let dirs = ["sys/wal", "luradb.wal", "json.wal", "rel.wal"];
@@ -3171,6 +3171,14 @@ mod tests {
             assert!(files() == before, "{free} bytes free");
         }
         assert!(needed < logs() + system + sizes.iter().map(|(tables, vlog)| grown(*tables) + vlog).sum::<u64>());
+
+        // A table no manifest names goes only when its store has its turn,
+        // here after the largest one.
+        let unused = at("json_sstables/shard_0/sstable_000099.sst");
+        std::fs::write(&unused, vec![0; 1 << 20]).unwrap();
+        refused(needed - 1);
+        assert!(files() == before);
+        std::fs::remove_file(unused).unwrap();
 
         // Past the seven steps of the system store, in the key-value store.
         probe.set_free(dir.path(), needed);

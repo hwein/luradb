@@ -211,13 +211,6 @@ fn read_log(bytes: &[u8]) -> std::result::Result<Log, String> {
     Ok(log)
 }
 
-/// The manifest in the file `bytes`, if it marks an unfinished conversion.
-pub(crate) fn marked_manifest(bytes: &[u8]) -> Option<(Manifest, UpgradeMarks)> {
-    let manifest = read_log(bytes).ok()?.manifest;
-    let marks = manifest.upgrade?;
-    Some((manifest, marks))
-}
-
 /// The length and the CRC-32 in the header of the record that opens `bytes`,
 /// and what follows the header.
 fn split_record(bytes: &[u8]) -> Option<(usize, u32, &[u8])> {
@@ -502,6 +495,20 @@ impl ManifestManager {
         Err(DamagedData::store_file(&self.manifest_path, what).into())
     }
 
+    /// The log in `bytes`, the content of the manifest file.
+    fn parse(&self, bytes: &[u8]) -> Result<Log> {
+        let log = read_log(bytes).map_err(|reason| self.damage(reason))?;
+        self.check_flushed_lsn(log.manifest.flushed_lsn)?;
+        Ok(log)
+    }
+
+    /// The manifest in `bytes`, the content of its file, if it marks an
+    /// unfinished conversion.
+    pub(crate) fn marked(&self, bytes: &[u8]) -> Result<Option<(Manifest, UpgradeMarks)>> {
+        let manifest = self.parse(bytes)?.manifest;
+        Ok(manifest.upgrade.map(|marks| (manifest, marks)))
+    }
+
     /// Loads the manifest from disk and seeds the stale-save guard from its
     /// version. `None` is a new store: no manifest and no SSTables. Fails
     /// with [`DamagedData`] if the manifest is missing beside SSTables, its
@@ -516,8 +523,7 @@ impl ManifestManager {
             let path = self.manifest_path.display();
             bail!("the manifest {path} has the previous format; opening its store converts it");
         }
-        let log = read_log(&bytes).map_err(|reason| self.damage(reason))?;
-        self.check_flushed_lsn(log.manifest.flushed_lsn)?;
+        let log = self.parse(&bytes)?;
         if log.end < bytes.len() {
             tracing::info!(
                 "the manifest {} ends in an incomplete record from an interrupted save; the next save removes it",

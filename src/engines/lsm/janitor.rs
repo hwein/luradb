@@ -509,9 +509,10 @@ impl Janitor {
         self.version.install(|v| v.with_active_vlog(vlog, watermark));
     }
 
-    /// Collects the live values every SSTable points to.
+    /// Collects the live values every SSTable of `manifest` points to.
     ///
-    /// Unreadable tables are skipped so a single bad file cannot stall GC forever.
+    /// Skips a table whose file cannot be read: a compaction may have deleted
+    /// it since `manifest` was taken. A damaged one fails the cycle.
     async fn collect_live_pointers(&self, manifest: &Manifest) -> Result<Vec<LiveValue>> {
         let mut live: Vec<LiveValue> = Vec::new();
 
@@ -524,8 +525,10 @@ impl Janitor {
                         continue;
                     }
                 };
-                let mut reader = SSTableReader::open(data)?;
-                reader.set_file(meta.file_id, self.file_manager.file_path(meta.file_id));
+                let path = self.file_manager.file_path(meta.file_id);
+                let mut reader = SSTableReader::open(data)
+                    .map_err(|e| LsmStorageEngine::sstable_open_error(meta.file_id, &path, e))?;
+                reader.set_file(meta.file_id, path);
                 Self::collect_table_pointers(&reader, &mut live)?;
             }
         }
@@ -554,11 +557,11 @@ impl Janitor {
         Ok(())
     }
 
-    /// Copies every live value that matches its checksum into `target`,
-    /// returning the
-    /// `(source generation, old offset) → new offset` remap. Keying on the
-    /// generation makes the remap collision-free against pointers that already
-    /// live in the target generation.
+    /// Copies every live value into `target`, returning the `(source
+    /// generation, old offset) → new offset` remap; the first value that does
+    /// not match its checksum ends the cycle. Keying on the generation makes
+    /// the remap collision-free against pointers that already live in the
+    /// target generation.
     async fn copy_live_values(
         &self,
         live: &[LiveValue],
@@ -630,9 +633,7 @@ impl Janitor {
         remap: &HashMap<(u32, u64), u64>,
         new_id: u32,
     ) -> Result<SSTableMetadata> {
-        let data = self.file_manager.read_sstable(meta.file_id).await?;
-        let mut reader = SSTableReader::open(data)?;
-        reader.set_file(meta.file_id, self.file_manager.file_path(meta.file_id));
+        let reader = LsmStorageEngine::open_sstable_reader(&self.file_manager, meta.file_id, false).await?;
 
         // Not `count()`: the iterator repeats the error of a damaged block.
         let entries = reader.iter().try_fold(0, |entries, entry| entry.map(|_| entries + 1))?;
@@ -1008,6 +1009,23 @@ mod tests {
             assert_eq!(damaged.path, table);
             let what = format!("SSTable {} cannot be read (checksum mismatch in the data block at offset 0", meta.file_id);
             assert!(damaged.what.starts_with(&what), "{err:#}");
+        })
+    }
+
+    #[test]
+    fn table_checksum_a_damaged_footer_fails_the_rebuild_with_its_path() {
+        use crate::engines::lsm::engine::tests::{damage, flip_bit, footer_offset};
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let fx = gc_fixture(dir.path()).await;
+            let meta = fx.janitor.manifest.read().get_level(0)[0].clone();
+            let table = fx.janitor.file_manager.file_path(meta.file_id);
+            flip_bit(&table, footer_offset(&std::fs::read(&table).unwrap()));
+
+            let rebuilt = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), 2).await;
+            let (path, text) = damage(rebuilt.unwrap_err());
+            assert_eq!(path, table);
+            assert!(text.contains("cannot be read (checksum mismatch in the footer)"), "{text}");
         })
     }
 

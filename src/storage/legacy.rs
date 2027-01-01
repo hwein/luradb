@@ -64,9 +64,11 @@ pub struct Entry {
 }
 
 /// Every entry of the SSTable with the content `raw`, in file order.
-pub fn table_entries(raw: &[u8]) -> Result<Vec<Entry>> {
+pub fn table_entries(raw: Vec<u8>) -> Result<Vec<Entry>> {
     let mut bytes: AlignedVec = AlignedVec::with_capacity(raw.len());
-    bytes.extend_from_slice(raw);
+    bytes.extend_from_slice(&raw);
+    // Before the entries are copied out, which take as much again.
+    drop(raw);
 
     let Some(footer_end) = bytes.len().checked_sub(8) else { bail!("SSTable data too short") };
     let footer_offset = u64::from_le_bytes(bytes[footer_end..].try_into()?) as usize;
@@ -185,7 +187,7 @@ mod tests {
         tables
             .map(|meta| {
                 let raw = std::fs::read(dir.join(format!("sst/sstable_{:06}.sst", meta.file_id))).unwrap();
-                let entries = table_entries(&raw).unwrap();
+                let entries = table_entries(raw).unwrap();
                 assert_eq!(entries.iter().map(|entry| entry.timestamp.as_u64()).max(), Some(meta.max_timestamp));
                 entries.into_iter().map(|entry| (entry.user_key, shown(entry.value))).collect()
             })
@@ -229,7 +231,7 @@ mod tests {
         let mut table = std::fs::read(fixture("data-dir").join("rel_sstables/shard_0/sstable_000000.sst")).unwrap();
         let prefix = b"ROW:ebada5168620c5fe:";
         let rows = |table: &[u8]| -> Vec<Entry> {
-            table_entries(table).unwrap().into_iter().filter(|entry| entry.user_key.starts_with(prefix)).collect()
+            table_entries(table.to_vec()).unwrap().into_iter().filter(|entry| entry.user_key.starts_with(prefix)).collect()
         };
         let encoded_len = rows(&table)[0].user_key.len() + 8;
         let places: Vec<usize> = (0..table.len()).filter(|at| table[*at..].starts_with(prefix)).collect();
@@ -248,7 +250,7 @@ mod tests {
     #[test]
     fn legacy_tables_reject_what_does_not_parse() {
         let intact = std::fs::read(fixture("store").join("sst/sstable_000001.sst")).unwrap();
-        let error = |bytes: &[u8]| table_entries(bytes).unwrap_err().to_string();
+        let error = |bytes: &[u8]| table_entries(bytes.to_vec()).unwrap_err().to_string();
         assert_eq!(error(&intact[..7]), "SSTable data too short");
         assert_eq!(error(&[0xFF; 8]), "Invalid footer offset");
         assert!(error(&[0; 8]).starts_with("Footer validation failed"));

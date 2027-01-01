@@ -497,15 +497,16 @@ impl OldStore {
     }
 }
 
-/// The stores of `engines` in the previous data format: of a shard or, in a
-/// data directory without shard directories, of the engine.
+/// The stores of `engines` in the previous data format, in the order the
+/// start converts them: of a shard or, in a data directory without shard
+/// directories, of the engine.
 fn old_stores(engines: &[EngineFiles]) -> Vec<OldStore> {
     let mut stores = Vec::new();
     for engine in engines {
-        let shards = std::fs::read_dir(&engine.sstables).into_iter().flatten().flatten().filter_map(|entry| {
-            let shard = entry.file_name().to_str()?.strip_prefix("shard_")?.parse().ok()?;
-            Some((shard_file(&engine.vlog, shard), shard_dir(&engine.sstables, shard)))
-        });
+        let names = std::fs::read_dir(&engine.sstables).into_iter().flatten().flatten().map(|entry| entry.file_name());
+        let mut shards: Vec<usize> = names.filter_map(|name| name.to_str()?.strip_prefix("shard_")?.parse().ok()).collect();
+        shards.sort_unstable();
+        let shards = shards.into_iter().map(|shard| (shard_file(&engine.vlog, shard), shard_dir(&engine.sstables, shard)));
         for (vlog, sstables) in std::iter::once((engine.vlog.clone(), engine.sstables.clone())).chain(shards) {
             if let Some(size) = size_to_convert(&vlog, &sstables) {
                 stores.push(OldStore { vlog, sstables, size, system: engine.system });
@@ -513,6 +514,22 @@ fn old_stores(engines: &[EngineFiles]) -> Vec<OldStore> {
         }
     }
     stores
+}
+
+/// The bytes the conversion of `stores`, in their order, needs on the volume
+/// `on_volume` tells. Each store deletes what an interrupted conversion left
+/// beside it, then converts and deletes its old files before the next one
+/// starts, so the neediest counts. The first compaction of the system store
+/// can run beside the conversion of the others.
+fn conversion_bytes(stores: &[OldStore], on_volume: impl Fn(&Path) -> bool) -> u64 {
+    let compacting = stores.iter().filter(|store| store.system && on_volume(&store.sstables));
+    let compaction: u64 = compacting.map(OldStore::new_sstables).sum();
+    let (mut needed, mut left) = (0, 0);
+    for store in stores {
+        left += store.left_on(&on_volume);
+        needed = (store.written_to(&on_volume) + compaction).saturating_sub(left).max(needed);
+    }
+    needed
 }
 
 /// How a probe value stands against its thresholds.
@@ -636,19 +653,7 @@ impl ResourceWatch {
                 .filter(|engine| on_volume(&engine.sstables) || on_volume(&engine.vlog))
                 .map(|engine| wal_bytes(&engine.wal))
                 .sum();
-            // One store after the other, each deletes its old files before
-            // the next: the largest counts. The first compaction of the
-            // system store can run beside the conversion of the others. Only
-            // the store that converts first can have been interrupted, and
-            // it first deletes what that left.
-            let largest = old_stores.iter().map(|store| store.written_to(&on_volume)).max().unwrap_or(0);
-            let compaction: u64 = old_stores
-                .iter()
-                .filter(|store| store.system && on_volume(&store.sstables))
-                .map(OldStore::new_sstables)
-                .sum();
-            let left: u64 = old_stores.iter().map(|store| store.left_on(&on_volume)).sum();
-            let conversion = (largest + compaction).saturating_sub(left);
+            let conversion = conversion_bytes(&old_stores, on_volume);
             let needed = logs + conversion;
             if volume.space.free < needed {
                 return Err(NoRoomToRecover {
@@ -1056,21 +1061,21 @@ fn existing(path: &Path) -> Option<PathBuf> {
 }
 
 /// The files of every engine whose recovery runs at the start, the system
-/// store's included.
+/// store's included, in the order the start opens them.
 fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
     let system_dir = base.join(&config.storage.system_dir);
     let mut engines = vec![
-        EngineFiles {
-            wal: base.join(&config.storage.wal_path),
-            vlog: base.join(&config.storage.vlog_path),
-            sstables: base.join(&config.storage.sstable_dir),
-            system: false,
-        },
         EngineFiles {
             wal: system_dir.join(system::WAL_FILE),
             vlog: system_dir.join(system::VLOG_FILE),
             sstables: system_dir.join(system::SSTABLE_DIR),
             system: true,
+        },
+        EngineFiles {
+            wal: base.join(&config.storage.wal_path),
+            vlog: base.join(&config.storage.vlog_path),
+            sstables: base.join(&config.storage.sstable_dir),
+            system: false,
         },
     ];
     if config.json.enabled {
@@ -1781,6 +1786,61 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&config.storage.wal_path).unwrap();
         std::fs::write(Path::new(&config.storage.wal_path).join("00000001.wal"), [0; 50]).unwrap();
         assert_eq!(needed_on(&config, &probe, &sstables), (50, false));
+    }
+
+    // What a store has left beside it is free for itself and the stores
+    // after it: the system store converts first, then those of the
+    // key-value, JSON and relational engines.
+    #[test]
+    fn format_upgrade_room_counts_what_is_left_only_from_its_store_on() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = config_in(dir.path());
+        (config.json.enabled, config.rel.enabled) = (true, true);
+        let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+        (config.json.sstable_dir, config.json.vlog_path) = (at("json_sstables"), at("json.vlog"));
+        (config.rel.sstable_dir, config.rel.vlog_path) = (at("rel_sstables"), at("rel.vlog"));
+        (config.json.wal_path, config.rel.wal_path) = (at("json.wal"), at("rel.wal"));
+        let data = dir.path().join("data");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsm-v0/data-dir");
+        crate::engines::lsm::format_upgrade::tests::copy_tree(&fixture, &data);
+        let probe = FakeProbe::new();
+        for root in [dir.path(), &data] {
+            probe.mount(root, 100 * GB, 50 * GB);
+        }
+
+        // Three logs of 16 bytes; the stores write 710, 2280, 680 and 1660
+        // bytes in this order, and the system store compacts 710.
+        for (store, left, conversion) in [
+            ("sys/sstables", 0, 2280 + 710),
+            ("sys/sstables", 1000, 2280 + 710 - 1000),
+            ("sys/sstables", 2990, 0),
+            ("sys/sstables", 10_000, 0),
+            ("sstables/shard_0", 1000, 2280 + 710 - 1000),
+            ("sstables/shard_0", 10_000, 710 + 710),
+            ("json_sstables/shard_0", 10_000, 2280 + 710),
+            ("rel_sstables/shard_0", 10_000, 2280 + 710),
+        ] {
+            let unused = data.join(store).join("sstable_000099.sst");
+            std::fs::write(&unused, vec![0; left]).unwrap();
+            assert_eq!(needed_on(&config, &probe, &data), (48 + conversion, conversion > 0), "{left} bytes in {store}");
+            std::fs::remove_file(unused).unwrap();
+        }
+    }
+
+    // The shards of an engine convert in the order of their numbers.
+    #[test]
+    fn format_upgrade_old_stores_come_in_the_order_they_convert() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = config_in(dir.path());
+        let stores = ["sys/sstables", "sstables/shard_0", "sstables/shard_2", "sstables/shard_10"];
+        let stores = stores.map(|store| dir.path().join("data").join(store));
+        for store in stores.iter().rev() {
+            std::fs::create_dir_all(store).unwrap();
+            std::fs::write(store.join("MANIFEST"), br#"{"levels": [], "version": 1}"#).unwrap();
+            std::fs::create_dir_all(dir.path().join("data").join(store.file_name().unwrap())).unwrap();
+        }
+        let found = old_stores(&engine_files(&config, Path::new("/")));
+        assert_eq!(found.iter().map(|store| &store.sstables).collect::<Vec<_>>(), stores.iter().collect::<Vec<_>>());
     }
 
     // Test 6: a job that keeps waiting for disk space logs its first skip

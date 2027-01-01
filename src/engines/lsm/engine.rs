@@ -8168,7 +8168,7 @@ pub(crate) mod tests {
             };
             hook.reached.notified().await;
             let at_hook = test_trace::steps(dir.path());
-            assert_eq!(at_hook, ["sync vlog/vlog.log.2", "sync vlog", "sync sst"]);
+            assert_eq!(at_hook, ["sync vlog", "sync vlog/vlog.log.2", "sync vlog", "sync sst"]);
 
             // Saves the manifest the GC changed in memory.
             engine.put(b"b", &vlog_value(b'b')).await.unwrap();
@@ -8289,7 +8289,7 @@ pub(crate) mod tests {
             };
             hook.reached.notified().await;
             let at_hook = test_trace::steps(dir.path());
-            assert_eq!(at_hook, ["sync sst"]);
+            assert_eq!(at_hook, [&format!("sync sst/sstable_{:06}.sst.tmp", second + 1), "sync sst"]);
 
             // Saves the manifest the compaction changed in memory.
             engine.put(b"c", b"3").await.unwrap();
@@ -8849,7 +8849,9 @@ pub(crate) mod tests {
             allow(&second_output);
 
             assert!(compacted.is_err());
-            assert_eq!(test_trace::steps(dir.path()), [format!("delete sst/sstable_{first_output:06}.sst")]);
+            let mut steps = test_trace::steps(dir.path());
+            steps.retain(|step| !step.ends_with(".sst.tmp"));
+            assert_eq!(steps, [format!("delete sst/sstable_{first_output:06}.sst")]);
             let mut tables: Vec<String> = std::fs::read_dir(&sst)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -8940,6 +8942,7 @@ pub(crate) mod tests {
             assert_eq!(
                 test_trace::steps(dir.path()),
                 [
+                    "sync new/data/vlog",
                     "sync new/data/vlog",
                     "sync new/data",
                     "sync new",
@@ -9113,12 +9116,20 @@ pub(crate) mod tests {
         haystack.windows(needle.len()).position(|window| window == needle).unwrap()
     }
 
-    /// The offset of the Bloom filter of the SSTable `bytes`, the third
-    /// number of its footer.
+    /// The number the SSTable `bytes` hold at `at`.
+    fn number_at(bytes: &[u8], at: usize) -> usize {
+        u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize
+    }
+
+    pub(crate) fn footer_offset(bytes: &[u8]) -> usize {
+        number_at(bytes, bytes.len() - 8)
+    }
+
+    /// The offset of the Bloom filter of the SSTable `bytes`, which its
+    /// footer's second handle starts with.
     fn filter_offset(bytes: &[u8]) -> usize {
-        let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
         let handle = std::mem::size_of::<rkyv::Archived<crate::storage::format::BlockHandle>>();
-        number(number(bytes.len() - 8) + handle)
+        number_at(bytes, footer_offset(bytes) + handle)
     }
 
     // A table damaged outside its data blocks stops the open as damage of
@@ -9140,6 +9151,35 @@ pub(crate) mod tests {
                 assert_eq!(path, table);
                 let what = format!("SSTable {id} cannot be read (checksum mismatch in the bloom filter)");
                 assert!(text.contains(&what), "{text}");
+            }
+        })
+    }
+
+    // A table damaged outside its data blocks while the engine has it open
+    // fails the cleanup with its file, and no later one runs.
+    #[test]
+    fn table_checksum_a_damaged_footer_index_or_filter_stops_the_cleanup() {
+        type Place = fn(&[u8]) -> usize;
+        crate::core::engine_runtime::block_on(async {
+            let places: [(Place, &str); 3] = [
+                (footer_offset, "footer"),
+                (|bytes| number_at(bytes, footer_offset(bytes)), "index block"),
+                (filter_offset, "bloom filter"),
+            ];
+            for (place, name) in places {
+                let dir = tempfile::TempDir::new().unwrap();
+                let engine = Arc::new(engine_split_with(dir.path(), with_mmap(false)).await.unwrap());
+                engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+                let id = flush_new_table(&engine).await;
+                let table = engine.file_manager.file_path(id);
+                flip_bit(&table, place(&std::fs::read(&table).unwrap()));
+
+                let janitor = engine.build_janitor(gc_always());
+                let (path, text) = damage(janitor.run_gc().await.map(drop).unwrap_err());
+                assert_eq!(path, table);
+                assert!(text.contains(&format!("SSTable {id} cannot be read (checksum mismatch in the {name})")), "{text}");
+                assert!(!janitor.run_gc().await.unwrap().ran);
+                assert_eq!(engine.version().vlog_ids(), [1]);
             }
         })
     }
@@ -9303,13 +9343,14 @@ pub(crate) mod tests {
         })
     }
 
-    // A generation whose creation a crash cut off starts empty, whatever the
-    // crash left behind the zeros; any other content is damage.
+    // A generation whose creation a crash cut off starts empty. The header is
+    // synced before the first value, so zeros in its place with anything
+    // behind them are damage, as is any other content; the file stays as it
+    // is then.
     #[test]
     fn value_checksum_a_torn_generation_header_starts_empty() {
         crate::core::engine_runtime::block_on(async {
-            let torn = [vec![0; 7], b"LURAVLG\x01\x02\0\0\0abc".to_vec(), [[0; 16].to_vec(), vec![b'x'; 4096]].concat()];
-            for content in torn {
+            for content in [vec![0; 7], b"LURAVLG\x01\x02\0\0\0abc".to_vec(), vec![0; 16]] {
                 let dir = tempfile::TempDir::new().unwrap();
                 let second = generation_path(&dir.path().join("vlog").join("vlog.log"), 2);
                 let log = crate::storage::test_log::LogLines::capture();
@@ -9333,10 +9374,13 @@ pub(crate) mod tests {
                 assert_eq!(engine.get(b"b").await.unwrap(), Some(vlog_value(b'b')));
                 drop(engine);
 
-                std::fs::write(&second, [b'x'; 16]).unwrap();
-                let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
-                assert_eq!(path, second);
-                assert!(text.contains("unknown format"), "{text}");
+                for damaged in [vec![b'x'; 16], vec![0; 17], [[0; 16].to_vec(), vec![b'x'; 4096]].concat()] {
+                    std::fs::write(&second, &damaged).unwrap();
+                    let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
+                    assert_eq!(path, second);
+                    assert!(text.contains("the value log cannot be read (unknown format)"), "{text}");
+                    assert!(std::fs::read(&second).unwrap() == damaged);
+                }
             }
         })
     }

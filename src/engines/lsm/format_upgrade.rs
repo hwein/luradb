@@ -13,7 +13,7 @@ use crate::engines::lsm::engine::LsmStorageEngine;
 use crate::engines::lsm::key::InternalKey;
 use crate::storage::file_manager::{is_temporary, parse_sstable_id, FileManager};
 use crate::storage::format::{DataBlockValue, ValuePointer};
-use crate::storage::manifest::{marked_manifest, Manifest, ManifestManager, SSTableMetadata, UpgradeMarks};
+use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata, UpgradeMarks};
 use crate::storage::sstable::{SSTableBuilder, SSTableSummary};
 use crate::storage::vlog::{self, discover_generations, generation_path, read_failure, refuse_damaged_store, VLogError};
 use crate::storage::{legacy, or_current, sync_dirs, DamagedData};
@@ -52,31 +52,71 @@ pub(crate) async fn prepare_store(
 
 /// Converts the store of `manifest` with its value log at `vlog_path` if it
 /// has the previous format, or finishes a conversion; `None` if there was
-/// nothing to do. Without a manifest it deletes the value logs: no SSTable
-/// names a value in them, and the write-ahead log holds every value itself.
+/// nothing to do. Fails with [`DamagedData`] over a manifest of neither
+/// format.
 pub async fn convert_store(vlog_path: &Path, manifest: &ManifestManager) -> Result<Option<UpgradeReport>> {
     let dir = manifest.dir();
     let Some(bytes) = manifest.read().await? else {
-        let unreferenced = generations(vlog_path)?;
-        for (_, path) in &unreferenced {
-            remove(path)?;
-        }
-        if !unreferenced.is_empty() {
-            let count = unreferenced.len();
-            tracing::info!("removed {count} value log files of {} that no SSTable references", dir.display());
-        }
+        set_aside_unopenable(vlog_path, dir).await?;
         return Ok(None);
     };
     let marked = if legacy::is_manifest(&bytes) {
         Some(write_converted(vlog_path, manifest, &bytes).await?)
     } else {
-        marked_manifest(&bytes)
+        manifest.marked(&bytes)?
     };
     let Some((converted, marks)) = marked else { return Ok(None) };
     let tables = converted.total_sstables();
     finish(vlog_path, manifest, converted, marks).await?;
     tracing::info!("converted the store in {}: {tables} SSTables", dir.display());
     Ok(Some(UpgradeReport { tables }))
+}
+
+/// Renames each value log next to `vlog_path` that would not open as its
+/// generation, in a store without a manifest in `sstable_dir`. Never deletes
+/// one: the SSTables that name its values may only be away.
+async fn set_aside_unopenable(vlog_path: &Path, sstable_dir: &Path) -> Result<()> {
+    let mut aside = Vec::new();
+    for (id, path) in generations(vlog_path)? {
+        if vlog::opens_as(&path, id).with_context(|| format!("cannot open the value log {}", path.display()))? {
+            continue;
+        }
+        let name = free_name(&suffixed(vlog_path, &format!("unreferenced.{id}")))?;
+        std::fs::rename(&path, &name).with_context(|| format!("cannot rename {} to {}", path.display(), name.display()))?;
+        aside.push(name.display().to_string());
+    }
+    if aside.is_empty() {
+        return Ok(());
+    }
+    sync_dirs(&[vlog_path.parent().unwrap_or(Path::new(""))]).await?;
+    tracing::warn!(
+        "set aside {} value log files that no SSTable in {} points to, as {}",
+        aside.len(),
+        sstable_dir.display(),
+        aside.join(", ")
+    );
+    Ok(())
+}
+
+/// `<path>`, or if a file has that name, `<path>.<n>` with the first free
+/// number.
+fn free_name(path: &Path) -> Result<PathBuf> {
+    let mut name = path.to_path_buf();
+    for n in 1.. {
+        if name.try_exists().with_context(|| format!("cannot look for {}", name.display()))? {
+            name = suffixed(path, &n.to_string());
+        } else {
+            break;
+        }
+    }
+    Ok(name)
+}
+
+/// `<path>.<suffix>`.
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{suffix}"));
+    PathBuf::from(name)
 }
 
 /// The bytes of a store of the previous format, and of what an interrupted
@@ -115,9 +155,7 @@ fn generations(vlog_path: &Path) -> Result<Vec<(u32, PathBuf)>> {
 
 /// The name of generation `id` until the new manifest is in place.
 fn copy_path(vlog_path: &Path, id: u32) -> PathBuf {
-    let mut name = vlog_path.as_os_str().to_os_string();
-    name.push(format!(".upgrade.{id}"));
-    PathBuf::from(name)
+    suffixed(vlog_path, &format!("upgrade.{id}"))
 }
 
 /// The value log files a conversion has written next to `vlog_path`, by
@@ -196,8 +234,7 @@ async fn write_converted(
         let path = files.file_path(table.file_id);
         let failed = |e| LsmStorageEngine::sstable_open_error(table.file_id, &path, e);
         let raw = files.read_sstable(table.file_id).await.map_err(failed)?;
-        let entries = legacy::table_entries(&raw).map_err(failed)?;
-        drop(raw);
+        let entries = legacy::table_entries(raw).map_err(failed)?;
         let (logs, base) = (Arc::clone(&logs), vlog_path.to_path_buf());
         let entries = tokio::task::spawn_blocking(move || convert_entries(entries, &logs, &base)).await??;
         let summary = write_table(&files, file_id, entries)
@@ -276,6 +313,8 @@ fn copy_generation(path: PathBuf, copy: &Path, new_id: u32) -> Result<OldLog> {
         len += read as u64;
     }
     target.sync_all().with_context(unwritable)?;
+    #[cfg(test)]
+    crate::storage::test_trace::record(copy, "sync");
     Ok(OldLog { path, file, len, new_id })
 }
 
@@ -603,6 +642,9 @@ pub(crate) mod tests {
             assert_eq!(
                 test_trace::steps(dir.path()),
                 [
+                    "sync vlog/vlog.log.upgrade.2",
+                    "sync sst/sstable_000003.sst.tmp",
+                    "sync sst/sstable_000004.sst.tmp",
                     "sync vlog",
                     "sync sst",
                     "save sst/MANIFEST",
@@ -710,6 +752,23 @@ pub(crate) mod tests {
                 assert_eq!(path, manifest_path(&dir));
                 assert!(text.contains(what), "{text}");
                 assert_eq!(std::fs::read(manifest_path(&dir)).unwrap(), manifest.as_bytes());
+            }
+        })
+    }
+
+    // A manifest of neither format is what is damaged, not the value log of
+    // the previous format beside it.
+    #[test]
+    fn format_upgrade_a_manifest_of_no_format_stops_before_the_value_log_opens() {
+        block_on(async {
+            for manifest in [b"not json".to_vec(), vec![0; 512]] {
+                let dir = fixture("store");
+                let values = std::fs::read(vlog_path(&dir)).unwrap();
+                std::fs::write(manifest_path(&dir), &manifest).unwrap();
+                let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
+                assert_eq!(path, manifest_path(&dir));
+                assert!(text.contains("the manifest cannot be read (unknown format)"), "{text}");
+                assert!(std::fs::read(vlog_path(&dir)).unwrap() == values);
             }
         })
     }
@@ -835,14 +894,83 @@ pub(crate) mod tests {
             let dir = TempDir::new().unwrap();
             std::fs::create_dir(dir.path().join("vlog")).unwrap();
             std::fs::write(vlog_path(&dir), [b'x'; 100]).unwrap();
-            let log = LogLines::capture();
             engine_split(dir.path()).await.unwrap();
-            assert_files(&dir, &loaded(&dir).await, &[(1, b"")]);
-            assert_eq!(log.with("removed 1 value log files of").len(), 1);
+            assert_eq!(std::fs::read(vlog_path(&dir)).unwrap(), vlog::header(1));
+            assert_eq!(std::fs::read(dir.path().join("vlog/vlog.log.unreferenced.1")).unwrap(), [b'x'; 100]);
+        })
+    }
 
+    // Without a manifest no value log is deleted: one that could not open
+    // goes aside, never over another file, the others stay as they are, and
+    // so does what an interrupted conversion left.
+    #[test]
+    fn format_upgrade_sets_value_logs_aside_that_cannot_open_without_a_manifest() {
+        block_on(async {
             let dir = TempDir::new().unwrap();
-            engine_split(dir.path()).await.unwrap();
-            assert_eq!(log.with("value log files of").len(), 1, "nothing to remove");
+            let logs = dir.path().join("vlog");
+            std::fs::create_dir(&logs).unwrap();
+            let second = [&vlog::header(2)[..], b"kept"].concat();
+            let files: [(&str, &[u8], &str); 10] = [
+                ("vlog.log", &[b'x'; 100], "vlog.log.unreferenced.1"),
+                ("vlog.log.2", &second, "vlog.log.2"),
+                ("vlog.log.3", &vlog::header(2), "vlog.log.unreferenced.3.2"),
+                ("vlog.log.4", b"", "vlog.log.4"),
+                ("vlog.log.5", &[0; 16], "vlog.log.5"),
+                ("vlog.log.6", &[0; 17], "vlog.log.unreferenced.6"),
+                ("vlog.log.7", &[b'x'; 16], "vlog.log.unreferenced.7"),
+                ("vlog.log.unreferenced.3", b"earlier", "vlog.log.unreferenced.3"),
+                ("vlog.log.unreferenced.3.1", b"later", "vlog.log.unreferenced.3.1"),
+                ("vlog.log.upgrade.9", b"copy", "vlog.log.upgrade.9"),
+            ];
+            for (name, content, _) in files {
+                std::fs::write(logs.join(name), content).unwrap();
+            }
+            let mut expected = files.map(|(_, content, name)| (name.to_string(), content.to_vec()));
+            expected.sort();
+
+            let log = LogLines::capture();
+            test_trace::watch(dir.path());
+            for _ in 0..2 {
+                assert_eq!(convert(&dir).await.unwrap(), None);
+                let names = file_names(&logs).unwrap();
+                let found: Vec<_> = names.into_iter().map(|name| (name.clone(), std::fs::read(logs.join(name)).unwrap())).collect();
+                assert_eq!(found, expected);
+                assert_eq!(test_trace::steps(dir.path()), ["sync vlog"]);
+            }
+            let aside = ["1", "3.2", "6", "7"].map(|end| logs.join(format!("vlog.log.unreferenced.{end}")).display().to_string());
+            let line = format!(
+                "WARN luradb::engines::lsm::format_upgrade: set aside 4 value log files that no SSTable in {} points to, as {}",
+                dir.path().join("sst").display(),
+                aside.join(", ")
+            );
+            assert_eq!(log.with("set aside"), [line]);
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_eq!(engine.version().vlog_ids(), [1, 2, 4, 5]);
+        })
+    }
+
+    // The SSTable directory of a store is empty for one start, as when its
+    // volume is not mounted: back in place, its values are there.
+    #[test]
+    fn format_upgrade_a_store_whose_tables_come_back_still_has_its_values() {
+        block_on(async {
+            let dir = TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            engine.shutdown().await;
+            drop(engine);
+            let (sst, away) = (dir.path().join("sst"), dir.path().join("away"));
+            std::fs::rename(&sst, &away).unwrap();
+            std::fs::create_dir(&sst).unwrap();
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_reads(&engine, &[(b"a", None)]).await;
+            drop(engine);
+            std::fs::remove_dir_all(&sst).unwrap();
+            std::fs::rename(&away, &sst).unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_reads(&engine, &[(b"a", Some(&vlog_value(b'a')))]).await;
         })
     }
 
@@ -899,6 +1027,7 @@ pub(crate) mod tests {
             convert(&dir).await.unwrap_err();
             test_go_on(dir.path());
             std::fs::write(sst.join("sstable_000009.sst.tmp"), [0; 5]).unwrap();
+            std::fs::write(dir.path().join("vlog/vlog.log.unreferenced.1"), [0; 7]).unwrap();
             let first = std::fs::metadata(FileManager::path_in(&sst, 8)).unwrap().len();
             let left = StoreSize { left_sstables: first + 5, left_value_logs: 16 + 12_288, ..whole };
             assert_eq!(size(), Some(left));

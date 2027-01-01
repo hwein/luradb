@@ -330,7 +330,10 @@ impl SSTableFileWriter {
             crate::storage::test_fault::check_sync(&temp_path).context("Failed to sync data")?;
             file.sync_all().await.context("Failed to sync data")?;
             #[cfg(test)]
-            crate::storage::test_fault::check(&final_path).context("Failed to rename file")?;
+            {
+                crate::storage::test_trace::record(&temp_path, "sync");
+                crate::storage::test_fault::check(&final_path).context("Failed to rename file")?;
+            }
             compio::fs::rename(&temp_path, &final_path).await.context("Failed to rename file")
         })
         .await

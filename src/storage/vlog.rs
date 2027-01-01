@@ -70,6 +70,37 @@ fn header_fault(found: &[u8; HEADER_LEN], id: u32) -> Option<String> {
     }
 }
 
+/// What a file that is to be a generation starts with.
+enum Start {
+    Header,
+    /// A crash cut its creation off: it is at most a header long and has none
+    /// yet. The header is synced before the first value goes behind it.
+    Torn,
+    /// Anything else, and what is wrong with it.
+    Fault(String),
+}
+
+impl Start {
+    /// The start of `file`, `len` bytes long, as generation `id`.
+    fn of(file: &std::fs::File, len: u64, id: u32) -> std::io::Result<Self> {
+        let mut found = [0; HEADER_LEN];
+        if len >= HEADER_LEN as u64 {
+            file.read_exact_at(&mut found, 0)?;
+        }
+        if len <= HEADER_LEN as u64 && found == [0; HEADER_LEN] {
+            return Ok(Self::Torn);
+        }
+        Ok(header_fault(&found, id).map_or(Self::Header, Self::Fault))
+    }
+}
+
+/// Whether [`VLog::open`] takes the file `path` as generation `id`.
+pub(crate) fn opens_as(path: &Path, id: u32) -> std::io::Result<bool> {
+    let file = std::fs::File::open(path)?;
+    let start = Start::of(&file, file.metadata()?.len(), id)?;
+    Ok(!matches!(start, Start::Fault(_)))
+}
+
 /// Append-only Value Log — one generation.
 pub struct VLog {
     /// Write handle; appends write positionally on the engine ring.
@@ -122,26 +153,21 @@ impl VLog {
         Self::open_file(path, id).await
     }
 
-    /// Checks the header, or writes it into an empty file. A file without
-    /// one, too short or with zeros in its place, is a generation whose
-    /// creation a crash cut off: no SSTable names a value in it, since a
-    /// flush syncs the value log first.
+    /// Checks the header, or writes it into a file whose creation did not get
+    /// that far, once the name of the file is durable: an SSTable may name
+    /// any generation with a header.
     async fn ensure_header(&self) -> anyhow::Result<()> {
         let failed = |error| VLogError::Open { path: self.path.clone(), error };
         let len = self.size();
-        let mut found = [0; HEADER_LEN];
-        if len >= HEADER_LEN as u64 {
-            self.reader.read_exact_at(&mut found, 0).map_err(failed)?;
+        match Start::of(&self.reader, len, self.id).map_err(failed)? {
+            Start::Header => return Ok(()),
+            Start::Torn => {}
+            Start::Fault(fault) => {
+                let what = format!("the value log cannot be read ({fault})");
+                return Err(DamagedData::store_file(&self.path, what).into());
+            }
         }
-        if found != [0; HEADER_LEN] {
-            return match header_fault(&found, self.id) {
-                Some(fault) => {
-                    let what = format!("the value log cannot be read ({fault})");
-                    Err(DamagedData::store_file(&self.path, what).into())
-                }
-                None => Ok(()),
-            };
-        }
+        crate::storage::sync_dirs(&[self.path.parent().unwrap_or(Path::new(""))]).await?;
         if len > 0 {
             tracing::info!(
                 "the value log {} has an incomplete header from an interrupted start; it starts empty",
@@ -428,6 +454,30 @@ mod tests {
             VLog::new(dir.path().join("other.vlog")).await.unwrap();
             VLog::new(dir.path().join("luradb.vlog.tmp")).await.unwrap();
             assert_eq!(discover_generations(&base).unwrap(), vec![1, 2]);
+        })
+    }
+
+    // A generation gets its header only once its name is durable, so the next
+    // open repeats a sync that failed; one with a header needs none.
+    #[test]
+    fn value_checksum_a_generation_with_a_header_has_a_durable_name() {
+        use crate::storage::{test_fault, test_trace};
+        engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = dir.path().join("vlog.2");
+            test_fault::fail_syncs_of(dir.path());
+            let opened = VLog::open(&path, 2).await;
+            test_fault::allow_syncs_of(dir.path());
+            let text = format!("{:#}", opened.err().expect("the directory does not sync"));
+            assert!(text.starts_with(&format!("sync {}: ", dir.path().display())), "{text}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"");
+
+            test_trace::watch(dir.path());
+            for _ in 0..2 {
+                assert_eq!(VLog::open(&path, 2).await.unwrap().size(), 16);
+                assert_eq!(test_trace::steps(dir.path()), ["sync ."]);
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), header(2));
         })
     }
 

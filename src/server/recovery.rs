@@ -8,9 +8,8 @@ use crate::auth::{PREFIX_PERM, PREFIX_USER};
 use crate::control::slots;
 use crate::core::wal::{WalEntry, WriteAheadLog};
 use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine, Recovery};
-use crate::storage::file_manager::FileManager;
-use crate::storage::manifest::ManifestManager;
-use crate::storage::vlog::{refuse_damaged_store, VLog};
+use crate::engines::lsm::format_upgrade::prepare_store;
+use crate::storage::vlog::VLog;
 use crate::storage::{DamagedData, WAL_REMEDY};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
@@ -68,9 +67,7 @@ pub(crate) async fn open_instance(
     if !vlog_dir.as_os_str().is_empty() {
         std::fs::create_dir_all(vlog_dir).with_context(|| format!("create {}", vlog_dir.display()))?;
     }
-    let file_manager = Arc::new(FileManager::new(&sstable_dir).await?);
-    let manifest_manager = Arc::new(ManifestManager::new(&sstable_dir));
-    refuse_damaged_store(&vlog_path, &manifest_manager)?;
+    let (file_manager, manifest_manager) = prepare_store(&vlog_path, &sstable_dir).await?;
     let vlog = Arc::new(VLog::new(&vlog_path).await?);
     let options = LsmEngineOptions { recovery: Recovery::External, shard: shard as u16, ..options };
     LsmStorageEngine::new(wal, files.wal.clone(), vlog, vlog_path, file_manager, manifest_manager, options).await
@@ -95,6 +92,8 @@ mod tests {
     use crate::engines::lsm::reader::GetResult;
     use crate::engines::lsm::hlc::HLCTimestamp;
     use crate::engines::StorageEngine;
+    use crate::storage::file_manager::FileManager;
+    use crate::storage::manifest::ManifestManager;
 
     fn files(dir: &Path) -> EngineFiles {
         EngineFiles { wal: dir.join("wal"), vlog: dir.join("vlog"), sstables: dir.join("sstables") }
@@ -597,9 +596,13 @@ mod tests {
             let domains = [domain_name_for_shard(0, 1, 4), "default".to_string()];
             let own = files(&base.path().join("own"));
             crash_after_writes(&own, &domains).await;
-            // The shard layout as the first start leaves it: the value log in shard_0/.
+            // The shard layout as the first start leaves it: the value log and
+            // the manifest in shard_0/.
             let shared = files(&base.path().join("shared"));
             std::fs::create_dir_all(base.path().join("shared/shard_0")).unwrap();
+            let shared_sstables = layout::shard_dir(&shared.sstables, 0);
+            std::fs::create_dir_all(&shared_sstables).unwrap();
+            std::fs::copy(own.sstables.join("MANIFEST"), shared_sstables.join("MANIFEST")).unwrap();
             std::fs::copy(&own.wal, &shared.wal).unwrap();
             std::fs::copy(&own.vlog, layout::shard_file(&shared.vlog, 0)).unwrap();
 

@@ -17,6 +17,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `GET /store-api/json/{domain}/count` returns the number of documents of a JSON domain, and `GET`, `PUT` and `DELETE /store-api/json/{domain}/documents/count` address the document with the key `count` like any other document, also through the MCP tools, so `GET …/documents/count` no longer counts and returns that document or 404.
 - The Docker compose file gives LuraDB 90 seconds to stop before Docker kills it.
 - **BREAKING** API: `DELETE /store-api/auth/users/{name}` and `POST /store-api/auth/users/{name}/rotate-key` answer 409 Conflict for an admin listed in [[auth.admins]].
+- **BREAKING** The first start converts the SSTables, value logs and manifests of an existing data directory once; earlier versions cannot start on the converted data directory.
 
 ### Fixed
 
@@ -85,6 +86,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** A start stops with exit code 5 and names the file when a manifest, a value log or an SSTable file of the data directory is missing or damaged.
 - **BREAKING** A start stops with exit code 5 and names the record when a user, permission, OAuth, domain or JSON index record cannot be read and cannot be rebuilt from another source; an engine's domain record of an active domain and configured admins are rewritten with a warning.
 - **BREAKING** A start stops with exit code 5 and names the file when a write-ahead log misses a segment, holds records out of order or a key of no domain, or a log or manifest holds an LSN above the highest one a log can reach; --migrate-shards stops the same way on a missing segment or a key of no domain.
+- **BREAKING** Checksums over SSTables, values and manifests report damaged data with its file; a start stops on it with exit code 5.
 - Admins from [[auth.admins]] keep their creation time across restarts.
 
 ### Security

@@ -680,15 +680,14 @@ impl SSTableReader {
         max_inv_ts: Option<u64>,
     ) -> impl Iterator<Item = Result<(Vec<u8>, Timestamp, DataBlockValue)>> + 'a {
         let prefix = InternalKey::encode_prefix(prefix);
+        let blocks = self.iter_blocks(self.prefix_blocks(&prefix));
         // The start block may open before the range: those entries are
-        // skipped. Behind the range, none match.
-        let range_entries = self
-            .iter_blocks(self.prefix_blocks(&prefix))
-            .skip_while({
-                let prefix = prefix.clone();
-                move |entry| entry.as_ref().is_ok_and(|(key, _)| *key < &*prefix)
-            })
-            .take_while(move |entry| entry.as_ref().map_or(true, |(key, _)| key.starts_with(&prefix)));
+        // skipped. An error is passed on wherever it comes up.
+        let in_range = move |entry: &Result<(&[u8], DataBlockValue)>| {
+            entry.as_ref().map_or(true, |(key, _)| key.starts_with(&prefix))
+        };
+        let before = in_range.clone();
+        let range_entries = blocks.skip_while(move |entry| !before(entry)).take_while(in_range);
 
         range_entries.filter_map(move |entry| {
             let (encoded_key, dbv) = match entry {
@@ -1831,6 +1830,26 @@ mod tests {
 
         let (_, ts) = reader.get_with_cache_and_ts(&encode(b"m", 15), &cache)?.expect("m@10 is visible at 15");
         assert_eq!(ts, Timestamp::new(10));
+        Ok(())
+    }
+
+    // A key whose versions are all newer than the snapshot ends its block:
+    // the next block, which opens with another key, is not read. A version
+    // written at the snapshot is visible.
+    #[test]
+    fn test_reads_at_a_snapshot_end_at_the_last_version_of_the_key() -> anyhow::Result<()> {
+        let mut versions = numbered("a:", MAX_ENTRIES_PER_BLOCK - 1);
+        versions.push(version("m", 20, true));
+        versions.extend(numbered("z:", 10));
+        let reader = build_table(versions)?;
+        assert_eq!(reader.index.entries.len(), 2, "layout precondition");
+
+        assert_eq!(reader.get(&encode(b"m", 19))?, None);
+        assert_eq!(reader.blocks_read.load(Ordering::Relaxed), 1);
+        assert!(reader.get(&encode(b"m", 20))?.is_some());
+
+        let visible_at = |ts| reader.keys_with_prefix_at(b"m", Timestamp::new(ts).inverted()).count();
+        assert_eq!((visible_at(19), visible_at(20)), (0, 1));
         Ok(())
     }
 

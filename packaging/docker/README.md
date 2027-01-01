@@ -108,6 +108,15 @@ startup.
 
 docker compose stop gives LuraDB 90 seconds (stop_grace_period in compose.yaml) to cancel running backups, restores and JSON re-indexes and to flush its data; after that Docker kills it, and the next start recovers from the write-ahead log.
 
+## Update
+
+Take a backup first: the first start of a new version can convert the data in
+the `data` volume, and an earlier version does not start on it afterwards.
+The server answers no request during the conversion, so the healthcheck
+reports the container unhealthy until the conversion ends; Docker does not
+restart it for that. `docker compose logs -f luradb` shows the progress. See
+"Update" in [INSTALL.md](../INSTALL.md).
+
 ## Exit codes and restarts
 
 The stock `compose.yaml` sets no `restart:` policy, so a stopped container
@@ -116,9 +125,9 @@ stays stopped. LuraDB stops with its own exit code in three cases:
 - **3:** the disk reported an error while making written data durable
   (`fsync`). A new start recovers every confirmed write from the
   write-ahead log, so restarting is right.
-- **4:** at the start, a volume has less free space than the recovery needs
-  (`not enough free disk space to recover`). Every further start fails the
-  same way until space is freed.
+- **4:** at the start, a volume has less free space than the recovery or the
+  conversion of older data needs (`not enough free disk space to recover`).
+  Every further start fails the same way until space is freed.
 - **5:** at the start, data the start needs is missing, unreadable or
   inconsistent (`unusable data in <path>: …`). Every further start stops
   the same way; the message names the file or record and the way out, see

@@ -2,23 +2,38 @@
 //!
 //! The manifest tracks which SSTables exist at which levels,
 //! enabling recovery after crashes.
+//!
+//! The file is a log: the magic, then records of a length, a CRC-32 and a
+//! [`ManifestEdit`]. The first record is a snapshot, the change from an empty
+//! manifest; each later one is the change a save made.
 
-use crate::core::engine_runtime::spawn_io;
+use crate::core::engine_runtime::{self, spawn_io};
 use crate::core::wal::MAX_LSN;
 use crate::engines::lsm::key::{InternalKey, Timestamp};
 use crate::storage::file_manager::parse_sstable_id;
-use crate::storage::DamagedData;
-use serde::{Serialize, Deserialize};
+use crate::storage::{legacy, DamagedData};
+use rkyv::util::AlignedVec;
+use rkyv::{rancor, Archive, Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use anyhow::{Result, Context};
+use anyhow::{bail, Result, Context};
 use compio::fs::OpenOptions;
 use compio::io::AsyncWriteAtExt;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+const MAGIC: [u8; 8] = *b"LURAMAN\x01";
+
+/// Bytes of a record before its payload: length and CRC-32.
+const RECORD_HEADER_LEN: usize = 8;
+
+/// The records may take this much more than twice the snapshot before a save
+/// writes the file anew as one.
+const MANIFEST_REWRITE_SLACK: u64 = 64 * 1024;
 
 /// Metadata for a single SSTable.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct SSTableMetadata {
     /// File ID of the SSTable
     pub file_id: u64,
@@ -37,14 +52,218 @@ pub struct SSTableMetadata {
 
     /// Highest MVCC write timestamp (raw HLC value) stored in this SSTable.
     /// Read at startup to seed the HLC; the inverted key
-    /// order makes it underivable from `largest_key`. Manifests written
-    /// before this field load as 0.
-    #[serde(default)]
+    /// order makes it underivable from `largest_key`. 0 for a table whose
+    /// manifest was written before this field.
     pub max_timestamp: u64,
 }
 
+/// Marks a store whose conversion from the previous data format has to clear
+/// up: the files below these numbers are the old ones.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq)]
+pub struct UpgradeMarks {
+    pub first_generation: u32,
+    pub first_sstable: u64,
+}
+
+/// The change one record makes: the tables it removes, then those it adds,
+/// in ascending position.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+pub(crate) struct ManifestEdit {
+    pub version: u64,
+    pub flushed_lsn: u64,
+    pub removed: Vec<u64>,
+    pub added: Vec<AddedTable>,
+    /// Only in a snapshot.
+    pub upgrade: Option<UpgradeMarks>,
+}
+
+/// A table at its place in the manifest once the change is made.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+pub(crate) struct AddedTable {
+    pub level: u32,
+    pub position: u64,
+    pub table: SSTableMetadata,
+}
+
+impl ManifestEdit {
+    /// What turns `old` into `new`, as long as the tables they share keep
+    /// their order.
+    fn between(old: &Manifest, new: &Manifest) -> Self {
+        fn tables(manifest: &Manifest) -> impl Iterator<Item = (usize, usize, &SSTableMetadata)> {
+            let levels = manifest.levels.iter().enumerate();
+            levels.flat_map(|(level, tables)| tables.iter().enumerate().map(move |(position, table)| (level, position, table)))
+        }
+        let places = |manifest| -> HashMap<u64, (usize, &SSTableMetadata)> {
+            tables(manifest).map(|(level, _, table)| (table.file_id, (level, table))).collect()
+        };
+        let (held, kept) = (places(old), places(new));
+        let removed = tables(old).filter(|(level, _, table)| kept.get(&table.file_id) != Some(&(*level, *table)));
+        let added = tables(new).filter(|(level, _, table)| held.get(&table.file_id) != Some(&(*level, *table)));
+        Self {
+            version: new.version,
+            flushed_lsn: new.flushed_lsn,
+            removed: removed.map(|(_, _, table)| table.file_id).collect(),
+            added: added
+                .map(|(level, position, table)| AddedTable {
+                    level: level as u32,
+                    position: position as u64,
+                    table: table.clone(),
+                })
+                .collect(),
+            upgrade: None,
+        }
+    }
+
+    /// The first record of a file that holds `manifest`.
+    fn snapshot(manifest: &Manifest) -> Self {
+        Self { upgrade: manifest.upgrade, ..Self::between(&Manifest::new(), manifest) }
+    }
+
+    /// Makes the change in `manifest`; says what contradicts it otherwise.
+    fn apply(self, manifest: &mut Manifest) -> std::result::Result<(), String> {
+        if self.version < manifest.version {
+            return Err("lowers the version".to_string());
+        }
+        for id in self.removed {
+            let place = manifest.levels.iter_mut().find_map(|tables| {
+                let position = tables.iter().position(|table| table.file_id == id)?;
+                Some((tables, position))
+            });
+            let Some((tables, position)) = place else {
+                return Err(format!("removes SSTable {id}, which is not listed"));
+            };
+            tables.remove(position);
+        }
+        for AddedTable { level, position, table } in self.added {
+            let (level, position) = (level as usize, position as usize);
+            if manifest.levels.len() <= level {
+                manifest.levels.resize(level + 1, Vec::new());
+            }
+            if position > manifest.levels[level].len() {
+                return Err(format!("places SSTable {} beyond the end of level {level}", table.file_id));
+            }
+            manifest.levels[level].insert(position, table);
+        }
+        manifest.version = self.version;
+        manifest.flushed_lsn = self.flushed_lsn;
+        manifest.upgrade = manifest.upgrade.or(self.upgrade);
+        Ok(())
+    }
+}
+
+/// `edit` as a record of the file.
+pub(crate) fn encode_record(edit: &ManifestEdit) -> Result<Vec<u8>> {
+    let payload = rkyv::to_bytes::<rancor::Error>(edit).context("Failed to serialize manifest")?;
+    let len = u32::try_from(payload.len()).context("Failed to serialize manifest")?;
+    Ok([&len.to_le_bytes()[..], &crc32fast::hash(&payload).to_le_bytes(), &payload].concat())
+}
+
+/// A manifest file as [`read_log`] finds it.
+struct Log {
+    manifest: Manifest,
+    /// The end of the last complete record.
+    end: usize,
+    /// The length of the first record.
+    snapshot_len: usize,
+}
+
+/// Reads the manifest in `bytes`, up to a record that an interrupted save
+/// left incomplete; says what is wrong with the file otherwise.
+fn read_log(bytes: &[u8]) -> std::result::Result<Log, String> {
+    if !bytes.starts_with(&MAGIC) {
+        return Err("unknown format".to_string());
+    }
+    let mut log = Log { manifest: Manifest::new(), end: MAGIC.len(), snapshot_len: 0 };
+    for n in 1.. {
+        let rest = &bytes[log.end..];
+        if n > 1 && rest.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let fault = |fault: &str| format!("record {n} {fault}");
+        let mismatch = || format!("checksum mismatch in record {n}");
+        let Some((len, checksum, payload)) = split_record(rest) else {
+            // A snapshot is synced before the file gets its name.
+            if n == 1 {
+                return Err(fault("cannot be decoded"));
+            }
+            break;
+        };
+        let Some(payload) = payload.get(..len) else {
+            if n == 1 || has_prefix_with(payload, checksum) {
+                return Err(mismatch());
+            }
+            break;
+        };
+        if crc32fast::hash(payload) != checksum {
+            return Err(mismatch());
+        }
+        let mut aligned: AlignedVec = AlignedVec::with_capacity(len);
+        aligned.extend_from_slice(payload);
+        let edit =
+            rkyv::from_bytes::<ManifestEdit, rancor::Error>(&aligned).map_err(|_| fault("cannot be decoded"))?;
+        edit.apply(&mut log.manifest).map_err(|contradiction| fault(&contradiction))?;
+        log.end += RECORD_HEADER_LEN + len;
+        if n == 1 {
+            log.snapshot_len = log.end - MAGIC.len();
+        }
+    }
+    check_tables(&log.manifest)?;
+    Ok(log)
+}
+
+/// The manifest in the file `bytes`, if it marks an unfinished conversion.
+pub(crate) fn marked_manifest(bytes: &[u8]) -> Option<(Manifest, UpgradeMarks)> {
+    let manifest = read_log(bytes).ok()?.manifest;
+    let marks = manifest.upgrade?;
+    Some((manifest, marks))
+}
+
+/// The length and the CRC-32 in the header of the record that opens `bytes`,
+/// and what follows the header.
+fn split_record(bytes: &[u8]) -> Option<(usize, u32, &[u8])> {
+    let (len, rest) = bytes.split_first_chunk::<4>()?;
+    let (checksum, rest) = rest.split_first_chunk::<4>()?;
+    Some((u32::from_le_bytes(*len) as usize, u32::from_le_bytes(*checksum), rest))
+}
+
+/// Whether `bytes` start with a payload of CRC-32 `checksum`: the record is
+/// complete and its length is what is damaged.
+fn has_prefix_with(bytes: &[u8], checksum: u32) -> bool {
+    let mut hasher = crc32fast::Hasher::new();
+    bytes.iter().any(|byte| {
+        hasher.update(std::slice::from_ref(byte));
+        hasher.clone().finalize() == checksum
+    })
+}
+
+/// Says which table of `manifest` contradicts the others or itself.
+fn check_tables(manifest: &Manifest) -> std::result::Result<(), String> {
+    let mut listed = HashSet::new();
+    for (level, tables) in manifest.levels.iter().enumerate() {
+        for table in tables {
+            let id = table.file_id;
+            if !listed.insert(id) {
+                return Err(format!("SSTable {id} is listed twice"));
+            }
+            if table.level != level {
+                return Err(format!("SSTable {id} is listed at level {level} but records level {}", table.level));
+            }
+            if table.smallest_key > table.largest_key {
+                return Err(format!("SSTable {id} has a smallest key above its largest key"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a file of `len` bytes has outgrown its first record of
+/// `snapshot_len` bytes.
+fn outgrown(len: u64, snapshot_len: u64) -> bool {
+    len > 2 * snapshot_len + MANIFEST_REWRITE_SLACK
+}
+
 /// The manifest contains all metadata about SSTables in the system.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Manifest {
     /// All SSTables organized by level
     /// levels[0] = L0, levels[1] = L1, etc.
@@ -55,19 +274,23 @@ pub struct Manifest {
 
     /// The LSN up to which every record of this instance's write-ahead log
     /// is in the SSTables listed here; recovery replays only the records
-    /// above it. Manifests written before this field load as 0.
-    #[serde(default)]
+    /// above it.
     pub flushed_lsn: u64,
+
+    /// Set while files of the store's previous data format may be left.
+    pub upgrade: Option<UpgradeMarks>,
 }
 
 impl Manifest {
     /// Creates a new empty manifest.
     pub fn new() -> Self {
-        Self {
-            levels: Vec::new(),
-            version: 0,
-            flushed_lsn: 0,
-        }
+        Self::default()
+    }
+
+    /// The levels without the empty ones at the end.
+    fn filled_levels(&self) -> &[Vec<SSTableMetadata>] {
+        let filled = self.levels.iter().rposition(|tables| !tables.is_empty()).map_or(0, |last| last + 1);
+        &self.levels[..filled]
     }
 
     /// Raises [`Self::flushed_lsn`] to `lsn`; never lowers it.
@@ -165,20 +388,51 @@ impl Manifest {
 pub struct ManifestManager {
     /// Path to the manifest file
     manifest_path: PathBuf,
+    /// A save's I/O task holds the lock to its end, even when the caller is
+    /// dropped.
+    saved: Arc<Mutex<Saved>>,
+}
+
+#[derive(Default)]
+struct Saved {
     /// Highest `Manifest.version` durably saved so far.
     /// `version` only grows under the caller's manifest write lock, so a
     /// save at or below this is a stale snapshot losing a race against a
     /// newer save already on disk -- guards against a lost update between
-    /// concurrent flush/compaction/GC saves. A save's I/O task holds the
-    /// lock until its rename, even when the caller is dropped.
-    last_saved_version: Arc<Mutex<u64>>,
+    /// concurrent flush/compaction/GC saves.
+    version: u64,
+    /// What the file is known to hold; `None` before the first load or save
+    /// and after a failed save.
+    durable: Option<Durable>,
+}
+
+struct Durable {
+    manifest: Manifest,
+    /// The end of the last record; an interrupted save may have left bytes
+    /// behind it.
+    len: u64,
+    snapshot_len: u64,
+}
+
+impl Durable {
+    /// The record that turns the file into `manifest`, and what it then
+    /// holds; `None` if it has to be written anew.
+    fn append(mut self, manifest: &Manifest) -> Result<Option<(Vec<u8>, Self)>> {
+        let edit = ManifestEdit::between(&self.manifest, manifest);
+        let record = encode_record(&edit)?;
+        self.len += record.len() as u64;
+        let same = edit.apply(&mut self.manifest).is_ok()
+            && self.manifest.filled_levels() == manifest.filled_levels()
+            && self.manifest.upgrade == manifest.upgrade;
+        Ok((same && !outgrown(self.len, self.snapshot_len)).then_some((record, self)))
+    }
 }
 
 impl ManifestManager {
     /// Creates a new manifest manager.
     pub fn new(base_dir: impl AsRef<Path>) -> Self {
         let manifest_path = base_dir.as_ref().join("MANIFEST");
-        Self { manifest_path, last_saved_version: Arc::new(Mutex::new(0)) }
+        Self { manifest_path, saved: Arc::default() }
     }
 
     /// The directory the manifest is renamed into.
@@ -224,95 +478,176 @@ impl ManifestManager {
         format!("cannot read the manifest {}", self.manifest_path.display())
     }
 
+    /// The bytes of the manifest file, `None` without one.
+    pub(crate) async fn read(&self) -> Result<Option<Vec<u8>>> {
+        let path = self.manifest_path.clone();
+        match spawn_io(async move { compio::fs::read(path).await }).await {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            bytes => bytes.map(Some).with_context(|| self.unreadable()),
+        }
+    }
+
+    /// The damage of a manifest that is unusable for `reason`.
+    pub(crate) fn damage(&self, reason: impl std::fmt::Display) -> anyhow::Error {
+        DamagedData::store_file(&self.manifest_path, format!("the manifest cannot be read ({reason})")).into()
+    }
+
+    /// Fails with [`DamagedData`] for a flushed LSN above [`MAX_LSN`].
+    pub(crate) fn check_flushed_lsn(&self, flushed: u64) -> Result<()> {
+        if flushed <= MAX_LSN {
+            return Ok(());
+        }
+        let what =
+            format!("the manifest holds the flushed LSN {flushed}, above {MAX_LSN}, the highest LSN a log can reach");
+        Err(DamagedData::store_file(&self.manifest_path, what).into())
+    }
+
     /// Loads the manifest from disk and seeds the stale-save guard from its
     /// version. `None` is a new store: no manifest and no SSTables. Fails
     /// with [`DamagedData`] if the manifest is missing beside SSTables, its
-    /// content is none or its flushed LSN is above [`MAX_LSN`].
+    /// content is none, contradicts itself or has a flushed LSN above
+    /// [`MAX_LSN`]. The record an interrupted save left incomplete at the end
+    /// does not count: what it was to save is in the write-ahead log.
     pub async fn load(&self) -> Result<Option<Manifest>> {
-        let path = self.manifest_path.clone();
-        let data = match spawn_io(async move { compio::fs::read(path).await }).await {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return self.missing_beside_sstables()?.map_or(Ok(None), |damaged| Err(damaged.into()));
-            }
-            data => data.with_context(|| self.unreadable())?,
+        let Some(bytes) = self.read().await? else {
+            return self.missing_beside_sstables()?.map_or(Ok(None), |damaged| Err(damaged.into()));
         };
-        let manifest: Manifest = serde_json::from_slice(&data).map_err(|e| {
-            DamagedData::store_file(&self.manifest_path, format!("the manifest cannot be read ({e})"))
-        })?;
-        let flushed = manifest.flushed_lsn;
-        if flushed > MAX_LSN {
-            let what =
-                format!("the manifest holds the flushed LSN {flushed}, above {MAX_LSN}, the highest LSN a log can reach");
-            return Err(DamagedData::store_file(&self.manifest_path, what).into());
+        if legacy::is_manifest(&bytes) {
+            let path = self.manifest_path.display();
+            bail!("the manifest {path} has the previous format; opening its store converts it");
+        }
+        let log = read_log(&bytes).map_err(|reason| self.damage(reason))?;
+        self.check_flushed_lsn(log.manifest.flushed_lsn)?;
+        if log.end < bytes.len() {
+            tracing::info!(
+                "the manifest {} ends in an incomplete record from an interrupted save; the next save removes it",
+                self.manifest_path.display()
+            );
         }
 
-        *self.last_saved_version.lock().await = manifest.version;
-
+        let manifest = log.manifest;
+        let durable = Durable { manifest: manifest.clone(), len: log.end as u64, snapshot_len: log.snapshot_len as u64 };
+        *self.saved.lock().await = Saved { version: manifest.version, durable: Some(durable) };
         Ok(Some(manifest))
     }
 
-    /// Saves the manifest to disk atomically.
+    /// Saves the manifest to disk: appends what changed since the last save,
+    /// or writes the file anew if that is not known or the changes have
+    /// outgrown the snapshot.
     ///
     /// A no-op if `manifest.version` is at or below the last version saved
     /// here: the newer state is already persisted, so overwriting it with
     /// this stale snapshot would be the bug, not skipping it.
     pub async fn save(&self, manifest: &Manifest) -> Result<()> {
-        let mut last_saved = Arc::clone(&self.last_saved_version).lock_owned().await;
-        if manifest.version <= *last_saved {
+        let mut saved = Arc::clone(&self.saved).lock_owned().await;
+        if manifest.version <= saved.version {
             tracing::debug!(
                 version = manifest.version,
-                last_saved_version = *last_saved,
+                last_saved_version = saved.version,
                 "skipping stale manifest save"
             );
             return Ok(());
         }
+        // Taken: after a failed save the file's end is not known.
+        let append = match saved.durable.take() {
+            Some(durable) => durable.append(manifest)?,
+            None => None,
+        };
+        let Some((record, durable)) = append else {
+            return self.write_anew(saved, manifest).await;
+        };
 
+        let path = self.manifest_path.clone();
+        // One I/O task that holds the guard: it runs to its end even if the
+        // caller is dropped.
+        spawn_io(async move {
+            append_record(&path, durable.len - record.len() as u64, record).await?;
+            #[cfg(test)]
+            crate::storage::test_trace::record(&path, "save");
+            *saved = Saved { version: durable.manifest.version, durable: Some(durable) };
+            Ok(())
+        })
+        .await
+    }
+
+    /// Replaces the file with a snapshot of `manifest`, whatever its version.
+    pub(crate) async fn replace(&self, manifest: &Manifest) -> Result<()> {
+        let saved = Arc::clone(&self.saved).lock_owned().await;
+        self.write_anew(saved, manifest).await
+    }
+
+    async fn write_anew(&self, mut saved: OwnedMutexGuard<Saved>, manifest: &Manifest) -> Result<()> {
+        saved.durable = None;
         let temp_path = self.manifest_path.with_extension("tmp");
         let manifest_path = self.manifest_path.clone();
-        let version = manifest.version;
-
-        // Serialize to JSON
-        let data = serde_json::to_vec_pretty(manifest)
-            .context("Failed to serialize manifest")?;
+        let manifest = manifest.clone();
+        let snapshot = encode_record(&ManifestEdit::snapshot(&manifest))?;
 
         // One I/O task from the temporary file to the rename or its removal,
         // holding the guard: it runs to its end even if the caller is
         // dropped, and the next save cannot touch the temporary file before.
         spawn_io(async move {
-            let saved: Result<()> = async {
-                #[cfg(test)]
-                crate::storage::test_fault::check(&temp_path).context("Failed to create temporary manifest")?;
-                let mut file = OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&temp_path)
-                    .await
-                    .context("Failed to create temporary manifest")?;
-
-                file.write_all_at(data, 0).await.0.context("Failed to write manifest")?;
-                #[cfg(test)]
-                crate::storage::test_fault::check_sync(&temp_path).context("Failed to sync manifest")?;
-                file.sync_all().await.context("Failed to sync manifest")?;
-
-                // Atomic rename
-                compio::fs::rename(&temp_path, &manifest_path)
-                    .await
-                    .context("Failed to rename manifest")
-            }
-            .await;
-            if saved.is_err() {
+            let data = [&MAGIC[..], &snapshot].concat();
+            let (len, snapshot_len) = (data.len() as u64, snapshot.len() as u64);
+            if let Err(e) = replace_file(&temp_path, &manifest_path, data).await {
                 crate::storage::file_manager::remove_temporary(&temp_path).await;
-                return saved;
+                return Err(e);
             }
             #[cfg(test)]
             crate::storage::test_trace::record(&manifest_path, "save");
-
-            *last_saved = version;
+            *saved = Saved { version: manifest.version, durable: Some(Durable { manifest, len, snapshot_len }) };
             Ok(())
         })
         .await
     }
+}
+
+/// Writes `record` at `end` of the file `path`, in place of whatever an
+/// interrupted save left there, and syncs it.
+async fn append_record(path: &Path, end: u64, record: Vec<u8>) -> Result<()> {
+    #[cfg(test)]
+    {
+        use crate::storage::test_fault;
+        test_fault::check(path).and_then(|()| test_fault::check_write(path)).context("Failed to write manifest")?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true);
+    let file = engine_runtime::open(path.to_path_buf(), options).await.context("Failed to open manifest")?;
+    file.set_len(end).context("Failed to cut manifest")?;
+    let file = Arc::new(file);
+    engine_runtime::write_all_at(&file, record, end).await.context("Failed to write manifest")?;
+    #[cfg(test)]
+    crate::storage::test_fault::check_sync(path).context("Failed to sync manifest")?;
+    engine_runtime::sync(&file, true).await.context("Failed to sync manifest")
+}
+
+/// Writes `data` into `temp_path`, renames it to `path` and makes the name
+/// durable.
+async fn replace_file(temp_path: &Path, path: &Path, data: Vec<u8>) -> Result<()> {
+    #[cfg(test)]
+    crate::storage::test_fault::check(temp_path).context("Failed to create temporary manifest")?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temp_path)
+        .await
+        .context("Failed to create temporary manifest")?;
+
+    file.write_all_at(data, 0).await.0.context("Failed to write manifest")?;
+    #[cfg(test)]
+    crate::storage::test_fault::check_sync(temp_path).context("Failed to sync manifest")?;
+    file.sync_all().await.context("Failed to sync manifest")?;
+
+    compio::fs::rename(temp_path, path).await.context("Failed to rename manifest")?;
+
+    let dir = crate::storage::or_current(path.parent().unwrap_or(Path::new("")));
+    #[cfg(test)]
+    crate::storage::test_fault::check_sync(dir).context("Failed to sync the directory of the manifest")?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    let dir = engine_runtime::open(dir.to_path_buf(), options).await.context("Failed to open the directory of the manifest")?;
+    engine_runtime::sync(&Arc::new(dir), false).await.context("Failed to sync the directory of the manifest")
 }
 
 #[cfg(test)]
@@ -499,7 +834,7 @@ mod tests {
             // Same version as what's already on disk, but different content --
             // constructed directly (not via add_sstable) so staleness comes from
             // the version alone, not a mutation this manager never saw.
-            let stale = Manifest { levels: vec![vec![meta(99)]], version: 1, flushed_lsn: 0 };
+            let stale = Manifest { levels: vec![vec![meta(99)]], version: 1, ..Manifest::new() };
             reopened.save(&stale).await?;
 
             let on_disk = ManifestManager::new(temp_dir.path()).load().await?.unwrap();
@@ -565,16 +900,17 @@ mod tests {
     }
 
     // A save whose sync fails deletes its temporary file and leaves the
-    // manifest on disk as it was.
+    // manifest on disk as it was. A manager that has neither loaded nor saved
+    // writes the file anew.
     #[test]
     fn test_a_failed_save_leaves_no_temporary_file() -> Result<()> {
         crate::core::engine_runtime::block_on(async {
             let temp_dir = TempDir::new()?;
-            let manager = ManifestManager::new(temp_dir.path());
             let mut manifest = Manifest::new();
             manifest.add_sstable(meta(1));
-            manager.save(&manifest).await?;
+            ManifestManager::new(temp_dir.path()).save(&manifest).await?;
 
+            let manager = ManifestManager::new(temp_dir.path());
             manifest.add_sstable(meta(2));
             let temp_path = temp_dir.path().join("MANIFEST.tmp");
             crate::storage::test_fault::fail_syncs_of(&temp_path);
@@ -618,7 +954,350 @@ mod tests {
         std::fs::write(&path, b"not json").unwrap();
         let err = load_from(dir.path()).unwrap_err();
         assert_eq!(err.downcast_ref::<DamagedData>().expect("DamagedData").path, path);
-        assert!(err.to_string().contains("the manifest cannot be read (expected"), "{err}");
+        assert!(err.to_string().contains("the manifest cannot be read (unknown format)"), "{err}");
+    }
+
+    /// A table of level 0 with 20-byte keys.
+    fn wide_meta(file_id: u64) -> SSTableMetadata {
+        SSTableMetadata { smallest_key: vec![b'a'; 20], largest_key: vec![b'z'; 20], ..meta(file_id) }
+    }
+
+    fn manifest_file(dir: &TempDir) -> PathBuf {
+        dir.path().join("MANIFEST")
+    }
+
+    fn block_on_save(manager: &ManifestManager, manifest: &Manifest) -> Result<()> {
+        engine_runtime::block_on(manager.save(manifest))
+    }
+
+    /// Fails unless the manifest in `dir` loads as `expected`.
+    fn assert_loads(dir: &TempDir, expected: &Manifest) {
+        let loaded = load_from(dir.path()).unwrap().unwrap();
+        assert_eq!(loaded.filled_levels(), expected.filled_levels());
+        assert_eq!((loaded.version, loaded.flushed_lsn), (expected.version, expected.flushed_lsn));
+    }
+
+    /// The offset behind each record of the file `bytes`, which consists of
+    /// the magic and whole records.
+    fn record_ends(bytes: &[u8]) -> Vec<usize> {
+        assert!(bytes.starts_with(&MAGIC));
+        let (mut at, mut ends) = (MAGIC.len(), Vec::new());
+        while at < bytes.len() {
+            let (len, checksum, payload) = split_record(&bytes[at..]).unwrap();
+            assert_eq!(crc32fast::hash(&payload[..len]), checksum);
+            at += RECORD_HEADER_LEN + len;
+            ends.push(at);
+        }
+        ends
+    }
+
+    #[test]
+    fn manifest_log_a_save_appends_only_the_change() {
+        let dir = TempDir::new().unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = Manifest::new();
+        for id in 0..1000 {
+            manifest.add_sstable(wide_meta(id));
+        }
+        block_on_save(&manager, &manifest).unwrap();
+
+        let mut before = std::fs::read(manifest_file(&dir)).unwrap();
+        let changes: [fn(&mut Manifest); 5] = [
+            |manifest| manifest.add_sstable(wide_meta(1000)),
+            |manifest| drop(manifest.remove_sstable(0, 500).unwrap()),
+            |manifest| manifest.raise_flushed_lsn(77),
+            |manifest| manifest.prepend_sstables(0, vec![wide_meta(1001), wide_meta(1002)]),
+            |manifest| manifest.add_sstable(SSTableMetadata { level: 2, ..wide_meta(1003) }),
+        ];
+        for change in changes {
+            change(&mut manifest);
+            block_on_save(&manager, &manifest).unwrap();
+            let after = std::fs::read(manifest_file(&dir)).unwrap();
+            assert!(after.starts_with(&before));
+            let grown = after.len() - before.len();
+            assert!((1..=1024).contains(&grown), "{grown} bytes");
+            assert_loads(&dir, &manifest);
+            before = after;
+        }
+    }
+
+    // A manager that loaded the file appends to it, too.
+    #[test]
+    fn manifest_log_a_save_after_a_load_appends() {
+        let dir = TempDir::new().unwrap();
+        let mut manifest = Manifest::new();
+        manifest.add_sstable(meta(1));
+        let writer = ManifestManager::new(dir.path());
+        block_on_save(&writer, &manifest).unwrap();
+        let before = std::fs::read(manifest_file(&dir)).unwrap();
+
+        let manager = ManifestManager::new(dir.path());
+        engine_runtime::block_on(manager.load()).unwrap();
+        let lengths = |manager: &ManifestManager| {
+            let saved = manager.saved.try_lock().unwrap();
+            saved.durable.as_ref().map(|durable| (durable.len, durable.snapshot_len))
+        };
+        assert_eq!(lengths(&manager), Some((before.len() as u64, before.len() as u64 - 8)));
+        assert_eq!(lengths(&writer), lengths(&manager));
+        manifest.add_sstable(meta(2));
+        block_on_save(&manager, &manifest).unwrap();
+        let after = std::fs::read(manifest_file(&dir)).unwrap();
+        assert!(after.starts_with(&before));
+        assert_eq!(record_ends(&after).len(), 2);
+        assert_loads(&dir, &manifest);
+    }
+
+    // Tables in another order than the saved ones, which no record can
+    // express, and a mark taken away write the file anew.
+    #[test]
+    fn manifest_log_a_change_no_record_expresses_is_written_as_a_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let marks = UpgradeMarks { first_generation: 2, first_sstable: 7 };
+        let mut manifest = Manifest { upgrade: Some(marks), ..Manifest::new() };
+        manifest.add_sstable(meta(1));
+        manifest.add_sstable(meta(2));
+        block_on_save(&manager, &manifest).unwrap();
+        manifest.add_sstable(meta(3));
+        block_on_save(&manager, &manifest).unwrap();
+        assert_eq!(load_from(dir.path()).unwrap().unwrap().upgrade, Some(marks), "a record keeps the mark");
+
+        let changes: [fn(&mut Manifest); 2] = [|manifest| manifest.levels[0].reverse(), |manifest| manifest.upgrade = None];
+        for change in changes {
+            change(&mut manifest);
+            manifest.version += 1;
+            block_on_save(&manager, &manifest).unwrap();
+            assert_eq!(record_ends(&std::fs::read(manifest_file(&dir)).unwrap()).len(), 1);
+            assert_loads(&dir, &manifest);
+            assert_eq!(load_from(dir.path()).unwrap().unwrap().upgrade, manifest.upgrade);
+        }
+    }
+
+    /// Three saves, each of another table: the file and the manifests.
+    fn three_saves(dir: &TempDir) -> (Vec<u8>, Vec<Manifest>) {
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = Manifest::new();
+        let mut saved = Vec::new();
+        for id in 1..=3 {
+            manifest.add_sstable(meta(id));
+            block_on_save(&manager, &manifest).unwrap();
+            saved.push(manifest.clone());
+        }
+        (std::fs::read(manifest_file(dir)).unwrap(), saved)
+    }
+
+    // What an interrupted save can leave behind the last whole record: a
+    // part of the next one, cut in its header or its payload, or zeros where
+    // the file system saved the length before the data.
+    #[test]
+    fn manifest_log_a_torn_tail_is_cut_before_the_next_save() {
+        let dir = TempDir::new().unwrap();
+        let (bytes, saved) = three_saves(&dir);
+        let ends = record_ends(&bytes);
+        let zeros = |from: usize, count: usize| [&bytes[..from], &vec![0; count]].concat();
+        let torn = [
+            (bytes[..bytes.len() - 3].to_vec(), 2),
+            (bytes[..ends[1] + 1].to_vec(), 2),
+            (bytes[..ends[1] + 7].to_vec(), 2),
+            (bytes[..ends[1] + 8].to_vec(), 2),
+            (zeros(ends[2], 4096), 3),
+            (zeros(ends[2], 1), 3),
+            (zeros(ends[1], ends[2] - ends[1]), 2),
+        ];
+        for (file, whole) in torn {
+            std::fs::write(manifest_file(&dir), &file).unwrap();
+            let log = crate::storage::test_log::LogLines::capture();
+            let manager = ManifestManager::new(dir.path());
+            let mut manifest = engine_runtime::block_on(manager.load()).unwrap().unwrap();
+            assert_eq!(manifest.levels, saved[whole - 1].levels, "{} bytes", file.len());
+            let line = format!(
+                "the manifest {} ends in an incomplete record from an interrupted save; the next save removes it",
+                manifest_file(&dir).display()
+            );
+            assert_eq!(log.with(&line).len(), 1);
+
+            manifest.add_sstable(meta(4));
+            block_on_save(&manager, &manifest).unwrap();
+            let after = std::fs::read(manifest_file(&dir)).unwrap();
+            assert!(after.starts_with(&bytes[..ends[whole - 1]]));
+            assert_eq!(record_ends(&after).len(), whole + 1);
+            assert_loads(&dir, &manifest);
+        }
+
+        std::fs::write(manifest_file(&dir), &bytes).unwrap();
+        let log = crate::storage::test_log::LogLines::capture();
+        load_from(dir.path()).unwrap();
+        assert!(log.with("incomplete record").is_empty());
+    }
+
+    /// What the load of the manifest file `bytes` says is wrong with it.
+    fn fault_of(bytes: &[u8]) -> String {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(manifest_file(&dir), bytes).unwrap();
+        let err = load_from(dir.path()).unwrap_err();
+        let damaged = err.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no DamagedData: {err:#}"));
+        assert_eq!(damaged.path, manifest_file(&dir));
+        let fault = damaged.what.strip_prefix("the manifest cannot be read (").and_then(|what| what.strip_suffix(')'));
+        fault.unwrap_or_else(|| panic!("{}", damaged.what)).to_string()
+    }
+
+    // A damaged record is damage wherever it stands, also the last one, and
+    // whatever part of it: a length that now reaches beyond the file is no
+    // interrupted save. A snapshot is never incomplete.
+    #[test]
+    fn manifest_log_a_damaged_record_before_the_end_is_damaged_data() {
+        let dir = TempDir::new().unwrap();
+        let (bytes, _) = three_saves(&dir);
+        let ends = record_ends(&bytes);
+        let flipped = |at: usize| {
+            let mut bytes = bytes.clone();
+            bytes[at] ^= 1;
+            bytes
+        };
+        for (at, fault) in [
+            (0, "unknown format"),
+            (7, "unknown format"),
+            (ends[0] - 1, "checksum mismatch in record 1"),
+            (ends[0] + 4, "checksum mismatch in record 2"),
+            (ends[0] + 8, "checksum mismatch in record 2"),
+            (ends[1] + 8, "checksum mismatch in record 3"),
+            (ends[2] - 1, "checksum mismatch in record 3"),
+            (MAGIC.len() + 2, "checksum mismatch in record 1"),
+            (ends[0] + 2, "checksum mismatch in record 2"),
+            (ends[1] + 2, "checksum mismatch in record 3"),
+        ] {
+            assert_eq!(fault_of(&flipped(at)), fault, "byte {at}");
+        }
+        assert_eq!(fault_of(b""), "unknown format");
+        assert_eq!(fault_of(&bytes[..8]), "record 1 cannot be decoded");
+        assert_eq!(fault_of(&[&bytes[..8], &[0; 64]].concat()), "record 1 cannot be decoded");
+        assert_eq!(fault_of(&bytes[..ends[0] - 1]), "checksum mismatch in record 1");
+        let no_edit = [&3u32.to_le_bytes()[..], &crc32fast::hash(b"abc").to_le_bytes(), b"abc"].concat();
+        assert_eq!(fault_of(&[&bytes[..], &no_edit].concat()), "record 4 cannot be decoded");
+    }
+
+    /// Version, removed ids and added tables with their position.
+    type Edit = (u64, Vec<u64>, Vec<(u64, SSTableMetadata)>);
+
+    /// A manifest file of `edits`.
+    fn log_of(edits: Vec<Edit>) -> Vec<u8> {
+        let records = edits.into_iter().map(|(version, removed, added)| {
+            let added = added.into_iter().map(|(position, table)| AddedTable { level: 0, position, table }).collect();
+            encode_record(&ManifestEdit { version, flushed_lsn: 0, removed, added, upgrade: None }).unwrap()
+        });
+        std::iter::once(MAGIC.to_vec()).chain(records).flatten().collect()
+    }
+
+    #[test]
+    fn manifest_log_rejects_contradicting_tables() {
+        let first = || (1, vec![], vec![(0, meta(1))]);
+        let elsewhere = SSTableMetadata { level: 2, ..meta(2) };
+        let reversed = SSTableMetadata { smallest_key: b"z".to_vec(), largest_key: b"a".to_vec(), ..meta(2) };
+        let cases = [
+            (vec![first(), (2, vec![], vec![(1, meta(1))])], "SSTable 1 is listed twice"),
+            (vec![first(), (2, vec![], vec![(1, elsewhere)])], "SSTable 2 is listed at level 0 but records level 2"),
+            (vec![first(), (2, vec![], vec![(1, reversed)])], "SSTable 2 has a smallest key above its largest key"),
+            (vec![first(), (2, vec![9], vec![])], "record 2 removes SSTable 9, which is not listed"),
+            (vec![first(), (2, vec![], vec![(2, meta(2))])], "record 2 places SSTable 2 beyond the end of level 0"),
+            (vec![(2, vec![], vec![]), (1, vec![], vec![])], "record 2 lowers the version"),
+        ];
+        for (edits, fault) in cases {
+            assert_eq!(fault_of(&log_of(edits)), fault);
+        }
+        let single_key = SSTableMetadata { largest_key: b"a".to_vec(), ..meta(2) };
+        let dir = TempDir::new().unwrap();
+        std::fs::write(manifest_file(&dir), log_of(vec![first(), (1, vec![1], vec![(0, single_key)])])).unwrap();
+        assert_eq!(load_from(dir.path()).unwrap().unwrap().levels[0][0].file_id, 2);
+    }
+
+    #[test]
+    fn manifest_log_rewrites_itself_when_the_changes_outgrow_the_snapshot() {
+        assert!(!outgrown(2 * 100 + 65_536, 100));
+        assert!(outgrown(2 * 100 + 65_537, 100));
+
+        // In memory: 3000 syncs of a disk take seconds.
+        let dir = TempDir::new_in("/dev/shm").unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = Manifest::new();
+        for id in 0..10 {
+            manifest.add_sstable(wide_meta(id));
+        }
+        let (mut largest, mut rewrites, mut last) = (0, 0, 0);
+        engine_runtime::block_on(async {
+            manager.save(&manifest).await.unwrap();
+            for i in 0..3000 {
+                if i % 2 == 0 {
+                    manifest.add_sstable(wide_meta(10));
+                } else {
+                    manifest.remove_sstable(0, 10).unwrap();
+                }
+                manager.save(&manifest).await.unwrap();
+                let len = std::fs::metadata(manifest_file(&dir)).unwrap().len();
+                rewrites += u32::from(len < last);
+                largest = largest.max(len);
+                last = len;
+            }
+        });
+        let bytes = std::fs::read(manifest_file(&dir)).unwrap();
+        let snapshot_len = (record_ends(&bytes)[0] - MAGIC.len()) as u64;
+        assert!(largest <= 2 * snapshot_len + 65_536, "{largest} bytes over a snapshot of {snapshot_len}");
+        assert!(rewrites > 0 && largest > 60_000, "{rewrites} rewrites, {largest} bytes at most");
+        assert_loads(&dir, &manifest);
+    }
+
+    // A write or sync that failed leaves the end of the file unknown: the
+    // next save writes it anew.
+    #[test]
+    fn manifest_log_a_failed_save_is_rewritten_by_the_next() {
+        use crate::storage::test_fault;
+        let dir = TempDir::new().unwrap();
+        let faults: [fn(&Path); 3] = [
+            |dir| test_fault::fail_next_writes(&dir.join("MANIFEST"), libc::EIO, 1),
+            |dir| test_fault::fail_next_syncs_in(dir, 1),
+            |dir| test_fault::fail_writes_in(dir),
+        ];
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = Manifest::new();
+        manifest.add_sstable(meta(1));
+        block_on_save(&manager, &manifest).unwrap();
+        for (fail, id) in faults.into_iter().zip(2..) {
+            fail(dir.path());
+            manifest.add_sstable(meta(id));
+            assert!(block_on_save(&manager, &manifest).is_err());
+            test_fault::allow_writes_in(dir.path());
+            block_on_save(&manager, &manifest).unwrap();
+            assert_eq!(record_ends(&std::fs::read(manifest_file(&dir)).unwrap()).len(), 1);
+            assert_loads(&dir, &manifest);
+        }
+    }
+
+    // A new file counts only once its name is durable.
+    #[test]
+    fn manifest_log_a_rewrite_syncs_its_directory() {
+        use crate::storage::test_fault;
+        let dir = TempDir::new().unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = Manifest::new();
+        manifest.add_sstable(meta(1));
+        test_fault::fail_syncs_of(dir.path());
+        let saved = block_on_save(&manager, &manifest);
+        test_fault::allow_syncs_of(dir.path());
+        assert!(format!("{:#}", saved.unwrap_err()).contains("directory of the manifest"));
+        block_on_save(&manager, &manifest).unwrap();
+        assert_loads(&dir, &manifest);
+    }
+
+    #[test]
+    fn manifest_log_the_previous_format_is_an_error_but_no_damage() {
+        let dir = TempDir::new().unwrap();
+        for json in [&b"{}"[..], b"\n  {\"levels\": []}"] {
+            std::fs::write(manifest_file(&dir), json).unwrap();
+            let err = load_from(dir.path()).unwrap_err();
+            assert!(!err.is::<DamagedData>(), "{err:#}");
+            let path = manifest_file(&dir);
+            let text = format!("the manifest {} has the previous format; opening its store converts it", path.display());
+            assert_eq!(err.to_string(), text);
+        }
     }
 
     #[test]

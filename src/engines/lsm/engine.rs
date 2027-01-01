@@ -943,7 +943,7 @@ impl LsmStorageEngine {
 
     /// `error` of opening SSTable `file_id` at `path` as [`DamagedData`],
     /// unless the operating system refused it for a reason that may pass.
-    fn sstable_open_error(file_id: u64, path: &Path, error: anyhow::Error) -> anyhow::Error {
+    pub(super) fn sstable_open_error(file_id: u64, path: &Path, error: anyhow::Error) -> anyhow::Error {
         let what = match error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
             Some(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 format!("SSTable {file_id} is listed in the manifest but missing")
@@ -2760,7 +2760,7 @@ impl StorageEngine for LsmStorageEngine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::core::wal::WriteAheadLog;
     use crate::core::storage_thread::{TestHub, WalTarget};
@@ -3588,71 +3588,50 @@ mod tests {
         })
     }
 
-    // Test 4: an older manifest has no `max_timestamp` field; it
-    // must still load (serde default 0) with the WAL seed doing the work.
-    #[test]
-    fn test_manifest_without_max_timestamp_loads_and_wal_seed_applies() {
-        crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let engine = engine_on(&dir).await;
-            advance_hlc(&engine);
-            put_range(&engine, 0..5).await;
-            engine.flush_all_memtables().await.unwrap();
-            put_range(&engine, 5..10).await;
-            drop(engine); // crash: the WAL still holds every key
-
-            // Rewrite the manifest in the older format.
-            let manifest_path = dir.path().join("MANIFEST");
-            let mut json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-            for level in json["levels"].as_array_mut().unwrap() {
-                for meta in level.as_array_mut().unwrap() {
-                    assert!(meta.as_object_mut().unwrap().remove("max_timestamp").is_some());
-                }
+    /// A store of the previous data format whose manifest was written before
+    /// `max_timestamp`, and the live keys in it.
+    fn store_without_max_timestamp() -> (tempfile::TempDir, [&'static [u8]; 7]) {
+        let dir = crate::engines::lsm::format_upgrade::tests::fixture("store");
+        let manifest_path = dir.path().join("sst").join("MANIFEST");
+        let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        for level in json["levels"].as_array_mut().unwrap() {
+            for meta in level.as_array_mut().unwrap() {
+                assert!(meta.as_object_mut().unwrap().remove("max_timestamp").is_some());
             }
-            std::fs::write(&manifest_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+        (dir, [b"a", b"ab", b"big", b"k", b"k\xFE\x01", b"k\xFF", b"ttl"])
+    }
 
-            let loaded = ManifestManager::new(dir.path()).load().await.unwrap().unwrap();
-            let meta = loaded.get_level(0).first().expect("the flush must have produced an SSTable");
-            assert_eq!(meta.max_timestamp, 0, "an old manifest reads as 0, without a migration run");
-
-            let engine2 = engine_on(&dir).await;
-            assert_all_readable(&engine2, 0..10).await;
+    // Test 4: an older manifest has no `max_timestamp` field; its tables
+    // keep the stamp 0 through the conversion and every key is readable.
+    #[test]
+    fn test_manifest_without_max_timestamp_converts_to_zero() {
+        crate::core::engine_runtime::block_on(async {
+            let (dir, live) = store_without_max_timestamp();
+            let engine = engine_split(dir.path()).await.unwrap();
+            let loaded = ManifestManager::new(dir.path().join("sst")).load().await.unwrap().unwrap();
+            let stamps: Vec<u64> = loaded.levels.iter().flatten().map(|meta| meta.max_timestamp).collect();
+            assert_eq!(stamps, [0, 0]);
+            for key in live {
+                assert!(engine.get(key).await.unwrap().is_some(), "{key:?}");
+            }
         })
     }
 
     // Point reads peek at the clock, raised to the wall
     // clock. A store whose manifest predates `max_timestamp` and whose WAL
-    // is empty seeds nothing, yet once the wall clock has passed its data,
+    // is empty seeds nothing, yet the wall clock has passed its data, so
     // reads before the first write see every key, as a drawn stamp did.
     #[test]
     fn test_reads_before_the_first_write_see_a_store_without_max_timestamp() {
         crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let engine = engine_on(&dir).await;
-            put_range(&engine, 0..5).await;
-            let newest = engine.hlc().peek();
-            engine.shutdown().await;
-            drop(engine);
-
-            let manifest_path = dir.path().join("MANIFEST");
-            let mut json: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-            for level in json["levels"].as_array_mut().unwrap() {
-                for meta in level.as_array_mut().unwrap() {
-                    assert!(meta.as_object_mut().unwrap().remove("max_timestamp").is_some());
-                }
+            let (dir, live) = store_without_max_timestamp();
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_eq!(engine.hlc().peek().as_u64(), 0, "nothing seeds the clock");
+            for key in live {
+                assert!(engine.get(key).await.unwrap().is_some(), "{key:?}");
             }
-            std::fs::write(&manifest_path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
-
-            let engine2 = engine_on(&dir).await;
-            assert_eq!(engine2.hlc().peek().as_u64(), 0, "nothing seeds the clock");
-            // The last write may share the current millisecond; the wall clock's
-            // `(ms, 0)` covers it once that millisecond is over.
-            while HybridLogicalClock::physical_time() <= newest.physical() {
-                compio::time::sleep(Duration::from_millis(1)).await;
-            }
-            assert_all_readable(&engine2, 0..5).await;
         })
     }
 
@@ -4682,7 +4661,7 @@ mod tests {
     }
 
     /// GC config that fires on any non-empty vLog.
-    fn gc_always() -> JanitorConfig {
+    pub(crate) fn gc_always() -> JanitorConfig {
         JanitorConfig {
             check_interval_secs: 3600,
             dead_bytes_threshold: 0.0,
@@ -7866,7 +7845,7 @@ mod tests {
 
     /// An engine on `dir` laid out as a data shard is: the WAL on top, the
     /// vLog in `vlog/`, SSTables and manifest in `sst/`.
-    async fn engine_split(dir: &Path) -> Result<LsmStorageEngine> {
+    pub(crate) async fn engine_split(dir: &Path) -> Result<LsmStorageEngine> {
         engine_split_with(dir, LsmEngineOptions::default()).await
     }
 
@@ -7876,19 +7855,19 @@ mod tests {
         let wal = Arc::new(WriteAheadLog::new(&wal_path).await?);
         let vlog_path = dir.join("vlog").join("vlog.log");
         std::fs::create_dir_all(dir.join("vlog"))?;
+        let (file_manager, manifest_manager) =
+            crate::engines::lsm::format_upgrade::prepare_store(&vlog_path, &dir.join("sst")).await?;
         let vlog = Arc::new(VLog::new(&vlog_path).await?);
-        let file_manager = Arc::new(FileManager::new(dir.join("sst")).await?);
-        let manifest_manager = Arc::new(ManifestManager::new(dir.join("sst")));
         LsmStorageEngine::new(wal, wal_path, vlog, vlog_path, file_manager, manifest_manager, options).await
     }
 
     /// A value the vLog takes.
-    fn vlog_value(fill: u8) -> Vec<u8> {
+    pub(crate) fn vlog_value(fill: u8) -> Vec<u8> {
         vec![fill; 4096]
     }
 
     /// Freezes and flushes the active MemTable; the new SSTable's file id.
-    async fn flush_new_table(engine: &LsmStorageEngine) -> u64 {
+    pub(crate) async fn flush_new_table(engine: &LsmStorageEngine) -> u64 {
         engine.freeze_active_memtable();
         engine.flush_memtable().await.unwrap().unwrap()
     }
@@ -8045,7 +8024,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let gen2 = generation_path(&dir.path().join("vlog").join("vlog.log"), 2);
-            std::fs::create_dir_all(dir.path().join("vlog")).unwrap();
+            drop(engine_split(dir.path()).await.unwrap());
             std::fs::write(&gen2, b"").unwrap();
             let engine = engine_split(dir.path()).await.unwrap();
             assert_eq!(engine.version().vlog_ids(), vec![1, 2]);
@@ -8621,7 +8600,7 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             let vlog_path = dir.path().join("vlog").join("vlog.log");
             let gen2 = generation_path(&vlog_path, 2);
-            std::fs::create_dir_all(dir.path().join("vlog")).unwrap();
+            drop(engine_split(dir.path()).await.unwrap());
             std::fs::write(&gen2, b"").unwrap();
             let engine = engine_split(dir.path()).await.unwrap();
             engine.put(b"a", &vlog_value(b'a')).await.unwrap();
@@ -8912,7 +8891,7 @@ mod tests {
     }
 
     /// The damage behind `error`: its file and text.
-    fn damage(error: anyhow::Error) -> (PathBuf, String) {
+    pub(crate) fn damage(error: anyhow::Error) -> (PathBuf, String) {
         let text = format!("{error:#}");
         let Some(damaged) = error.downcast_ref::<DamagedData>() else { panic!("no DamagedData: {text}") };
         (damaged.path.clone(), text)
@@ -9124,7 +9103,7 @@ mod tests {
     }
 
     /// Flips the lowest bit of byte `at` of the file `path`.
-    fn flip_bit(path: &Path, at: usize) {
+    pub(crate) fn flip_bit(path: &Path, at: usize) {
         let mut bytes = std::fs::read(path).unwrap();
         bytes[at] ^= 1;
         std::fs::write(path, bytes).unwrap();
@@ -9333,13 +9312,14 @@ mod tests {
             for content in torn {
                 let dir = tempfile::TempDir::new().unwrap();
                 let second = generation_path(&dir.path().join("vlog").join("vlog.log"), 2);
+                let log = crate::storage::test_log::LogLines::capture();
                 let engine = engine_split(dir.path()).await.unwrap();
                 engine.put(b"a", &vlog_value(b'a')).await.unwrap();
                 flush_new_table(&engine).await;
                 drop(engine);
+                assert!(log.with("incomplete header").is_empty(), "a new value log is none");
 
                 std::fs::write(&second, &content).unwrap();
-                let log = crate::storage::test_log::LogLines::capture();
                 let engine = engine_split(dir.path()).await.unwrap();
                 assert_eq!(std::fs::read(&second).unwrap(), crate::storage::vlog::header(2));
                 let line = format!(

@@ -77,6 +77,11 @@ written by 0.4.0 is upgraded automatically on the first start — one way.
 Going back to 0.4.0 needs a backup taken before the upgrade, restored into
 the older version.
 
+The next release changes the format of SSTables, value logs and manifests:
+they carry checksums. Its first start converts every store of an existing data
+directory once, one way; going back needs a backup taken before the update. See
+"Update" in [packaging/INSTALL.md](packaging/INSTALL.md).
+
 JSON indexes over number fields written by an older release keep an older form.
 After the update,
 re-index each JSON domain that has an index with field type number once

@@ -180,14 +180,14 @@ A delete does not free space at once: it writes a marker that compaction removes
 The service stops with its own exit code in three cases:
 
 - **3:** the disk reported an error while making written data durable (`fsync`), or writes of a data file (write-ahead log, value log, SSTable) failed for good: at once on a read-only file system, otherwise at the third failure in a row of the same log, or of three flushes in a row, a failed `fsync` of a new SSTable included, a full disk or quota excepted. The log shows `data sync failed on <path>` or `data write failed on <path>`; until the stop, `/health` answers `status: "degraded"` and gives the failures in a row in `io`; `/store-api/metrics` names the file in its `io`. systemd starts the service again, and the start recovers every confirmed write from the write-ahead log. A write that failed with an error to the client may be there after the restart. Meanwhile, a failing flush or compaction logs its error once and then every 60th time, and a flush is retried once a second.
-- **4:** at the start, a volume has less free space than the recovery needs (`not enough free disk space to recover`). systemd does not restart the service; free space, then run `sudo systemctl start luradb`. A start below `disk_free_block` with room for the recovery does not stop: the service starts with writes refused (`507`) and reads going on.
+- **4:** at the start, a volume has less free space than the recovery or the conversion of an older data directory needs (`not enough free disk space to recover`). systemd does not restart the service; free space, then run `sudo systemctl start luradb`. A start below `disk_free_block` with room for the recovery does not stop: the service starts with writes refused (`507`) and reads going on.
 - **5:** at the start, data the start needs is missing, unreadable or inconsistent (`unusable data in <path>: …`). systemd does not restart the service, and every further start stops the same way; the message names the file or record and the way out, see "Data the start cannot use". --migrate-shards also stops with exit code 5, see "Data the start cannot use".
 
 The unit allows three starts within five minutes, manual ones included; after that systemd refuses further starts until `sudo systemctl reset-failed luradb`.
 
 ## Data the start cannot use
 
-A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Until it stops, the start deletes no keys, documents or table rows; it does the housekeeping of every start, such as removing leftover temporary files, taking over write-ahead logs, recording the shard count and creating the files of new stores. A start that stops over a user, permission or OAuth record has also brought the domain records of the engines in line with those of the system store, and dropped the records and permissions of domains whose deletion had finished. A data directory from before the shard directories also has its files moved into `shard_0/`.
+A start that finds data it needs missing, unreadable or inconsistent stops with exit code 5 instead of running without that data. The log and stderr show `unusable data in <path>: <what is wrong>; <way out>`. Until it stops, the start deletes no keys, documents or table rows; it does the housekeeping of every start, such as removing leftover temporary files, converting stores of the previous data format, taking over write-ahead logs, recording the shard count and creating the files of new stores. A start that stops over a user, permission or OAuth record has also brought the domain records of the engines in line with those of the system store, and dropped the records and permissions of domains whose deletion had finished. A data directory from before the shard directories also has its files moved into `shard_0/`.
 
 A relational catalog entry (the description of a table or view, or the counter a domain takes its table and index ids from) that cannot be read stops the whole server, also when only one domain is affected or a newer LuraDB version wrote the entry. The rows of the table stay on disk. There are two ways out. The unit allows three starts within five minutes, failed ones included: if systemd refuses one, run `sudo systemctl reset-failed luradb` and start again.
 
@@ -219,7 +219,7 @@ When the message names a record (`<kind> record '<key>' cannot be read` or `JSON
 - For a user record there is a way out without a backup: add the user's name, the last part of the key in the message, with a new key of at least 32 characters under `[[auth.admins]]` and start the service, which writes the record anew, as an admin. Then remove the entry again and restart the service: the start deletes this admin together with the user's permissions, and you can create the user and its permissions again by hand.
 - For a permission record, a key-value domain record and a domain record of the system store (`__sys:meta:domain:…`) there is no switch: follow (b) from step 2 with the newest backup from before the damage. Users and permissions come back with `include_auth`; without it, create them again by hand. Without a backup from before the damage, the server does not start on this data directory.
 
-When the message names a manifest, a value log or an SSTable file, a store has lost that file or the file is damaged. A file the operating system refuses for another reason, such as missing permissions, ends the start with exit code 1 and its path instead.
+When the message names a manifest, a value log or an SSTable file, a store has lost that file or the file is damaged. A checksum mismatch in an SSTable, a value or a manifest is damage on the disk or in a copy; the ways out are the same as for a missing file. The start checks the manifest, the header of each value log and the index of each SSTable; damage to a value or a data block shows when it is read: the request answers 500 with the same message. A file the operating system refuses for another reason, such as missing permissions, ends the start with exit code 1 and its path instead.
 
 - Bring the file back first: if it was moved or left out of a copy, put it back; if its disk is not mounted, mount it. Then run `sudo systemctl start luradb`; the start takes over the write-ahead logs as after a crash.
 - The path says which store it is: under `system_dir` of `[storage]` the system store (users, API keys, permissions and the shard count; a restore brings users and permissions back only with `include_auth`), under the other paths of `[storage]` the key-value engine, under the paths of `[json]` or `[rel]` that engine.
@@ -247,6 +247,8 @@ A backup or upload that cannot finish removes what it wrote. If only the final d
 
 ## Update
 
+Take a backup before updating to this version: its first start converts the data files one way, see below.
+
 ```sh
 sudo apt reinstall ./target/debian/luradb_*.deb
 ```
@@ -255,7 +257,16 @@ Updates the binary and systemd unit — even for the same package version, for w
 
 The update restarts a running service. It refuses to start while an `[[auth.admins]]` entry breaks the rules in `/etc/luradb/luradb.toml` (name 1-50 characters of `[a-zA-Z0-9_-]`, unique and not the name of an existing user; key at least 32 characters, unique, not the key of an existing user and not the placeholder), so check the entries before updating. After three failed starts within five minutes systemd starts the service again only after `sudo systemctl reset-failed luradb`.
 
-Each write-ahead log of this version is a directory of segment files at its configured path (`wal_path` of `[storage]`, `[json]` and `[rel]`, and `wal` in `system_dir`). The first start of this version replays a write-ahead log file an earlier version left there and puts the directory in its place; the change is one-way. Once this version has started on a data directory, an earlier version refuses to start on it, with an error that the write-ahead log is a directory, and changes no data. To go back to an earlier version, either restore a backup into it, or stop this version cleanly, which leaves each write-ahead log directory with one segment that holds its 16-byte header alone, and delete these directories before the earlier version starts. The next update to this version then replays the logs the earlier version wrote once in full.
+Each write-ahead log of this version is a directory of segment files at its configured path (`wal_path` of `[storage]`, `[json]` and `[rel]`, and `wal` in `system_dir`). The first start of this version replays a write-ahead log file an earlier version left there and puts the directory in its place; the change is one-way.
+
+The first start of this version converts the SSTables, value logs and manifest of every store: the system store and each shard of the key-value, JSON and relational engines.
+
+- It converts each store once, one after the other, before the server accepts requests. That takes about as long as reading the data directory twice and writing it once; the log shows a line `converted SSTable <i> of <n> in <directory>` per table.
+- It needs free space for another copy of the SSTables and value logs of the largest store, and a quarter more for its SSTables; with less, the start stops with exit code 4 before it changes anything. Free space and start again.
+- The stores then compact their SSTables in the background. While these first compactions run, the data directory takes up to about twice the size of the data directory before; afterwards it stays slightly larger than before the update.
+- A start that is interrupted, runs out of space or finds damaged data leaves the store it was converting in the old format and converts it again on the next start; stores converted before stay converted, and the next start removes the files an interrupted conversion left.
+
+Once this version has started on a data directory, an earlier version refuses to start on it and changes no data. To go back to an earlier version, restore a backup taken before the update into it.
 
 ## Uninstallation
 

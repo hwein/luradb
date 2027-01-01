@@ -84,7 +84,12 @@ impl FileManager {
 
     /// Returns the path for a given file ID.
     pub fn file_path(&self, file_id: u64) -> PathBuf {
-        self.base_dir.join(format!("sstable_{:06}.sst", file_id))
+        Self::path_in(&self.base_dir, file_id)
+    }
+
+    /// The path of SSTable `file_id` in `dir`.
+    pub(crate) fn path_in(dir: &Path, file_id: u64) -> PathBuf {
+        dir.join(format!("sstable_{file_id:06}.sst"))
     }
 
     /// Returns the temporary path for a file being written.
@@ -237,18 +242,18 @@ pub(crate) async fn remove_temporary(path: &Path) {
     }
 }
 
+/// Whether `file_name` is that of an SSTable or a manifest being written.
+pub(crate) fn is_temporary(file_name: &str) -> bool {
+    file_name.strip_suffix(".tmp").is_some_and(|stem| stem == "MANIFEST" || parse_sstable_id(stem).is_some())
+}
+
 /// Deletes the temporary SSTable and manifest files in `dir`, which a write
 /// the process did not finish left; returns how many.
 fn remove_temporary_files(dir: &Path) -> Result<usize> {
     let mut removed = 0;
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
-        let temporary = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".tmp"))
-            .is_some_and(|stem| stem == "MANIFEST" || parse_sstable_id(stem).is_some());
-        if !temporary {
+        if !path.file_name().and_then(|name| name.to_str()).is_some_and(is_temporary) {
             continue;
         }
         match std::fs::remove_file(&path) {

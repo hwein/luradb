@@ -5,10 +5,9 @@
 use crate::auth::{PREFIX_PERM, PREFIX_USER};
 use crate::core::wal::WriteAheadLog;
 use crate::engines::lsm::engine::{BatchOp, LsmEngineConfig, LsmEngineOptions, LsmStorageEngine};
+use crate::engines::lsm::format_upgrade::prepare_store;
 use crate::engines::StorageEngine;
-use crate::storage::file_manager::FileManager;
-use crate::storage::manifest::ManifestManager;
-use crate::storage::vlog::{refuse_damaged_store, VLog};
+use crate::storage::vlog::VLog;
 use anyhow::Result;
 use std::path::Path;
 use std::sync::Arc;
@@ -90,13 +89,10 @@ pub async fn refuse_pending_migration(sys: &LsmStorageEngine) -> Result<()> {
 /// Opens (or creates) the system store in `dir` with `wal`, the log at
 /// `<dir>/wal`, and recovers it.
 pub async fn open_with_wal(dir: &Path, wal: WriteAheadLog) -> Result<Arc<LsmStorageEngine>> {
-    let sstable_dir = dir.join(SSTABLE_DIR);
-    // Creates `dir` too, before the value log goes into it.
-    let file_manager = Arc::new(FileManager::new(&sstable_dir).await?);
-    let manifest_manager = Arc::new(ManifestManager::new(&sstable_dir));
     let wal_path = dir.join(WAL_FILE);
     let vlog_path = dir.join(VLOG_FILE);
-    refuse_damaged_store(&vlog_path, &manifest_manager)?;
+    // Creates `dir` too, before the value log goes into it.
+    let (file_manager, manifest_manager) = prepare_store(&vlog_path, &dir.join(SSTABLE_DIR)).await?;
     let wal = Arc::new(wal);
     let vlog = Arc::new(VLog::new(&vlog_path).await?);
     let options = LsmEngineOptions {

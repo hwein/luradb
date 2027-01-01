@@ -127,6 +127,11 @@ fn owned(value: &ArchivedDataBlockValue) -> DataBlockValue {
     }
 }
 
+/// Whether the manifest file `bytes` is a JSON one.
+pub fn is_manifest(bytes: &[u8]) -> bool {
+    bytes.trim_ascii_start().starts_with(b"{")
+}
+
 /// An SSTable as the JSON manifest lists it.
 #[derive(Debug, Deserialize)]
 pub struct SSTableMetadata {

@@ -7,7 +7,7 @@
 //! frontend runtime, with the bridge in between.
 
 mod control;
-mod layout;
+pub(crate) mod layout;
 #[cfg(test)]
 mod mcp_oauth_tests;
 #[cfg(test)]
@@ -3080,6 +3080,116 @@ mod tests {
         let (status, _) = tokio::runtime::Runtime::new().unwrap().block_on(request(addr, &put));
         server.shutdown().unwrap();
         assert_eq!(status, 507);
+    }
+
+    /// A data directory of the previous data format, one shard with every
+    /// engine; [`every_engine`] is its config.
+    fn old_data_directory() -> tempfile::TempDir {
+        crate::engines::lsm::format_upgrade::tests::fixture("data-dir")
+    }
+
+    fn every_engine(dir: &tempfile::TempDir) -> LuraConfig {
+        let mut cfg = one_shard_config(dir.path(), true);
+        cfg.json.enabled = true;
+        cfg
+    }
+
+    /// How many of the four manifests below `dir` start with `start`.
+    fn manifests_with(dir: &tempfile::TempDir, start: &[u8]) -> usize {
+        let stores = ["sys/sstables", "sstables/shard_0", "json_sstables/shard_0", "rel_sstables/shard_0"];
+        let manifests = stores.map(|store| std::fs::read(dir.path().join(store).join("MANIFEST")).unwrap());
+        manifests.iter().filter(|manifest| manifest.starts_with(start)).count()
+    }
+
+    // The first start on a data directory of the previous data format
+    // converts every store; it and the next one serve all the data.
+    #[test]
+    fn format_upgrade_a_data_directory_of_the_previous_format_starts_with_all_its_data() {
+        let dir = old_data_directory();
+        assert_eq!(manifests_with(&dir, b"{"), 4);
+        for _ in 0..2 {
+            serve_on(every_engine(&dir), dir.path(), |addr| async move {
+                assert_k_is_there(addr).await;
+                let big = request(addr, &get("/store-api/kv/default/keys/big")).await;
+                assert_eq!(big, (200, "clé".repeat(400).into_bytes()));
+                let (status, document) = request(addr, &get("/store-api/json/default/documents/doc-1")).await;
+                let document: Value = serde_json::from_slice(&document).unwrap();
+                assert_eq!((status, &document["city"]), (200, &json!("Lyon")), "{document}");
+                assert_table_has_three_rows(addr).await;
+            });
+            assert_eq!(manifests_with(&dir, b"LURAMAN\x01"), 4);
+        }
+    }
+
+    // The start needs the room of the write-ahead logs, of the conversion of
+    // the largest store and of the first compaction of the system store, and
+    // not of all stores; without it nothing changes. What an interrupted
+    // conversion left counts as free.
+    #[test]
+    fn format_upgrade_a_start_without_room_for_the_conversion_fails_with_exit_code_4() {
+        use crate::control::resources::{tests::{FakeProbe, GB}, NoRoomToRecover};
+        use crate::engines::lsm::format_upgrade::{size_to_convert, test_go_on, test_stop_after};
+        let dir = old_data_directory();
+        let at =|name: &str| dir.path().join(name);
+        let size = |name: &str| std::fs::metadata(at(name)).unwrap().len();
+        let logs = || -> u64 {
+            let dirs = ["sys/wal", "luradb.wal", "json.wal", "rel.wal"];
+            dirs.iter().flat_map(|log| std::fs::read_dir(at(log)).unwrap()).map(|file| file.unwrap().metadata().unwrap().len()).sum()
+        };
+        let stores = [
+            ("sys/sstables", "sys/vlog"),
+            ("sstables/shard_0", "shard_0/luradb.vlog"),
+            ("json_sstables/shard_0", "shard_0/json.vlog"),
+            ("rel_sstables/shard_0", "shard_0/rel.vlog"),
+        ];
+        let sizes = stores.map(|(tables, vlog)| (size(&format!("{tables}/sstable_000000.sst")), size(vlog)));
+        let grown = |tables: u64| tables + tables.div_ceil(4);
+        let largest = sizes.iter().map(|(tables, vlog)| grown(*tables) + vlog).max().unwrap();
+        let system = grown(sizes[0].0);
+        let files = || stores.map(|(tables, vlog)| (std::fs::read(at(tables).join("MANIFEST")).unwrap(), std::fs::read(at(vlog)).unwrap()));
+
+        let probe = FakeProbe::new();
+        probe.mount(dir.path(), 100 * GB, 0);
+        test_hook::use_probe(&every_engine(&dir).storage.system_dir, Arc::clone(&probe));
+        let refused = |free: u64| {
+            probe.set_free(dir.path(), free);
+            let err = halted_start(every_engine(&dir), dir.path());
+            assert!(err.is::<NoRoomToRecover>(), "{err:#}");
+            assert_eq!(exit_code(&err), 4);
+            assert!(err.to_string().contains("and the conversion of the largest store to the current data format"), "{err:#}");
+        };
+        let needed = logs() + largest + system;
+        let before = files();
+        for free in [
+            logs() + sizes.iter().map(|(tables, _)| grown(*tables)).max().unwrap() + system,
+            logs() + sizes.iter().map(|(tables, vlog)| tables + vlog).max().unwrap() + system,
+            logs() + largest,
+            needed - 1,
+        ] {
+            assert!(free < needed);
+            refused(free);
+            assert!(files() == before, "{free} bytes free");
+        }
+        assert!(needed < logs() + system + sizes.iter().map(|(tables, vlog)| grown(*tables) + vlog).sum::<u64>());
+
+        // Past the seven steps of the system store, in the key-value store.
+        probe.set_free(dir.path(), needed);
+        test_stop_after(dir.path(), 8);
+        halted_start(every_engine(&dir), dir.path());
+        test_go_on(dir.path());
+        assert_eq!(manifests_with(&dir, b"{"), 3);
+        let left = size_to_convert(&at(stores[1].1), &at(stores[1].0)).unwrap().left_value_logs;
+        assert_eq!(left, 16 + sizes[1].1);
+        refused(logs() + largest - left - 1);
+        probe.set_free(dir.path(), logs() + largest - left);
+        serve_on(every_engine(&dir), dir.path(), assert_k_is_there);
+        assert_eq!(manifests_with(&dir, b"LURAMAN\x01"), 4);
+
+        let other = old_data_directory();
+        let roomy = FakeProbe::new();
+        roomy.mount(other.path(), 100 * GB, needed);
+        test_hook::use_probe(&every_engine(&other).storage.system_dir, roomy);
+        serve_on(every_engine(&other), other.path(), assert_k_is_there);
     }
 
     /// The relational engine of data shard `shard` on `cfg`'s paths, like

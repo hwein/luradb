@@ -5,6 +5,8 @@
 
 use crate::config::{LuraConfig, MIN_MEMORY_BUDGET};
 use crate::control::system;
+use crate::engines::lsm::format_upgrade::{size_to_convert, StoreSize};
+use crate::server::layout::{shard_dir, shard_file};
 use crate::storage::write_failures::IoFailures;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -382,12 +384,15 @@ pub const EXIT_NO_ROOM_TO_RECOVER: u8 = 4;
 #[derive(Debug, thiserror::Error)]
 #[error(
     "not enough free disk space to recover: {volume} has {free} bytes free, the start needs {needed} \
-     (the write-ahead logs that recover onto the volume)"
+     (the write-ahead logs that recover onto the volume{})",
+    if *.converts { " and the conversion of the largest store to the current data format" } else { "" }
 )]
 pub struct NoRoomToRecover {
     volume: String,
     free: u64,
     needed: u64,
+    /// Whether the start converts a store on the volume.
+    converts: bool,
 }
 
 /// A volume the watch reads, with its thresholds in bytes.
@@ -461,6 +466,53 @@ struct EngineFiles {
     wal: PathBuf,
     vlog: PathBuf,
     sstables: PathBuf,
+    /// Those of the system store.
+    system: bool,
+}
+
+/// A store the start converts from the previous data format.
+struct OldStore {
+    vlog: PathBuf,
+    sstables: PathBuf,
+    size: StoreSize,
+    system: bool,
+}
+
+impl OldStore {
+    /// The bytes its SSTables take once converted, at most.
+    fn new_sstables(&self) -> u64 {
+        self.size.sstables + self.size.sstables.div_ceil(4)
+    }
+
+    /// The bytes its conversion writes to the volume `on_volume` tells.
+    fn written_to(&self, on_volume: &impl Fn(&Path) -> bool) -> u64 {
+        let sstables = if on_volume(&self.sstables) { self.new_sstables() } else { 0 };
+        sstables + if on_volume(&self.vlog) { self.size.value_logs } else { 0 }
+    }
+
+    /// The bytes an interrupted conversion left on that volume.
+    fn left_on(&self, on_volume: &impl Fn(&Path) -> bool) -> u64 {
+        let sstables = if on_volume(&self.sstables) { self.size.left_sstables } else { 0 };
+        sstables + if on_volume(&self.vlog) { self.size.left_value_logs } else { 0 }
+    }
+}
+
+/// The stores of `engines` in the previous data format: of a shard or, in a
+/// data directory without shard directories, of the engine.
+fn old_stores(engines: &[EngineFiles]) -> Vec<OldStore> {
+    let mut stores = Vec::new();
+    for engine in engines {
+        let shards = std::fs::read_dir(&engine.sstables).into_iter().flatten().flatten().filter_map(|entry| {
+            let shard = entry.file_name().to_str()?.strip_prefix("shard_")?.parse().ok()?;
+            Some((shard_file(&engine.vlog, shard), shard_dir(&engine.sstables, shard)))
+        });
+        for (vlog, sstables) in std::iter::once((engine.vlog.clone(), engine.sstables.clone())).chain(shards) {
+            if let Some(size) = size_to_convert(&vlog, &sstables) {
+                stores.push(OldStore { vlog, sstables, size, system: engine.system });
+            }
+        }
+    }
+    stores
 }
 
 /// How a probe value stands against its thresholds.
@@ -530,7 +582,8 @@ impl ResourceWatch {
     /// directory, relative ones under `base`, and the parents of the data
     /// files; finds the volumes they lie on and resolves the thresholds on
     /// each; refuses a volume the recovery writes to with less free than the
-    /// write-ahead logs recovering onto it ([`NoRoomToRecover`]); resolves
+    /// write-ahead logs recovering onto it and the conversion of stores of
+    /// the previous data format take ([`NoRoomToRecover`]); resolves
     /// the memory budget; then starts a probe thread per volume, paced by
     /// `ticker`. Returns the watch, whose state stays normal until its first
     /// [`Self::tick`], and its start lines.
@@ -573,20 +626,36 @@ impl ResourceWatch {
         }
 
         let engines = engine_files(config, base);
+        let old_stores = old_stores(&engines);
         for volume in &volumes {
-            let on_volume = |path: &PathBuf| {
+            let on_volume = |path: &Path| {
                 existing(path).and_then(|path| probe.space(&path).ok()).is_some_and(|space| space.device == volume.device)
             };
-            let needed: u64 = engines
+            let logs: u64 = engines
                 .iter()
                 .filter(|engine| on_volume(&engine.sstables) || on_volume(&engine.vlog))
                 .map(|engine| wal_bytes(&engine.wal))
                 .sum();
+            // One store after the other, each deletes its old files before
+            // the next: the largest counts. The first compaction of the
+            // system store can run beside the conversion of the others. Only
+            // the store that converts first can have been interrupted, and
+            // it first deletes what that left.
+            let largest = old_stores.iter().map(|store| store.written_to(&on_volume)).max().unwrap_or(0);
+            let compaction: u64 = old_stores
+                .iter()
+                .filter(|store| store.system && on_volume(&store.sstables))
+                .map(OldStore::new_sstables)
+                .sum();
+            let left: u64 = old_stores.iter().map(|store| store.left_on(&on_volume)).sum();
+            let conversion = (largest + compaction).saturating_sub(left);
+            let needed = logs + conversion;
             if volume.space.free < needed {
                 return Err(NoRoomToRecover {
                     volume: volume.path.display().to_string(),
                     free: volume.space.free,
                     needed,
+                    converts: conversion > 0,
                 }
                 .into());
             }
@@ -995,11 +1064,13 @@ fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
             wal: base.join(&config.storage.wal_path),
             vlog: base.join(&config.storage.vlog_path),
             sstables: base.join(&config.storage.sstable_dir),
+            system: false,
         },
         EngineFiles {
             wal: system_dir.join(system::WAL_FILE),
             vlog: system_dir.join(system::VLOG_FILE),
             sstables: system_dir.join(system::SSTABLE_DIR),
+            system: true,
         },
     ];
     if config.json.enabled {
@@ -1007,6 +1078,7 @@ fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
             wal: base.join(&config.json.wal_path),
             vlog: base.join(&config.json.vlog_path),
             sstables: base.join(&config.json.sstable_dir),
+            system: false,
         });
     }
     if config.rel.enabled {
@@ -1014,6 +1086,7 @@ fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
             wal: base.join(&config.rel.wal_path),
             vlog: base.join(&config.rel.vlog_path),
             sstables: base.join(&config.rel.sstable_dir),
+            system: false,
         });
     }
     engines
@@ -1660,6 +1733,56 @@ pub(crate) mod tests {
         assert_eq!(watch.resources().level(), Level::Blocked, "room to recover, below the block threshold");
     }
 
+    /// The bytes the start on `config` lacks with none free on the volume of
+    /// `root`, and whether its error names a conversion.
+    fn needed_on(config: &LuraConfig, probe: &Arc<FakeProbe>, root: &Path) -> (u64, bool) {
+        probe.set_free(root, 0);
+        let err = ResourceWatch::start(config, Path::new("/"), Arc::clone(probe) as Arc<dyn Probe>, Ticker::Steps).err().unwrap();
+        probe.set_free(root, 50 * GB);
+        let converts = err.to_string().contains("and the conversion of the largest store to the current data format)");
+        (err.downcast_ref::<NoRoomToRecover>().expect("NoRoomToRecover").needed, converts)
+    }
+
+    // Each volume needs room for what the conversion writes there: new
+    // SSTables where the SSTables lie, copies where the value logs do. A
+    // store outside a shard directory counts like one inside.
+    #[test]
+    fn format_upgrade_room_is_counted_per_volume() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = config_in(dir.path());
+        (config.json.enabled, config.rel.enabled) = (false, false);
+        let data = dir.path().join("data");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsm-v0/data-dir");
+        crate::engines::lsm::format_upgrade::tests::copy_tree(&fixture, &data);
+        let sstables = data.join("sstables");
+        let probe = FakeProbe::new();
+        for root in [dir.path(), &data, &sstables] {
+            probe.mount(root, 100 * GB, 50 * GB);
+        }
+
+        // The key-value store has 544 bytes of SSTables and 1600 of value
+        // logs, the system store 568 and none, and a log of 16 bytes.
+        assert_eq!(needed_on(&config, &probe, &sstables), (680, true));
+        assert_eq!(needed_on(&config, &probe, &data), (16 + 1600 + 710, true));
+
+        for name in ["MANIFEST", "sstable_000000.sst"] {
+            std::fs::rename(sstables.join("shard_0").join(name), sstables.join(name)).unwrap();
+        }
+        std::fs::rename(data.join("shard_0/luradb.vlog"), data.join("luradb.vlog")).unwrap();
+        assert_eq!(needed_on(&config, &probe, &sstables), (680, true));
+        assert_eq!(needed_on(&config, &probe, &data), (16 + 1600 + 710, true));
+
+        std::fs::write(sstables.join("sstable_000001.sst"), [0; 80]).unwrap();
+        std::fs::write(data.join("luradb.vlog.upgrade.2"), [0; 300]).unwrap();
+        assert_eq!(needed_on(&config, &probe, &sstables), (600, true));
+        assert_eq!(needed_on(&config, &probe, &data), (16 + 1600 + 710 - 300, true));
+
+        std::fs::write(sstables.join("sstable_000001.sst"), [0; 10_000]).unwrap();
+        std::fs::create_dir_all(&config.storage.wal_path).unwrap();
+        std::fs::write(Path::new(&config.storage.wal_path).join("00000001.wal"), [0; 50]).unwrap();
+        assert_eq!(needed_on(&config, &probe, &sstables), (50, false));
+    }
+
     // Test 6: a job that keeps waiting for disk space logs its first skip
     // and every 60th after it; a run starts a new row.
     #[test]
@@ -1675,7 +1798,7 @@ pub(crate) mod tests {
     #[test]
     fn damaged_data_and_missing_room_have_exit_codes_of_their_own() {
         let damaged = || DamagedData { path: "/data".into(), what: "x".into(), remedy: "y".into() };
-        let no_room = || NoRoomToRecover { volume: "/".into(), free: 1, needed: 2 };
+        let no_room = || NoRoomToRecover { volume: "/".into(), free: 1, needed: 2, converts: false };
         let in_context = |error: anyhow::Error| error.context("data shard 0");
         for (error, code) in [
             (damaged().into(), 5),

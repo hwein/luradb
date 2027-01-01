@@ -539,9 +539,9 @@ impl Janitor {
             let (_, dbv) = entry?;
             // Only Pointer entries reference the vLog; Inline entries do not.
             if let DataBlockValue::Pointer(vp) = dbv {
-                // Skip the tombstone/NULL sentinels (both file_id == 0)
-                // — neither references vLog bytes.
-                if vp.file_id != 0 && vp.value_offset != u64::MAX && vp.value_len > 0 {
+                // Skip the tombstone/NULL sentinels (both file_id == 0) and
+                // empty values — neither references vLog bytes.
+                if vp.file_id != 0 && vp.value_len > 0 {
                     live.push(LiveValue {
                         file_id: vp.file_id,
                         offset: vp.value_offset,
@@ -938,6 +938,23 @@ mod tests {
             assert_eq!(std::fs::metadata(active.path()).unwrap().len(), 156);
             assert_eq!(active.read(16, 100).unwrap(), fx.live_val);
         })
+    }
+
+    // Only pointers to bytes are live values: an empty one may stand at the
+    // offset of another value, whose place in the new generation it would
+    // take.
+    #[test]
+    fn test_sentinels_and_empty_values_are_no_live_values() {
+        let pointer = |value_offset, value_len| ValuePointer { value_offset, expire_at: 0, file_id: 3, value_len, checksum: 9 };
+        let mut builder = SSTableBuilder::new(4);
+        builder.add(b"empty".to_vec(), pointer(16, 0));
+        builder.add(b"null".to_vec(), ValuePointer::NULL);
+        builder.add(b"tombstone".to_vec(), ValuePointer::TOMBSTONE);
+        builder.add(b"value".to_vec(), pointer(16, 1));
+        let reader = SSTableReader::open(builder.finish().unwrap()).unwrap();
+        let mut live = Vec::new();
+        Janitor::collect_table_pointers(&reader, &mut live).unwrap();
+        assert_eq!(live, [LiveValue { file_id: 3, offset: 16, len: 1, checksum: 9 }]);
     }
 
     // A rebuilt table's filter is sized for the entries it holds, not for

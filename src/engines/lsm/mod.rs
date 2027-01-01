@@ -7,6 +7,7 @@ pub mod block_cache;
 pub mod key;
 pub mod memtable;
 pub mod engine;
+pub(crate) mod format_upgrade;
 pub mod reader;
 mod version;
 pub mod compaction;

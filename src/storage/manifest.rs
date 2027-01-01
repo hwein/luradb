@@ -17,6 +17,7 @@ use rkyv::{rancor, Archive, Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use anyhow::{bail, Result, Context};
 use compio::fs::OpenOptions;
@@ -384,6 +385,8 @@ pub struct ManifestManager {
     /// A save's I/O task holds the lock to its end, even when the caller is
     /// dropped.
     saved: Arc<Mutex<Saved>>,
+    /// [`Saved::flushed_lsn`], read without waiting for a save.
+    flushed_lsn: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -397,6 +400,17 @@ struct Saved {
     /// What the file is known to hold; `None` before the first load or save
     /// and after a failed save.
     durable: Option<Durable>,
+    /// The flushed LSN of the last manifest loaded or durably saved.
+    flushed_lsn: Arc<AtomicU64>,
+}
+
+impl Saved {
+    /// The file holds `durable`, and that survives a power loss.
+    fn set(&mut self, durable: Durable) {
+        self.version = durable.manifest.version;
+        self.flushed_lsn.store(durable.manifest.flushed_lsn, Ordering::Release);
+        self.durable = Some(durable);
+    }
 }
 
 struct Durable {
@@ -425,7 +439,15 @@ impl ManifestManager {
     /// Creates a new manifest manager.
     pub fn new(base_dir: impl AsRef<Path>) -> Self {
         let manifest_path = base_dir.as_ref().join("MANIFEST");
-        Self { manifest_path, saved: Arc::default() }
+        let saved = Saved::default();
+        let flushed_lsn = Arc::clone(&saved.flushed_lsn);
+        Self { manifest_path, saved: Arc::new(Mutex::new(saved)), flushed_lsn }
+    }
+
+    /// The flushed LSN of the manifest on disk; 0 before the first load or
+    /// save.
+    pub fn flushed_lsn(&self) -> u64 {
+        self.flushed_lsn.load(Ordering::Acquire)
     }
 
     /// The directory the manifest is renamed into.
@@ -533,7 +555,7 @@ impl ManifestManager {
 
         let manifest = log.manifest;
         let durable = Durable { manifest: manifest.clone(), len: log.end as u64, snapshot_len: log.snapshot_len as u64 };
-        *self.saved.lock().await = Saved { version: manifest.version, durable: Some(durable) };
+        self.saved.lock().await.set(durable);
         Ok(Some(manifest))
     }
 
@@ -570,7 +592,7 @@ impl ManifestManager {
             append_record(&path, durable.len - record.len() as u64, record).await?;
             #[cfg(test)]
             crate::storage::test_trace::record(&path, "save");
-            *saved = Saved { version: durable.manifest.version, durable: Some(durable) };
+            saved.set(durable);
             Ok(())
         })
         .await
@@ -601,7 +623,7 @@ impl ManifestManager {
             }
             #[cfg(test)]
             crate::storage::test_trace::record(&manifest_path, "save");
-            *saved = Saved { version: manifest.version, durable: Some(Durable { manifest, len, snapshot_len }) };
+            saved.set(Durable { manifest, len, snapshot_len });
             Ok(())
         })
         .await

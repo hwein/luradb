@@ -1144,10 +1144,10 @@ impl LsmStorageEngine {
         self.manifest_manager.save(&snap).await
     }
 
-    /// The manifest's flushed LSN: every record of this instance up to it
-    /// is in an SSTable.
+    /// The flushed LSN of the manifest on disk: every record of this instance
+    /// up to it is in an SSTable that manifest names, and may leave the log.
     pub fn flushed_lsn(&self) -> u64 {
-        self.manifest.read().flushed_lsn
+        self.manifest_manager.flushed_lsn()
     }
 
     /// Flushes every frozen MemTable, the ones handed back by a failed flush
@@ -8561,6 +8561,32 @@ pub(crate) mod tests {
             assert_eq!(saved_flushed_lsn(dir.path()).await, 43);
             assert_eq!(saved_level0(dir.path()).await.len(), 1);
             assert!(engine.version().memtable.is_empty());
+        })
+    }
+
+    // The flushed LSN is that of the manifest on disk: a flush whose save
+    // failed does not raise it, the next raise saves what that one left.
+    #[test]
+    fn test_the_flushed_lsn_rises_only_with_a_saved_manifest() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", b"1").await.unwrap();
+            engine.freeze_active_memtable();
+            test_fault::fail_next_writes(&dir.path().join("sst").join("MANIFEST"), libc::EIO, 1);
+            assert!(engine.flush_memtable().await.is_err());
+            assert_eq!(engine.version().level(0).len(), 1, "the table was installed before the save");
+            assert_eq!((engine.flushed_lsn(), saved_flushed_lsn(dir.path()).await), (0, 0));
+
+            engine.raise_flushed_lsn(1).await.unwrap();
+            assert_eq!((engine.flushed_lsn(), saved_flushed_lsn(dir.path()).await), (1, 1));
+            assert_eq!(saved_level0(dir.path()).await.len(), 1);
+
+            engine.put(b"b", b"2").await.unwrap();
+            flush_new_table(&engine).await;
+            assert_eq!((engine.flushed_lsn(), saved_flushed_lsn(dir.path()).await), (2, 2));
+            drop(engine);
+            assert_eq!(engine_split(dir.path()).await.unwrap().flushed_lsn(), 2);
         })
     }
 

@@ -3019,6 +3019,35 @@ mod tests {
         })
     }
 
+    // The tables of a flush whose manifest save failed are in no manifest on
+    // disk: their segments stay, and a crash loses nothing. A tick that
+    // needs the room saves the manifest first and then drops them.
+    #[test]
+    fn segments_stay_while_the_manifest_of_their_tables_is_not_saved() {
+        crate::core::engine_runtime::block_on(async {
+            for saved_by_a_tick in [false, true] {
+                let s = TwoShards::with_segments(|_, _| {}, SEGMENT).await;
+                let keys = fill_segments(&s, 3).await;
+                let active = s.hub.wal(crate::core::storage_thread::WalTarget::Kv).segments().await.unwrap().active().segment;
+                s.engines[1].flush_all_memtables().await.unwrap();
+                let manifest = testing::kv_shard_files(s.dir.path()).sstables.join("shard_0").join("MANIFEST");
+                crate::storage::test_fault::fail_next_writes(&manifest, libc::EIO, 1);
+                assert!(s.engines[0].flush_all_memtables().await.is_err());
+
+                assert_eq!(s.checkpoints(u64::MAX).run().await, []);
+                assert_eq!(s.segment_files()[0].0, 1, "the manifest on disk does not name the tables of shard 0");
+                if saved_by_a_tick {
+                    assert_eq!(s.checkpoints(1).run().await, []);
+                    assert_eq!(s.segment_files()[0].0, active);
+                }
+
+                let confirmed = reads(&s.engines, &keys).await;
+                let (engines, _hub, _dir) = s.crash().await;
+                assert_eq!(reads(&engines, &keys).await, confirmed);
+            }
+        })
+    }
+
     // Test 6: while the shards refuse writes, a checkpoint tick still has
     // them persist and drops every segment before the one appended to.
     #[test]

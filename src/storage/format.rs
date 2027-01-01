@@ -1,6 +1,7 @@
 use memmap2::Mmap;
 use rkyv::util::AlignedVec;
-use rkyv::{Archive, Deserialize, Serialize};
+use rkyv::{rancor, Archive, Deserialize, Serialize};
+use std::mem::offset_of;
 use std::sync::Arc;
 
 /// SSTable `ValuePointer` sentinels for the two "no vLog data" states:
@@ -40,6 +41,15 @@ pub struct ValuePointer {
 pub struct BlockHandle {
     pub offset: u64,
     pub size: u64,
+    /// CRC-32 of the block's bytes.
+    pub checksum: u32,
+}
+
+impl BlockHandle {
+    /// The handle of the block `bytes` at `offset`.
+    pub fn of(offset: u64, bytes: &[u8]) -> Self {
+        Self { offset, size: bytes.len() as u64, checksum: crc32fast::hash(bytes) }
+    }
 }
 
 #[derive(Archive, Deserialize, Serialize, Debug, PartialEq)]
@@ -48,7 +58,26 @@ pub struct BlockHandle {
 pub struct SSTableFooter {
     pub index_handle: BlockHandle,
     pub bloom_filter_handle: BlockHandle,
-    pub checksum: u64,
+    /// CRC-32 of the archived handles.
+    pub checksum: u32,
+}
+
+impl SSTableFooter {
+    /// The archived footer over the two handles, its checksum included.
+    pub fn encode(index_handle: BlockHandle, bloom_filter_handle: BlockHandle) -> Result<AlignedVec, rancor::Error> {
+        let mut footer = Self { index_handle, bloom_filter_handle, checksum: 0 };
+        let bytes = rkyv::to_bytes::<rancor::Error>(&footer)?;
+        footer.checksum = crc32fast::hash(&bytes[..offset_of!(ArchivedSSTableFooter, checksum)]);
+        rkyv::to_bytes(&footer)
+    }
+
+    /// Whether `bytes`, an archived footer, match their checksum.
+    pub fn is_intact(bytes: &[u8]) -> bool {
+        let Some((handles, rest)) = bytes.split_at_checked(offset_of!(ArchivedSSTableFooter, checksum)) else {
+            return false;
+        };
+        rest.starts_with(&crc32fast::hash(handles).to_le_bytes())
+    }
 }
 
 #[derive(Archive, Deserialize, Serialize, Debug, PartialEq)]

@@ -53,6 +53,8 @@ memmap2 = "0.9"
 # rkyv for zero-copy deserialization. `little_endian` pins the archived byte
 # order across architectures; validation (bytecheck) is a default feature.
 rkyv = { version = "0.8.17", features = ["little_endian"] }
+# CRC-32 over the blocks, values and records of the data files
+crc32fast = "1.5"
 
 # Concurrency & safety
 # DashMap for high-performance, lock-free maps in RAM

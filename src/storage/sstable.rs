@@ -46,6 +46,11 @@ fn check_length(len: u64) -> Result<()> {
     Ok(())
 }
 
+/// Whether the block `bytes` are the ones its `handle` was written for.
+fn matches_checksum(handle: &Archived<BlockHandle>, bytes: &[u8]) -> bool {
+    crc32fast::hash(bytes) == u32::from(handle.checksum)
+}
+
 /// The user key of an encoded MVCC key, see [`InternalKey::encode`]; any other
 /// key is its own user key.
 #[inline]
@@ -147,7 +152,7 @@ impl SSTableBuilder {
     fn encode_full_blocks(&mut self) -> Result<()> {
         for block in std::mem::take(&mut self.full_blocks) {
             let bytes = rkyv::to_bytes::<rancor::Error>(&block)?;
-            let handle = BlockHandle { offset: self.offset, size: bytes.len() as u64 };
+            let handle = BlockHandle::of(self.offset, &bytes);
             self.data_bytes += handle.size;
             if let (Some((first_key, _)), Some((last_key, _))) = (block.entries.first(), block.entries.last()) {
                 self.index.entries.push((first_key.clone(), handle));
@@ -183,7 +188,7 @@ impl SSTableBuilder {
         self.encode_full_blocks()?;
 
         let index_bytes = rkyv::to_bytes::<rancor::Error>(&self.index)?;
-        let index_handle = BlockHandle { offset: self.offset, size: index_bytes.len() as u64 };
+        let index_handle = BlockHandle::of(self.offset, &index_bytes);
         self.append(&index_bytes);
         self.pad_to_align8();
 
@@ -192,16 +197,11 @@ impl SSTableBuilder {
             num_hashes: self.filter.num_hashes(),
         };
         let bloom_bytes = rkyv::to_bytes::<rancor::Error>(&bloom_filter)?;
-        let bloom_filter_handle = BlockHandle { offset: self.offset, size: bloom_bytes.len() as u64 };
+        let bloom_filter_handle = BlockHandle::of(self.offset, &bloom_bytes);
         self.append(&bloom_bytes);
         self.pad_to_align8();
 
-        let footer = SSTableFooter {
-            index_handle,
-            bloom_filter_handle,
-            checksum: 0,
-        };
-        let footer_bytes = rkyv::to_bytes::<rancor::Error>(&footer)?;
+        let footer_bytes = SSTableFooter::encode(index_handle, bloom_filter_handle)?;
         let footer_offset = self.offset;
         self.append(&footer_bytes);
         self.append(&footer_offset.to_le_bytes());
@@ -302,6 +302,9 @@ impl SSTableReader {
         }
 
         let footer_slice = &bytes[footer_offset..footer_end];
+        if !SSTableFooter::is_intact(footer_slice) {
+            bail!("checksum mismatch in the footer");
+        }
         let footer = rkyv::access::<Archived<SSTableFooter>, rancor::Error>(footer_slice)
             .map_err(|e| anyhow::anyhow!("Footer validation failed: {}", e))?;
 
@@ -318,6 +321,9 @@ impl SSTableReader {
             .ok_or_else(|| anyhow::anyhow!("Invalid index block offset/size"))?;
 
         let index_slice = &bytes[index_offset..index_end];
+        if !matches_checksum(&footer.index_handle, index_slice) {
+            bail!("checksum mismatch in the index block");
+        }
         let index = rkyv::access::<Archived<IndexBlock>, rancor::Error>(index_slice)
             .map_err(|e| anyhow::anyhow!("Index validation failed: {}", e))?;
 
@@ -334,6 +340,9 @@ impl SSTableReader {
             .ok_or_else(|| anyhow::anyhow!("Invalid bloom filter offset/size"))?;
 
         let bloom_slice = &bytes[bloom_offset..bloom_end];
+        if !matches_checksum(&footer.bloom_filter_handle, bloom_slice) {
+            bail!("checksum mismatch in the bloom filter");
+        }
         let bloom_archived = rkyv::access::<Archived<BloomFilter>, rancor::Error>(bloom_slice)
             .map_err(|e| anyhow::anyhow!("Bloom filter validation failed: {}", e))?;
 
@@ -468,8 +477,9 @@ impl SSTableReader {
 
     /// Returns the raw bytes of a data block, using the cache when available.
     ///
-    /// On a cache miss the block is taken from the table's data and, unless
-    /// the table is retired, inserted into the cache before being returned.
+    /// On a cache miss the block is taken from the table's data, checked
+    /// against its checksum and, unless the table is retired, inserted into
+    /// the cache before being returned.
     /// Inside [`coop::inline_read`] a miss on a mapped table fails instead,
     /// and so does a hit on a mapped block whose pages are not in memory.
     /// Only the block's own stripe is locked.
@@ -522,6 +532,7 @@ impl SSTableReader {
             0,
             "data block must be 8-byte aligned for rkyv"
         );
+        self.check_block(handle, block.as_bytes())?;
         // Under the stripe guard, which `invalidate_file` takes after
         // `retire`: an insert either precedes that invalidation or sees the mark.
         if !self.retired.load(Ordering::Acquire) {
@@ -583,7 +594,18 @@ impl SSTableReader {
             .filter(|&end| end <= self.data.len())
             .ok_or_else(|| self.block_error("Invalid data block offset/size".to_string()))?;
 
-        self.access_block(&self.data.as_slice()[offset..end])
+        let bytes = &self.data.as_slice()[offset..end];
+        self.check_block(handle, bytes)?;
+        self.access_block(bytes)
+    }
+
+    /// Fails unless the data block `bytes` match the checksum in `handle`.
+    fn check_block(&self, handle: &Archived<BlockHandle>, bytes: &[u8]) -> Result<()> {
+        if matches_checksum(handle, bytes) {
+            return Ok(());
+        }
+        let offset = u64::from(handle.offset);
+        Err(self.block_error(format!("checksum mismatch in the data block at offset {offset}")))
     }
 
     fn access_block<'b>(&self, bytes: &'b [u8]) -> Result<&'b Archived<DataBlock>> {
@@ -1087,7 +1109,8 @@ mod tests {
 
         let footer = rkyv::access::<Archived<SSTableFooter>, rancor::Error>(footer_slice)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        assert_eq!(u64::from(footer.checksum), 0);
+        let handles = 2 * std::mem::size_of::<Archived<BlockHandle>>();
+        assert_eq!(u32::from(footer.checksum), crc32fast::hash(&footer_slice[..handles]));
 
         let index_handle = &footer.index_handle;
         let index_offset = u64::from(index_handle.offset) as usize;
@@ -1193,21 +1216,14 @@ mod tests {
         let footer_end = buf.len() - 8;
         let footer = rkyv::access::<Archived<SSTableFooter>, rancor::Error>(&buf[footer_offset..footer_end])
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let bloom_filter_handle = BlockHandle {
-            offset: u64::from(footer.bloom_filter_handle.offset),
-            size: u64::from(footer.bloom_filter_handle.size),
-        };
+        let bloom_filter_handle = owned_handle(&footer.bloom_filter_handle);
 
-        let corrupt_footer = SSTableFooter {
-            index_handle: BlockHandle { offset: u64::MAX, size: 8 },
-            bloom_filter_handle,
-            checksum: 0,
-        };
-        let corrupt_footer_bytes = rkyv::to_bytes::<rancor::Error>(&corrupt_footer)?;
+        let corrupt_footer_bytes =
+            SSTableFooter::encode(BlockHandle { offset: u64::MAX, size: 8, checksum: 0 }, bloom_filter_handle)?;
         buf[footer_offset..footer_end].copy_from_slice(&corrupt_footer_bytes);
 
         let result = SSTableReader::open(buf);
-        assert!(result.is_err(), "overflowing index_handle must be rejected, not panic");
+        assert_eq!(result.map(drop).unwrap_err().to_string(), "Invalid index block offset/size");
         Ok(())
     }
 
@@ -1226,22 +1242,23 @@ mod tests {
         let footer_end = buf.len() - 8;
         let footer = rkyv::access::<Archived<SSTableFooter>, rancor::Error>(&buf[footer_offset..footer_end])
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        let index_handle = BlockHandle {
-            offset: u64::from(footer.index_handle.offset),
-            size: u64::from(footer.index_handle.size),
-        };
+        let index_handle = owned_handle(&footer.index_handle);
 
-        let corrupt_footer = SSTableFooter {
-            index_handle,
-            bloom_filter_handle: BlockHandle { offset: u64::MAX, size: 8 },
-            checksum: 0,
-        };
-        let corrupt_footer_bytes = rkyv::to_bytes::<rancor::Error>(&corrupt_footer)?;
+        let corrupt_footer_bytes =
+            SSTableFooter::encode(index_handle, BlockHandle { offset: u64::MAX, size: 8, checksum: 0 })?;
         buf[footer_offset..footer_end].copy_from_slice(&corrupt_footer_bytes);
 
         let result = SSTableReader::open(buf);
-        assert!(result.is_err(), "overflowing bloom_filter_handle must be rejected, not panic");
+        assert_eq!(result.map(drop).unwrap_err().to_string(), "Invalid bloom filter offset/size");
         Ok(())
+    }
+
+    fn owned_handle(handle: &Archived<BlockHandle>) -> BlockHandle {
+        BlockHandle {
+            offset: u64::from(handle.offset),
+            size: u64::from(handle.size),
+            checksum: u32::from(handle.checksum),
+        }
     }
 
     // Builds a valid single-block SSTable whose IndexBlock entry
@@ -1277,10 +1294,10 @@ mod tests {
         }
 
         let index = IndexBlock {
-            entries: vec![(b"key1".to_vec(), BlockHandle { offset: u64::MAX - 4, size: 8 })],
+            entries: vec![(b"key1".to_vec(), BlockHandle { offset: u64::MAX - 4, size: 8, checksum: 0 })],
         };
         let index_bytes = rkyv::to_bytes::<rancor::Error>(&index)?;
-        let index_handle = BlockHandle { offset: buf.len() as u64, size: index_bytes.len() as u64 };
+        let index_handle = BlockHandle::of(buf.len() as u64, &index_bytes);
         buf.extend_from_slice(&index_bytes);
         pad_to_align8(&mut buf);
 
@@ -1291,12 +1308,11 @@ mod tests {
             num_hashes: bloom_filter.num_hashes(),
         };
         let bloom_bytes = rkyv::to_bytes::<rancor::Error>(&bloom_filter_fmt)?;
-        let bloom_filter_handle = BlockHandle { offset: buf.len() as u64, size: bloom_bytes.len() as u64 };
+        let bloom_filter_handle = BlockHandle::of(buf.len() as u64, &bloom_bytes);
         buf.extend_from_slice(&bloom_bytes);
         pad_to_align8(&mut buf);
 
-        let footer = SSTableFooter { index_handle, bloom_filter_handle, checksum: 0 };
-        let footer_bytes = rkyv::to_bytes::<rancor::Error>(&footer)?;
+        let footer_bytes = SSTableFooter::encode(index_handle, bloom_filter_handle)?;
         let footer_offset = buf.len() as u64;
         buf.extend_from_slice(&footer_bytes);
         buf.extend_from_slice(&footer_offset.to_le_bytes());
@@ -1348,10 +1364,7 @@ mod tests {
         )
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let bloom_offset = u64::from(footer.bloom_filter_handle.offset) as usize;
-        let index_handle = BlockHandle {
-            offset: u64::from(footer.index_handle.offset),
-            size: u64::from(footer.index_handle.size),
-        };
+        let index_handle = owned_handle(&footer.index_handle);
 
         // Keep the data-block and index-block bytes (and their alignment
         // padding) verbatim; rebuild only the bloom block and footer.
@@ -1367,12 +1380,11 @@ mod tests {
 
         let bloom_filter_fmt = BloomFilter { data: Vec::new(), num_hashes };
         let bloom_bytes = rkyv::to_bytes::<rancor::Error>(&bloom_filter_fmt)?;
-        let bloom_filter_handle = BlockHandle { offset: buf.len() as u64, size: bloom_bytes.len() as u64 };
+        let bloom_filter_handle = BlockHandle::of(buf.len() as u64, &bloom_bytes);
         buf.extend_from_slice(&bloom_bytes);
         pad_to_align8(&mut buf);
 
-        let footer = SSTableFooter { index_handle, bloom_filter_handle, checksum: 0 };
-        let footer_bytes = rkyv::to_bytes::<rancor::Error>(&footer)?;
+        let footer_bytes = SSTableFooter::encode(index_handle, bloom_filter_handle)?;
         let footer_offset = buf.len() as u64;
         buf.extend_from_slice(&footer_bytes);
         buf.extend_from_slice(&footer_offset.to_le_bytes());
@@ -1387,10 +1399,8 @@ mod tests {
     fn test_from_data_rejects_empty_bloom_block_with_nonzero_hashes() -> anyhow::Result<()> {
         let buf = build_sstable_with_empty_bloom_block(3)?;
         let result = SSTableReader::open(buf);
-        assert!(
-            result.is_err(),
-            "empty bloom bit array with num_hashes >= 1 must be rejected, not panic"
-        );
+        let text = result.map(drop).unwrap_err().to_string();
+        assert_eq!(text, "Invalid bloom filter: empty bit array with non-zero hash count");
         Ok(())
     }
 
@@ -1629,7 +1639,7 @@ mod tests {
             errors
         };
         let cases = [
-            (garbled, [exact.as_slice(), later.as_slice()], "DataBlock validation failed"),
+            (garbled, [exact.as_slice(), later.as_slice()], "checksum mismatch in the data block at offset 0"),
             (build_sstable_with_corrupt_block_handle()?, [b"key1".as_slice(), b"key1"], "Invalid data block offset/size"),
         ];
         for (bytes, keys, reason) in cases {
@@ -1656,6 +1666,90 @@ mod tests {
         let err = read.map(drop).unwrap_err();
         assert!(!err.is::<DamagedData>(), "{err:#}");
         assert!(err.to_string().starts_with("data block not cached"), "{err:#}");
+        Ok(())
+    }
+
+    /// The damage behind `error`: its file and what it says.
+    fn damage(error: anyhow::Error) -> (PathBuf, String) {
+        let Some(damaged) = error.downcast_ref::<DamagedData>() else { panic!("no DamagedData: {error:#}") };
+        (damaged.path.clone(), damaged.what.clone())
+    }
+
+    // One flipped bit in a value fails every read of its block, loaded or
+    // mapped, and no read of another block.
+    #[test]
+    fn table_checksum_a_flipped_value_byte_fails_the_read() -> anyhow::Result<()> {
+        let count = 2 * MAX_ENTRIES_PER_BLOCK;
+        let mut builder = SSTableBuilder::new(count);
+        for i in 0..count {
+            builder.add_inline(encode(format!("key{i:04}").as_bytes(), 10), format!("value-{i:04}").into_bytes(), 0);
+        }
+        let mut bytes = builder.finish()?;
+        let value = b"value-0042";
+        let at = bytes.windows(value.len()).position(|window| window == value).unwrap();
+        bytes[at + value.len() - 1] ^= 1;
+        let dir = tempfile::TempDir::new()?;
+        let file = dir.path().join("table.sst");
+        std::fs::write(&file, &bytes)?;
+
+        let path = PathBuf::from("/data/sstable_000007.sst");
+        let text = "checksum mismatch in the data block at offset 0";
+        let (key, second) = (encode(b"key0042", 10), encode(format!("key{MAX_ENTRIES_PER_BLOCK:04}").as_bytes(), 10));
+        for mut reader in [SSTableReader::open(bytes)?, SSTableReader::open_mmap(&file)?] {
+            assert_eq!(reader.index.entries.len(), 2, "layout precondition");
+            let cache = StripedBlockCache::new(1024 * 1024, 0.1, 100);
+            let failures = |reader: &SSTableReader| {
+                [reader.get(&key).unwrap_err(), reader.get_with_cache_and_ts(&key, &cache).map(drop).unwrap_err()]
+            };
+            for err in failures(&reader) {
+                assert!(!err.is::<DamagedData>(), "{err:#}");
+                assert_eq!(err.to_string(), text);
+            }
+            reader.set_file(7, path.clone());
+            for err in failures(&reader) {
+                assert_eq!(damage(err), (path.clone(), format!("SSTable 7 cannot be read ({text})")));
+            }
+            assert!(reader.get(&second)?.is_some());
+            assert!(reader.get_with_cache_and_ts(&second, &cache)?.is_some());
+        }
+        Ok(())
+    }
+
+    // A flipped bit in the index, the filter or the footer's checksum is
+    // named before any of them is used.
+    #[test]
+    fn table_checksum_a_flipped_footer_index_or_filter_byte_fails_the_open() -> anyhow::Result<()> {
+        let mut builder = SSTableBuilder::new(2);
+        builder.add_inline(encode(b"first", 10), b"v".to_vec(), 0);
+        builder.add_inline(encode(b"second", 10), b"v".to_vec(), 0);
+        let intact = builder.finish()?;
+        let reader = SSTableReader::open(intact.clone())?;
+        let index_at = u64::from(reader.footer.index_handle.offset) as usize;
+        let filter_at = u64::from(reader.footer.bloom_filter_handle.offset) as usize;
+        let key_at = index_at + intact[index_at..].windows(5).position(|window| window == b"first").unwrap();
+        let footer_at = u64::from_le_bytes(*intact.last_chunk().unwrap()) as usize;
+        let checksum_at = footer_at + 2 * std::mem::size_of::<Archived<BlockHandle>>();
+
+        for (at, part) in [
+            (key_at, "index block"),
+            (filter_at, "bloom filter"),
+            (footer_at, "footer"),
+            (checksum_at, "footer"),
+            (checksum_at + 3, "footer"),
+        ] {
+            let mut flipped = intact.clone();
+            flipped[at] ^= 1;
+            let err = SSTableReader::open(flipped).map(drop).unwrap_err();
+            assert_eq!(err.to_string(), format!("checksum mismatch in the {part}"), "byte {at}");
+        }
+
+        // A footer cut before its checksum.
+        let mut cut = intact[..checksum_at].to_vec();
+        cut.extend_from_slice(&(footer_at as u64).to_le_bytes());
+        assert_eq!(SSTableReader::open(cut).map(drop).unwrap_err().to_string(), "checksum mismatch in the footer");
+        cut = intact[..checksum_at - 1].to_vec();
+        cut.extend_from_slice(&(footer_at as u64).to_le_bytes());
+        assert_eq!(SSTableReader::open(cut).map(drop).unwrap_err().to_string(), "checksum mismatch in the footer");
         Ok(())
     }
 
@@ -1865,7 +1959,7 @@ mod tests {
             }
             let block = std::mem::replace(&mut self.current_block, DataBlock { entries: Vec::new() });
             if let Some((first_key, _)) = block.entries.first() {
-                self.index.entries.push((first_key.clone(), BlockHandle { offset: 0, size: 0 }));
+                self.index.entries.push((first_key.clone(), BlockHandle { offset: 0, size: 0, checksum: 0 }));
             }
             self.data_blocks.push(block);
         }
@@ -1885,20 +1979,14 @@ mod tests {
             for (i, data_block) in self.data_blocks.iter().enumerate() {
                 let block_bytes = rkyv::to_bytes::<rancor::Error>(data_block)?;
 
-                let block_offset = buf.len() as u64;
-                let block_len = block_bytes.len() as u64;
-                self.index.entries[i].1.offset = block_offset;
-                self.index.entries[i].1.size = block_len;
+                self.index.entries[i].1 = BlockHandle::of(buf.len() as u64, &block_bytes);
 
                 buf.extend_from_slice(&block_bytes);
                 pad_to_align8(&mut buf);
             }
 
             let index_bytes = rkyv::to_bytes::<rancor::Error>(&self.index)?;
-            let index_handle = BlockHandle {
-                offset: buf.len() as u64,
-                size: index_bytes.len() as u64,
-            };
+            let index_handle = BlockHandle::of(buf.len() as u64, &index_bytes);
             buf.extend_from_slice(&index_bytes);
             pad_to_align8(&mut buf);
 
@@ -1911,19 +1999,11 @@ mod tests {
                 num_hashes: filter.num_hashes(),
             };
             let bloom_bytes = rkyv::to_bytes::<rancor::Error>(&bloom_filter)?;
-            let bloom_filter_handle = BlockHandle {
-                offset: buf.len() as u64,
-                size: bloom_bytes.len() as u64,
-            };
+            let bloom_filter_handle = BlockHandle::of(buf.len() as u64, &bloom_bytes);
             buf.extend_from_slice(&bloom_bytes);
             pad_to_align8(&mut buf);
 
-            let footer = SSTableFooter {
-                index_handle,
-                bloom_filter_handle,
-                checksum: 0,
-            };
-            let footer_bytes = rkyv::to_bytes::<rancor::Error>(&footer)?;
+            let footer_bytes = SSTableFooter::encode(index_handle, bloom_filter_handle)?;
             let footer_offset = buf.len() as u64;
             buf.extend_from_slice(&footer_bytes);
 

@@ -951,7 +951,7 @@ mod tests {
             let err = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), 2).await.unwrap_err();
             let damaged = err.downcast_ref::<crate::storage::DamagedData>().expect("DamagedData");
             assert_eq!(damaged.path, table);
-            let what = format!("SSTable {} cannot be read (DataBlock validation failed", meta.file_id);
+            let what = format!("SSTable {} cannot be read (checksum mismatch in the data block at offset 0", meta.file_id);
             assert!(damaged.what.starts_with(&what), "{err:#}");
         })
     }

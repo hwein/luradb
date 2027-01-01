@@ -1361,6 +1361,7 @@ dependencies = [
  "bytes",
  "clap",
  "compio",
+ "crc32fast",
  "crossbeam-skiplist",
  "crossbeam-utils",
  "csv",

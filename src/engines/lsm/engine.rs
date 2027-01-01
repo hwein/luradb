@@ -9126,9 +9126,82 @@ mod tests {
                 for err in [read, collected] {
                     let (path, text) = damage(err);
                     assert_eq!(path, table);
-                    assert!(text.contains("cannot be read (DataBlock validation failed"), "{text}");
+                    assert!(text.contains("cannot be read (checksum mismatch in the data block at offset 0"), "{text}");
                 }
             }
+        })
+    }
+
+    /// Flips the lowest bit of byte `at` of the file `path`.
+    fn flip_bit(path: &Path, at: usize) {
+        let mut bytes = std::fs::read(path).unwrap();
+        bytes[at] ^= 1;
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn position_of(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack.windows(needle.len()).position(|window| window == needle).unwrap()
+    }
+
+    /// The offset of the Bloom filter of the SSTable `bytes`, the third
+    /// number of its footer.
+    fn filter_offset(bytes: &[u8]) -> usize {
+        let number = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        let handle = std::mem::size_of::<rkyv::Archived<crate::storage::format::BlockHandle>>();
+        number(number(bytes.len() - 8) + handle)
+    }
+
+    // A table damaged outside its data blocks stops the open as damage of
+    // its file.
+    #[test]
+    fn table_checksum_a_damaged_table_stops_the_open_with_its_path() {
+        crate::core::engine_runtime::block_on(async {
+            for use_mmap in [true, false] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let engine = engine_split_with(dir.path(), with_mmap(use_mmap)).await.unwrap();
+                engine.put(b"a", b"x").await.unwrap();
+                let id = flush_new_table(&engine).await;
+                let table = engine.file_manager.file_path(id);
+                drop(engine);
+                flip_bit(&table, filter_offset(&std::fs::read(&table).unwrap()));
+
+                let opened = engine_split_with(dir.path(), with_mmap(use_mmap)).await;
+                let (path, text) = damage(opened.map(drop).unwrap_err());
+                assert_eq!(path, table);
+                let what = format!("SSTable {id} cannot be read (checksum mismatch in the bloom filter)");
+                assert!(text.contains(&what), "{text}");
+            }
+        })
+    }
+
+    // A damaged data block lets the store open, then fails what reads it: a
+    // list, an export and a compaction, which changes nothing.
+    #[test]
+    fn table_checksum_a_flipped_block_fails_scan_export_and_compaction() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"k1", b"one").await.unwrap();
+            engine.put(b"k2", b"two").await.unwrap();
+            let table = engine.file_manager.file_path(flush_new_table(&engine).await);
+            drop(engine);
+            flip_bit(&table, position_of(&std::fs::read(&table).unwrap(), b"two"));
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            let manifest_path = dir.path().join("sst").join("MANIFEST");
+            let manifest = std::fs::read(&manifest_path).unwrap();
+            let snapshot = engine.snapshot().await;
+            let failures = [
+                engine.scan_keys(b"k").await.map(drop).unwrap_err(),
+                engine.build_reader().export_raw(snapshot.snapshot()).map(drop).unwrap_err(),
+                engine.compact_level(0).await.map(drop).unwrap_err(),
+            ];
+            for err in failures {
+                let (path, text) = damage(err);
+                assert_eq!(path, table);
+                assert!(text.contains("checksum mismatch in the data block at offset 0"), "{text}");
+            }
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
         })
     }
 

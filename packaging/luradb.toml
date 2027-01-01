@@ -46,7 +46,7 @@ trusted_uids = []
 # not the name of an existing user.
 name = "admin"
 # Secret of the admin account, sent as a Bearer token:
-# at least 32 characters, unique.
+# at least 32 characters, unique, not the key of an existing user.
 # Placeholder — postinst replaces it with a random key on first install; the server refuses to start while it is still here.
 api_key = "@GENERATED_ON_INSTALL@"
 

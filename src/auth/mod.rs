@@ -177,7 +177,10 @@ impl AuthCache {
             if let Some(bytes) = self.engine.get(&k).await? {
                 match serde_json::from_slice::<UserRecord>(&bytes) {
                     Ok(record) => {
-                        new_users.insert(record.api_key_hash.clone(), record);
+                        // An admin must not hide a user with the same key from `reconcile_admins`.
+                        if record.role == UserRole::User || !new_users.contains_key(&record.api_key_hash) {
+                            new_users.insert(record.api_key_hash.clone(), record);
+                        }
                     }
                     Err(e) => {
                         let name = std::str::from_utf8(&k[PREFIX_USER.len()..]);
@@ -773,6 +776,37 @@ mod tests {
             // The name is checked first.
             let err = reconcile_admins(&cache, &[admin("alice", &key)], true, path).await.unwrap_err();
             assert!(err.to_string().contains("name \"alice\" belongs to an existing user"), "{err}");
+        })
+    }
+
+    #[test]
+    fn admin_reconcile_sees_a_user_whose_key_a_stored_admin_shares() {
+        crate::core::engine_runtime::block_on(async {
+            // Records are read in the order of their names.
+            for name in ["alice", "zoe"] {
+                let (cache, _dir) = test_cache().await;
+                let (shared, own) = ("s".repeat(32), "r".repeat(32));
+                for stored in [record(name, &shared, UserRole::User, 1), record("root", &shared, UserRole::Admin, 1)] {
+                    cache.engine.put(&user_key(&stored.name), &serde_json::to_vec(&stored).unwrap()).await.unwrap();
+                }
+                cache.load_from_engine(&["root"]).await.unwrap();
+                let path = Path::new("/x/luradb.toml");
+
+                let err = reconcile_admins(&cache, &[admin("root", &shared)], true, path).await.unwrap_err();
+                let expected = format!("api_key of \"root\" is the key of the existing user \"{name}\"");
+                assert!(err.to_string().contains(&expected), "{err}");
+
+                reconcile_admins(&cache, &[admin("root", &own)], true, path).await.unwrap();
+                let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
+                fresh.load_from_engine(&["root"]).await.unwrap();
+                for cache in [&cache, &fresh] {
+                    assert_eq!(cache.all_users().await.len(), 2);
+                    for (key, name, role) in [(&shared, name, UserRole::User), (&own, "root", UserRole::Admin)] {
+                        let holder = cache.get_user_by_key_hash(&hash_api_key(key)).await.unwrap();
+                        assert_eq!((holder.name.as_str(), holder.role), (name, role));
+                    }
+                }
+            }
         })
     }
 

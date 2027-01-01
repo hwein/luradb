@@ -113,10 +113,11 @@ pub const STORE_FILE_REMEDY: &str = "put the file back if it was moved or lost i
 /// The way out of damage to a write-ahead log.
 pub const WAL_REMEDY: &str = "put the segment back if it was moved or lost in a copy; for a log under the paths of \
     [json] or [rel], [json] enabled = false or [rel] enabled = false starts the server without that engine; moving the \
-    log directory aside starts the server without the writes in it that the data files do not hold yet, \
-    which are then lost, changes to users, keys and permissions among them; otherwise restore backups into a server with \
-    a new data directory and keep backup.dir (see \"Data the start cannot use\" in packaging/INSTALL.md of the LuraDB \
-    source repository)";
+    log directory aside, with a file <log directory>.migrating beside it if there is one, starts the server without \
+    the writes in it that the data files do not hold yet, \
+    which are then lost, changes to users, keys and permissions among them; otherwise restore backups into a \
+    server with a new data directory and keep backup.dir (see \"Data the start cannot use\" in packaging/INSTALL.md \
+    of the LuraDB source repository)";
 
 /// [`WAL_REMEDY`] for a change of the shard count, which reads the logs of
 /// disabled engines too.

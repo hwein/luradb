@@ -383,7 +383,7 @@ impl TestHook {
     /// Signals arrival and parks until the test releases it.
     pub async fn pause(&self) {
         self.reached.notify_one();
-        self.release.notified().await;
+        within_hang_limit(self.release.notified(), "the parked path was never released").await;
     }
 
     /// Waits until `task` parks here; panics if it ends instead.

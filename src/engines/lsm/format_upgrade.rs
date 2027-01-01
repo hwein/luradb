@@ -16,7 +16,7 @@ use crate::storage::format::{DataBlockValue, ValuePointer};
 use crate::storage::manifest::{marked_manifest, Manifest, ManifestManager, SSTableMetadata, UpgradeMarks};
 use crate::storage::sstable::{SSTableBuilder, SSTableSummary};
 use crate::storage::vlog::{self, discover_generations, generation_path, read_failure, refuse_damaged_store, VLogError};
-use crate::storage::{legacy, sync_dirs, DamagedData};
+use crate::storage::{legacy, or_current, sync_dirs, DamagedData};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -136,17 +136,12 @@ fn left_tables(dir: &Path, listed: &HashSet<u64>) -> Result<Vec<PathBuf>> {
     Ok(file_names(dir)?.into_iter().filter(left).map(|name| dir.join(name)).collect())
 }
 
-/// The names of the files in `dir`, the working directory for an empty path;
-/// of none in a directory that does not exist.
+/// The names of the files in `dir`.
 fn file_names(dir: &Path) -> Result<Vec<String>> {
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    let dir = or_current(dir);
     let unlistable = || format!("cannot list the directory {}", dir.display());
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries.with_context(unlistable)?,
-    };
     let mut names = Vec::new();
-    for entry in entries {
+    for entry in std::fs::read_dir(dir).with_context(unlistable)? {
         names.extend(entry.with_context(unlistable)?.file_name().into_string());
     }
     names.sort();
@@ -272,15 +267,11 @@ fn copy_generation(path: PathBuf, copy: &Path, new_id: u32) -> Result<OldLog> {
     let mut file = File::open(&path).map_err(unreadable)?;
     let mut target = File::create(copy).with_context(unwritable)?;
     target.write_all(&vlog::header(new_id)).with_context(unwritable)?;
+    #[cfg(test)]
+    crate::storage::test_fault::check_read(&path).map_err(unreadable)?;
     let mut buffer = vec![0; COPY_BUFFER_LEN];
     let mut len = 0;
-    loop {
-        #[cfg(test)]
-        crate::storage::test_fault::check_read(&path).map_err(unreadable)?;
-        let read = file.read(&mut buffer).map_err(unreadable)?;
-        if read == 0 {
-            break;
-        }
+    while let read @ 1.. = file.read(&mut buffer).map_err(unreadable)? {
         target.write_all(&buffer[..read]).with_context(unwritable)?;
         len += read as u64;
     }
@@ -386,11 +377,10 @@ async fn finish(
     // A value log must be there by its name before the old ones go.
     sync_dirs(&[vlog_dir]).await?;
 
+    // Every new table, and so every one the manifest names, has a higher id.
     let old_generations = generations(vlog_path)?.into_iter().filter(|(id, _)| *id < marks.first_generation);
-    let listed: HashSet<u64> = converted.levels.iter().flatten().map(|table| table.file_id).collect();
-    let old_tables = file_names(dir)?.into_iter().filter(|name| {
-        parse_sstable_id(name).is_some_and(|id| id < marks.first_sstable && !listed.contains(&id))
-    });
+    let old_tables =
+        file_names(dir)?.into_iter().filter(|name| parse_sstable_id(name).is_some_and(|id| id < marks.first_sstable));
     for path in old_generations.map(|(_, path)| path).chain(old_tables.map(|name| dir.join(name))) {
         remove(&path)?;
         step(dir)?;

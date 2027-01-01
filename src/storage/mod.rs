@@ -32,7 +32,7 @@ pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
 }
 
 /// `dir`, or the working directory for the parent of a bare file name.
-fn or_current(dir: &Path) -> &Path {
+pub(crate) fn or_current(dir: &Path) -> &Path {
     if dir.as_os_str().is_empty() { Path::new(".") } else { dir }
 }
 

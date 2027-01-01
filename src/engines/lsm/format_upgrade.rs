@@ -53,9 +53,10 @@ pub(crate) async fn prepare_store(
 
 /// Converts the store of `manifest` with its value log at `vlog_path` if it
 /// has the previous format, or finishes a conversion; `None` if there was
-/// nothing to do. Fails with [`DamagedData`], before it changes anything,
-/// over a manifest of neither format and a store that lacks its manifest or
-/// a value log.
+/// nothing to do. Fails with [`DamagedData`] over a manifest of neither format
+/// and a store that lacks its manifest or a value log: before it changes
+/// anything, but for a later value log of a store of the previous format,
+/// whose loss shows only once the copies have begun.
 pub async fn convert_store(vlog_path: &Path, manifest: &ManifestManager) -> Result<Option<UpgradeReport>> {
     let dir = manifest.dir();
     let bytes = manifest.read().await?;

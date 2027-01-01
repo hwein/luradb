@@ -9445,13 +9445,21 @@ pub(crate) mod tests {
                 let deleted = steps.iter().position(|step| step == expected).unwrap();
                 assert_eq!(steps[..deleted].iter().rev().find(|step| !step.starts_with("delete")).unwrap(), "sync sst");
             }
+            // The values of `late` in the order they were written.
+            let late = [None, Some(vlog_value(b'l')), Some(vlog_value(1)), Some(vlog_value(2))];
+            let mut reached = 0;
             for (n, step) in (1..).zip(&steps) {
                 let opened = engine_split_with(&copies.path().join(n.to_string()), without_inline_values()).await;
                 let engine = opened.unwrap_or_else(|e| panic!("after step {n}, {step}: {e:#}"));
                 for (key, value) in &values {
                     assert_eq!(engine.get(*key).await.unwrap().as_ref(), Some(value), "after step {n}, {step}");
                 }
+                let found = engine.get(b"late").await.unwrap();
+                let at = late.iter().position(|value| *value == found).unwrap();
+                assert!(at >= reached, "after step {n}, {step}: an older value than after the step before");
+                reached = at;
             }
+            assert_eq!(reached, 3);
         })
     }
 

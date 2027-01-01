@@ -12,9 +12,11 @@ hello_message = "Hello from LuraDB"
 [auth]
 enabled = true
 
-[[auth.admins]]
-name = "admin"
-api_key = "lura_changeme_in_production"
+# Admin account: uncomment the three lines below and replace the placeholder
+# with your own key of at least 32 characters (e.g. openssl rand -hex 32).
+# [[auth.admins]]
+# name = "admin"
+# api_key = "@GENERATED_ON_INSTALL@"
 
 [storage]
 wal_path = "luradb.wal"

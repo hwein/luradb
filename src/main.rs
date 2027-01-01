@@ -92,6 +92,7 @@ fn run() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("failed to determine the current working directory: {e}"))?;
     config.validate_data_paths(&cwd)?;
     config.auth.validate(&config.server)?;
+    config.auth.validate_admins(&config_path)?;
     config.cors.validate()?;
     config.lsm.validate()?;
     config.janitor.validate()?;

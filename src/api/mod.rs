@@ -112,7 +112,7 @@ fn write_blocked_response() -> utoipa::openapi::Response {
 /// API contract version (SemVer) — independent of the server version in Cargo.toml.
 /// Breaking bumps the middle digit, anything else the last. Single source of
 /// truth; the OpenAPI contract and GET /version both read from here.
-pub const API_VERSION: &str = "0.37.0";
+pub const API_VERSION: &str = "0.38.0";
 
 struct VersionInfo;
 
@@ -182,6 +182,7 @@ pub fn create_router(state: AppState) -> Router {
         cache: Arc::clone(&state.auth_cache),
         control: Arc::clone(&state.control),
         auth_enabled: state.auth_enabled,
+        config_admins: Arc::new(state.config.auth.admins.iter().map(|admin| admin.name.clone()).collect()),
     };
 
     let store_router = Router::new()

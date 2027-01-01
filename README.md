@@ -138,33 +138,31 @@ cargo deb
 
 ## Quick tour
 
-Start the server (`cargo run` or the installed binary), then:
+Before the first start, copy luradb.toml to luradb_dev.toml, uncomment the [[auth.admins]] entry there and set your own key of at least 32 characters (e.g. from openssl rand -hex 32); the .deb package generates one into /etc/luradb/luradb.toml.
+
+Start the server (`cargo run -- --config luradb_dev.toml` or the installed binary), then:
 
 ```sh
 # Health check — no auth required
 curl http://127.0.0.1:3000/health
 
-# Admin API key — dev config ships a placeholder; the .deb package
-# generates a real one into /etc/luradb/luradb.toml on install
-grep api_key luradb.toml
-
 # Key-value: write and read a key in the "default" domain
 curl -X PUT http://127.0.0.1:3000/store-api/kv/default/keys/hello \
-  -H "Authorization: Bearer lura_changeme_in_production" \
+  -H "Authorization: Bearer <key>" \
   -d 'world'
 curl -i http://127.0.0.1:3000/store-api/kv/default/keys/hello \
-  -H "Authorization: Bearer lura_changeme_in_production"
+  -H "Authorization: Bearer <key>"
 
 # Conditional write: replace the key only if it still has the ETag
 # the read above returned (412 otherwise)
 curl -X PUT http://127.0.0.1:3000/store-api/kv/default/keys/hello \
-  -H "Authorization: Bearer lura_changeme_in_production" \
+  -H "Authorization: Bearer <key>" \
   -H 'If-Match: "<etag from the read>"' \
   -d 'world, again'
 
 # JSON documents: create one in the "default" domain
 curl -X POST http://127.0.0.1:3000/store-api/json/default/documents \
-  -H "Authorization: Bearer lura_changeme_in_production" \
+  -H "Authorization: Bearer <key>" \
   -H "Content-Type: application/json" \
   -d '{"name": "jane"}'
 ```
@@ -172,8 +170,8 @@ curl -X POST http://127.0.0.1:3000/store-api/json/default/documents \
 In development, a browsable Swagger UI is available at `/test-ui` (disabled
 by default; the dev `luradb.toml` turns it on explicitly). The UI and
 `/api-docs/openapi.json` load without a key, also with `auth.enabled = true`;
-the API calls made from the UI need one like any other request — set it with
-the UI's "Authorize" button.
+the API calls made from the UI need one like any other request —
+set the api_key from luradb_dev.toml with the UI's "Authorize" button.
 
 Requests on one connection are processed in order (HTTP/1.1 pipelining and
 HTTP/2 alike); open several connections for parallelism.

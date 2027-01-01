@@ -16,8 +16,11 @@ All notable changes to LuraDB are documented in this file.
 - `json.lsm.max_key_length` bounds document keys only; index entries are stored under keys of up to 696 bytes whatever its value.
 - **BREAKING** API: `GET /store-api/json/{domain}/count` returns the number of documents of a JSON domain, and `GET`, `PUT` and `DELETE /store-api/json/{domain}/documents/count` address the document with the key `count` like any other document, also through the MCP tools, so `GET …/documents/count` no longer counts and returns that document or 404.
 - The Docker compose file gives LuraDB 90 seconds to stop before Docker kills it.
+- **BREAKING** API: `DELETE /store-api/auth/users/{name}` and `POST /store-api/auth/users/{name}/rotate-key` answer 409 Conflict for an admin listed in [[auth.admins]].
 
 ### Fixed
+
+- Admins from [[auth.admins]] keep their creation time across restarts.
 
 - **BREAKING** Startup rejects a domains.default_domain that is not a valid domain name instead of creating that domain.
 - A domains.max_name_length below 7, the length of the default domain name, is raised to 7 with a startup warning.
@@ -90,6 +93,9 @@ All notable changes to LuraDB are documented in this file.
 - Upgraded url to 2.5.9, resolving RUSTSEC-2026-0592.
 - Upgraded serde_json to 1.0.157, resolving RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 - Upgraded pin-project-lite to 0.2.19, replacing a yanked release.
+- **BREAKING** The server refuses to start when an [[auth.admins]] entry has an invalid or duplicate name, the name of a user with the User role, a key shared with another entry, a key shorter than 32 characters or the install placeholder as its key.
+- **BREAKING** The container refuses to start with a LURADB_ADMIN_KEY shorter than 32 characters or with characters other than A-Z a-z 0-9 _ - . ~ +.
+- A parse error in the config file names the line and column without quoting the line.
 
 ## [0.7.1] - 2026-11-09
 

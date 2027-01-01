@@ -1,3 +1,4 @@
+use crate::auth::{hash_api_key, MAX_USER_NAME_LENGTH};
 use crate::control::system;
 use crate::core::wal::WAL_MAX_FIELD_LEN;
 use crate::engines::json::domain as json_domain;
@@ -5,7 +6,7 @@ use crate::engines::lsm::domain::DOMAIN_KEY_PREFIX_LEN;
 use crate::engines::rel::{catalog as rel_catalog, row::ROW_HEADER_LEN};
 use serde::de::{self, value::StrDeserializer, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::net::IpAddr;
 use std::os::unix::ffi::OsStrExt;
@@ -48,7 +49,7 @@ impl LuraConfig {
             return Ok((Self::default(), Vec::new()));
         }
         let content = std::fs::read_to_string(path)?;
-        Self::parse(&content).map_err(|e| anyhow::anyhow!("Failed to parse {}: {}", path.display(), e))
+        Self::parse(&content).map_err(|e| anyhow::anyhow!(parse_error_text(path, &content, &e)))
     }
 
     /// Parses config text. Also returns the keys it sets that the server does
@@ -167,6 +168,26 @@ impl LuraConfig {
         }
         Ok(())
     }
+}
+
+/// Reason and position only: the parser's own display quotes the line, which
+/// may hold a secret.
+fn parse_error_text(path: &Path, content: &str, e: &toml::de::Error) -> String {
+    let reason = format!("Failed to parse {}: {}", path.display(), e.message());
+    match e.span() {
+        Some(span) => {
+            let (line, column) = line_column(content, span.start);
+            format!("{reason} at line {line}, column {column}")
+        }
+        None => reason,
+    }
+}
+
+/// Line and column, both from 1 and the column in characters, of the byte
+/// `offset`.
+fn line_column(content: &str, offset: usize) -> (usize, usize) {
+    let before = content.char_indices().take_while(|&(at, _)| at < offset);
+    before.fold((1, 1), |(line, column), (_, c)| if c == '\n' { (line + 1, 1) } else { (line, column + 1) })
 }
 
 /// A data path resolved once. `slot` is its resolved parent plus its own file
@@ -900,17 +921,84 @@ impl AuthConfig {
         );
         Ok(())
     }
+
+    /// Startup check of every `[[auth.admins]]` entry, with auth on or off:
+    /// the start creates the admins either way. No error text holds a key.
+    pub fn validate_admins(&self, config_path: &Path) -> anyhow::Result<()> {
+        let at = format!("invalid config in {}: [[auth.admins]]", config_path.display());
+        let mut names = HashSet::new();
+        for AdminEntry { name, api_key } in &self.admins {
+            anyhow::ensure!(
+                crate::control::domains::is_valid_name(name, MAX_USER_NAME_LENGTH),
+                "{at} name {name:?} must be 1-{MAX_USER_NAME_LENGTH} characters of [a-zA-Z0-9_-]; rename the entry"
+            );
+            anyhow::ensure!(names.insert(name), "{at} name {name:?} appears more than once; keep one entry per admin");
+            anyhow::ensure!(
+                !api_key.placeholder,
+                "{at} api_key of {name:?} still holds the install placeholder {ADMIN_KEY_PLACEHOLDER}; replace it \
+                 with a random key of at least {MIN_ADMIN_KEY_CHARS} characters, e.g. from openssl rand -hex 32"
+            );
+            anyhow::ensure!(
+                api_key.chars >= MIN_ADMIN_KEY_CHARS,
+                "{at} api_key of {name:?} has {} characters, at least {MIN_ADMIN_KEY_CHARS} are required; replace it \
+                 with a random key, e.g. from openssl rand -hex 32",
+                api_key.chars
+            );
+        }
+        let mut holders = HashMap::new();
+        for AdminEntry { name, api_key } in &self.admins {
+            if let Some(first) = holders.insert(api_key.hash(), name) {
+                anyhow::bail!("{at} entries {first:?} and {name:?} have the same api_key; give every admin its own key");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct AdminEntry {
     pub name: String,
-    /// Secret, read on deserialize but never written back out. Convention:
-    /// any new secret field in this file gets `#[serde(skip_serializing)]`
-    /// the moment it's introduced — that's the only thing keeping it out of
-    /// `GET /store-api/config`.
+    /// Secret, read on deserialize but never written back out; only its hash
+    /// is held. Convention: any new secret field in this file gets
+    /// `#[serde(skip_serializing)]` the moment it's introduced — that's the
+    /// only thing keeping it out of `GET /store-api/config`.
     #[serde(skip_serializing)]
-    pub api_key: String,
+    pub api_key: AdminKey,
+}
+
+const ADMIN_KEY_PLACEHOLDER: &str = "@GENERATED_ON_INSTALL@";
+
+/// Shortest admin api_key the start takes, in characters.
+const MIN_ADMIN_KEY_CHARS: usize = 32;
+
+/// An admin's api_key: its hash and what the start checks of it.
+#[derive(Clone)]
+pub struct AdminKey {
+    hash: String,
+    chars: usize,
+    placeholder: bool,
+}
+
+impl AdminKey {
+    pub fn new(key: &str) -> Self {
+        Self { hash: hash_api_key(key), chars: key.chars().count(), placeholder: key == ADMIN_KEY_PLACEHOLDER }
+    }
+
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+}
+
+impl std::fmt::Debug for AdminKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdminKey(..)")
+    }
+}
+
+impl<'de> Deserialize<'de> for AdminKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|key| Self::new(&key))
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
@@ -3563,11 +3651,11 @@ flag = true
     }
 
     // The release smoke test starts the shipped config; both files must pass
-    // the startup checks.
+    // the startup checks, the placeholder replaced as on install.
     #[test]
     fn test_shipped_and_dev_config_pass_startup_checks() {
         let tmp = tempfile::TempDir::new().unwrap();
-        for content in [SHIPPED_CONFIG, DEV_CONFIG] {
+        for content in [with_install_key(SHIPPED_CONFIG).as_str(), DEV_CONFIG] {
             let (config, unknown) = LuraConfig::parse(content).unwrap();
             assert!(unknown.is_empty(), "{unknown:?}");
             config.server.validate().unwrap();
@@ -3577,6 +3665,7 @@ flag = true
             config.resources.validate().unwrap();
             config.validate_data_paths(tmp.path()).unwrap();
             config.auth.validate(&config.server).unwrap();
+            config.auth.validate_admins(Path::new(CONFIG_PATH)).unwrap();
             config.cors.validate().unwrap();
             config.lsm.validate().unwrap();
             config.janitor.validate().unwrap();
@@ -3590,6 +3679,166 @@ flag = true
             config.multicore.validate(1).unwrap();
             config.mcp.validate(&config.server, &config.auth).unwrap();
         }
+    }
+
+    #[test]
+    fn config_admin_key_hidden_in_debug() {
+        let key = "k".repeat(40);
+        let (config, _) = LuraConfig::parse(&format!("[[auth.admins]]\nname = \"root\"\napi_key = \"{key}\"\n")).unwrap();
+        let hash = hash_api_key(&key);
+        for text in [format!("{config:?}"), format!("{:?}", config.auth.admins[0])] {
+            assert!(!text.contains(&key) && !text.contains(&hash) && text.contains("root"), "{text}");
+        }
+        assert_eq!(format!("{:?}", config.auth.admins[0].api_key), "AdminKey(..)");
+        assert_eq!(config.auth.admins[0].api_key.hash(), hash);
+    }
+
+    #[test]
+    fn config_admin_key_holds_no_plaintext() {
+        let key = "k".repeat(40);
+        // No `..`: compiles only while these are all the fields.
+        let AdminKey { hash, chars, placeholder } = AdminKey::new(&key);
+        assert_eq!((hash, chars, placeholder), (hash_api_key(&key), 40, false));
+        let AdminKey { chars, placeholder, .. } = AdminKey::new("@GENERATED_ON_INSTALL@");
+        assert_eq!((chars, placeholder), (22, true));
+    }
+
+    const CONFIG_PATH: &str = "/etc/luradb/luradb.toml";
+
+    /// `validate_admins` on the entries `(name, api_key)`; the error without
+    /// its leading path.
+    fn check_admins(enabled: bool, admins: &[(&str, &str)]) -> Result<(), String> {
+        let mut text = format!("[server]\nbind_address = \"127.0.0.1\"\n[auth]\nenabled = {enabled}\n");
+        for (name, key) in admins {
+            text.push_str(&format!("[[auth.admins]]\nname = \"{name}\"\napi_key = \"{key}\"\n"));
+        }
+        check_config(&text)
+    }
+
+    fn check_config(text: &str) -> Result<(), String> {
+        let (config, _) = LuraConfig::parse(text).unwrap();
+        config.auth.validate_admins(Path::new(CONFIG_PATH)).map_err(|e| {
+            let text = e.to_string();
+            let rest = text.strip_prefix("invalid config in /etc/luradb/luradb.toml: ");
+            rest.unwrap_or_else(|| panic!("no path: {text}")).to_string()
+        })
+    }
+
+    fn with_install_key(shipped: &str) -> String {
+        shipped.replace("\"@GENERATED_ON_INSTALL@\"", &format!("\"lura_{}\"", "0".repeat(32)))
+    }
+
+    #[test]
+    fn admin_entry_name_follows_the_user_name_rule() {
+        let key = "k".repeat(32);
+        let long = "a".repeat(51);
+        for name in ["", "a:b", "zoé", long.as_str()] {
+            let text = check_admins(true, &[(name, &key)]).unwrap_err();
+            let expected =
+                format!("[[auth.admins]] name {name:?} must be 1-50 characters of [a-zA-Z0-9_-]; rename the entry");
+            assert_eq!(text, expected);
+        }
+        check_admins(true, &[(&"a".repeat(50), &key)]).unwrap();
+    }
+
+    #[test]
+    fn admin_entry_duplicate_name_stops_the_start() {
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        assert_eq!(
+            check_admins(true, &[("root", &a), ("root", &b)]).unwrap_err(),
+            "[[auth.admins]] name \"root\" appears more than once; keep one entry per admin"
+        );
+    }
+
+    #[test]
+    fn admin_entry_shared_key_stops_the_start() {
+        let key = "k".repeat(32);
+        assert_eq!(
+            check_admins(true, &[("root", &key), ("ops", &key)]).unwrap_err(),
+            "[[auth.admins]] entries \"root\" and \"ops\" have the same api_key; give every admin its own key"
+        );
+    }
+
+    #[test]
+    fn admin_entry_key_length_counts_characters() {
+        for c in ["k", "é"] {
+            let short = c.repeat(31);
+            let text = check_admins(true, &[("root", &short)]).unwrap_err();
+            assert_eq!(
+                text,
+                "[[auth.admins]] api_key of \"root\" has 31 characters, at least 32 are required; replace it \
+                 with a random key, e.g. from openssl rand -hex 32"
+            );
+            assert!(!text.contains(&short), "{text}");
+            check_admins(true, &[("root", &c.repeat(32))]).unwrap();
+        }
+        let text = check_admins(true, &[("root", "")]).unwrap_err();
+        assert!(text.contains("has 0 characters"), "{text}");
+    }
+
+    #[test]
+    fn admin_entry_placeholder_stops_the_start() {
+        for enabled in [true, false] {
+            assert_eq!(
+                check_admins(enabled, &[("root", "@GENERATED_ON_INSTALL@")]).unwrap_err(),
+                "[[auth.admins]] api_key of \"root\" still holds the install placeholder @GENERATED_ON_INSTALL@; \
+                 replace it with a random key of at least 32 characters, e.g. from openssl rand -hex 32"
+            );
+        }
+        let text = check_admins(false, &[("root", &"k".repeat(31))]).unwrap_err();
+        assert!(text.contains("has 31 characters"), "{text}");
+    }
+
+    #[test]
+    fn admin_entry_shipped_config_needs_its_key_replaced() {
+        let text = check_config(SHIPPED_CONFIG).unwrap_err();
+        assert!(text.contains("install placeholder"), "{text}");
+        check_config(&with_install_key(SHIPPED_CONFIG)).unwrap();
+    }
+
+    #[test]
+    fn admin_entry_dev_config_has_no_admin() {
+        let (config, _) = LuraConfig::parse(DEV_CONFIG).unwrap();
+        assert!(config.auth.enabled && config.auth.admins.is_empty(), "{:?}", config.auth);
+        assert!(DEV_CONFIG.contains("# api_key = \"@GENERATED_ON_INSTALL@\""));
+    }
+
+    #[test]
+    fn config_parse_error_line_column_counts_characters() {
+        for (content, offset, expected) in [
+            ("abc", 0, (1, 1)),
+            ("abc", 2, (1, 3)),
+            ("ab\ncd", 3, (2, 1)),
+            ("ab\ncd", 4, (2, 2)),
+            ("x\néé=1", 6, (2, 3)),
+        ] {
+            assert_eq!(line_column(content, offset), expected, "{content:?} at {offset}");
+        }
+    }
+
+    #[test]
+    fn config_parse_error_without_span_names_only_the_reason() {
+        let error = <toml::de::Error as serde::de::Error>::custom("bad value");
+        let text = parse_error_text(Path::new("/x/luradb.toml"), "", &error);
+        assert_eq!(text, "Failed to parse /x/luradb.toml: bad value");
+    }
+
+    // The key's line stays without a closing quote and a line end, so every
+    // span of the error is on it.
+    #[test]
+    fn config_parse_error_does_not_quote_the_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("luradb.toml");
+        let content =
+            format!("[auth]\nenabled = true\n[[auth.admins]]\nname = \"root\"\napi_key = \"{}", "k".repeat(40));
+        std::fs::write(&path, &content).unwrap();
+
+        let text = format!("{:?}", LuraConfig::load(&path).unwrap_err());
+
+        let reason = toml::from_str::<LuraConfig>(&content).unwrap_err();
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(text.contains(reason.message()) && text.contains("at line 5, column"), "{text}");
+        assert!(!text.contains("kkkkkkkk"), "{text}");
     }
 
     /// An MCP section that passes, with auth on.

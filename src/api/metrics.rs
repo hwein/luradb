@@ -615,7 +615,7 @@ pub(crate) mod tests {
             let mut config = crate::config::LuraConfig::default();
             config.auth.admins = vec![crate::config::AdminEntry {
                 name: "root".to_string(),
-                api_key: "MARKER_SECRET".to_string(),
+                api_key: crate::config::AdminKey::new("MARKER_SECRET"),
             }];
             let (state, _dir) = make_state_with_config(config, "test.toml".to_string(), false).await;
             let resp = config_response(state).await;

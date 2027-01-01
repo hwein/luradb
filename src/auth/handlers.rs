@@ -6,10 +6,10 @@
 //! GET    /store-api/auth/whoami                          → whoami        (200 | 401)
 //! POST   /store-api/auth/users                           → create_user   (201 | 400 | 409 | 413)
 //! GET    /store-api/auth/users                           → list_users    (200, incl. permissions)
-//! DELETE /store-api/auth/users/:name                     → delete_user   (204 | 404)
+//! DELETE /store-api/auth/users/:name                     → delete_user   (204 | 404 | 409)
 //! POST   /store-api/auth/users/:name/permissions         → set_permission (200 | 400 | 404 | 413)
 //! DELETE /store-api/auth/users/:name/permissions/:domain → remove_permission (204 | 400 | 404)
-//! POST   /store-api/auth/users/:name/rotate-key          → rotate_key    (200 | 404)
+//! POST   /store-api/auth/users/:name/rotate-key          → rotate_key    (200 | 404 | 409)
 
 use crate::auth::middleware::{split_permission_domain, McpInternal, TrustedPeer};
 use crate::auth::{
@@ -22,6 +22,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 use utoipa::ToSchema;
 
@@ -34,6 +35,8 @@ pub struct AuthState {
     /// to report the `Disabled` pseudo-role when the `auth_layer` middleware
     /// isn't in the router at all.
     pub auth_enabled: bool,
+    /// Names in `[[auth.admins]]`: the API neither deletes nor rotates them.
+    pub config_admins: Arc<HashSet<String>>,
 }
 
 /// Caller identity. `role` is the only discriminator between the four cases —
@@ -170,6 +173,12 @@ fn err(status: StatusCode, msg: &str) -> Response {
     (status, msg.to_string()).into_response()
 }
 
+/// The next start would undo a change to an admin from the config.
+fn config_admin_conflict(name: &str, remedy: &str) -> Response {
+    let reason = format!("409 Conflict: admin '{name}' comes from [[auth.admins]] in the config; {remedy} and restart the server");
+    err(StatusCode::CONFLICT, &reason)
+}
+
 #[utoipa::path(
     get,
     path = "/store-api/auth/whoami",
@@ -293,10 +302,9 @@ fn access_level_str(level: AccessLevel) -> &'static str {
 ///
 /// For `role == "Admin"`, `permissions` is meaningless for access control:
 /// admins have unconditional access regardless of its contents. It
-/// is usually empty for an admin but not guaranteed to be — e.g. a user
-/// promoted to admin via `luradb.toml` keeps any permissions set before the
-/// promotion. Never read an empty array as "no access" or a non-empty one as
-/// a restriction on an Admin row.
+/// is usually empty for an admin but not guaranteed to be — e.g. permissions
+/// set on an admin over the API. Never read an empty array as "no access" or
+/// a non-empty one as a restriction on an Admin row.
 ///
 /// The list reflects the permission table as stored — it is not cross-checked
 /// against existing domains, so an entry set with `?allow_missing=true` for a
@@ -339,17 +347,22 @@ pub async fn list_users(State(state): State<AuthState>) -> Json<Vec<UserListItem
     responses(
         (status = 204, description = "User and all permissions deleted"),
         (status = 404, description = "User not found", body = String, content_type = "text/plain"),
+        (status = 409, description = "The user is an admin from [[auth.admins]] in the config; change the config and restart", body = String, content_type = "text/plain"),
     ),
     tag = "Auth"
 )]
 /// Deletes a user and all of their domain permissions.
 /// The user's API key becomes invalid immediately — in-flight requests with the old key then get `401`.
+/// An admin from [[auth.admins]] gets 409: remove it from the config and restart.
 pub async fn delete_user(
     State(state): State<AuthState>,
     Path(name): Path<String>,
 ) -> Response {
     if state.cache.get_user_by_name(&name).await.is_none() {
         return err(StatusCode::NOT_FOUND, USER_NOT_FOUND);
+    }
+    if state.config_admins.contains(&name) {
+        return config_admin_conflict(&name, "remove it there");
     }
     match state.control.change_auth(AuthChange::RemoveUser(name)).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -476,18 +489,22 @@ pub async fn remove_permission(
     responses(
         (status = 200, description = "New API key generated (visible once)", body = RotateKeyResponse),
         (status = 404, description = "User not found", body = String, content_type = "text/plain"),
+        (status = 409, description = "The user is an admin from [[auth.admins]] in the config; change the config and restart", body = String, content_type = "text/plain"),
     ),
     tag = "Auth"
 )]
 /// Generates a new API key for the user and immediately invalidates the old one.
 /// The new key is returned **only in this response**.
-/// Use this after key leaks or for regular key rotation.
+/// Use this after a key leak or for regular rotation of a key; an admin from [[auth.admins]] gets 409: set a new api_key in the config and restart.
 pub async fn rotate_key(
     State(state): State<AuthState>,
     Path(name): Path<String>,
 ) -> Response {
     if state.cache.get_user_by_name(&name).await.is_none() {
         return err(StatusCode::NOT_FOUND, USER_NOT_FOUND);
+    }
+    if state.config_admins.contains(&name) {
+        return config_admin_conflict(&name, "set a new api_key there");
     }
     let new_key = generate_api_key();
     let new_hash = hash_api_key(&new_key);
@@ -522,8 +539,95 @@ mod tests {
     use tower::util::ServiceExt;
 
     async fn make_app(auth_enabled: bool) -> (axum::Router, Arc<AuthCache>, tempfile::TempDir) {
-        let (app, auth_cache, _json, _rel, dir) = make_app_with_engines(auth_enabled, false, false).await;
+        let (app, auth_cache, _json, _rel, dir) =
+            make_app_with_engines(auth_enabled, false, false, Default::default()).await;
         (app, auth_cache, dir)
+    }
+
+    /// A config whose `[[auth.admins]]` holds `names`, each with a key of its own.
+    fn config_with_admins(names: &[(&str, &str)]) -> crate::config::LuraConfig {
+        let mut config = crate::config::LuraConfig::default();
+        config.auth.admins = names
+            .iter()
+            .map(|(name, c)| crate::config::AdminEntry {
+                name: name.to_string(),
+                api_key: crate::config::AdminKey::new(&c.repeat(32)),
+            })
+            .collect();
+        config
+    }
+
+    const CONFIG_ADMINS: [(&str, &str); 3] = [("root", "k"), ("ops", "o"), ("ghost", "g")];
+
+    #[test]
+    fn admin_from_config_cannot_be_deleted_over_the_api() {
+        crate::core::engine_runtime::block_on(async {
+            let config = config_with_admins(&CONFIG_ADMINS);
+            let (app, auth_cache, _json, _rel, _dir) = make_app_with_engines(false, false, false, config).await;
+            for (name, role) in
+                [("root", UserRole::Admin), ("ops", UserRole::Admin), ("old", UserRole::Admin), ("alice", UserRole::User)]
+            {
+                add_user(&auth_cache, name, name, role).await;
+            }
+            let delete = |name: &str| {
+                let uri = format!("/store-api/auth/users/{name}");
+                let app = app.clone();
+                async move { send(&app, Method::DELETE, &uri, Body::empty()).await }
+            };
+
+            for name in ["ghost", "nobody"] {
+                assert_eq!(delete(name).await.status(), StatusCode::NOT_FOUND, "{name}");
+            }
+            for name in ["root", "ops"] {
+                let resp = delete(name).await;
+                let content_type = resp.headers()[axum::http::header::CONTENT_TYPE].to_str().unwrap().to_string();
+                assert!(content_type.starts_with("text/plain"), "{content_type}");
+                let expected = format!(
+                    "409 Conflict: admin '{name}' comes from [[auth.admins]] in the config; remove it there and \
+                     restart the server"
+                );
+                assert_eq!(text_of(resp).await, (StatusCode::CONFLICT, expected));
+                assert!(auth_cache.get_user_by_name(name).await.is_some(), "{name}");
+            }
+            for name in ["old", "alice"] {
+                assert_eq!(delete(name).await.status(), StatusCode::NO_CONTENT, "{name}");
+            }
+
+            let path = std::path::Path::new("/x/luradb.toml");
+            crate::auth::reconcile_admins(&auth_cache, &[], true, path).await.unwrap();
+            for name in ["root", "ops"] {
+                assert!(auth_cache.get_user_by_name(name).await.is_none(), "{name}");
+            }
+            assert_eq!(delete("root").await.status(), StatusCode::NOT_FOUND);
+        })
+    }
+
+    #[test]
+    fn admin_from_config_key_cannot_be_rotated_over_the_api() {
+        crate::core::engine_runtime::block_on(async {
+            let config = config_with_admins(&CONFIG_ADMINS);
+            let (app, auth_cache, _json, _rel, _dir) = make_app_with_engines(false, false, false, config).await;
+            let key = "a".repeat(32);
+            add_user(&auth_cache, "root", &key, UserRole::Admin).await;
+            add_user(&auth_cache, "old", "old", UserRole::Admin).await;
+            add_user(&auth_cache, "alice", "alice", UserRole::User).await;
+            let rotate = |name: &str| {
+                let uri = format!("/store-api/auth/users/{name}/rotate-key");
+                let app = app.clone();
+                async move { text_of(send(&app, Method::POST, &uri, Body::empty()).await).await }
+            };
+
+            for name in ["ghost", "nobody"] {
+                assert_eq!(rotate(name).await.0, StatusCode::NOT_FOUND, "{name}");
+            }
+            let expected = "409 Conflict: admin 'root' comes from [[auth.admins]] in the config; set a new api_key \
+                            there and restart the server";
+            assert_eq!(rotate("root").await, (StatusCode::CONFLICT, expected.to_string()));
+            assert!(auth_cache.get_user_by_key_hash(&hash_api_key(&key)).await.is_some());
+            for name in ["old", "alice"] {
+                assert_eq!(rotate(name).await.0, StatusCode::OK, "{name}");
+            }
+        })
     }
 
     /// Like `make_app`, but also boots the JSON/rel engines when requested
@@ -532,6 +636,7 @@ mod tests {
         auth_enabled: bool,
         json_enabled: bool,
         rel_enabled: bool,
+        config: crate::config::LuraConfig,
     ) -> (
         axum::Router,
         Arc<AuthCache>,
@@ -612,7 +717,7 @@ mod tests {
             backup_manager: None,
             log_access: None,
             control,
-            config: Arc::new(crate::config::LuraConfig::default()),
+            config: Arc::new(config),
             config_path: "test.toml".to_string(),
             config_file_loaded: false,
         };
@@ -1074,7 +1179,8 @@ mod tests {
     fn set_permission_checks_the_domain_record_for_every_engine() {
         crate::core::engine_runtime::block_on(async {
             for (json, rel) in [(true, true), (false, false)] {
-                let (app, auth_cache, _json, _rel, _dir) = make_app_with_engines(false, json, rel).await;
+                let (app, auth_cache, _json, _rel, _dir) =
+                    make_app_with_engines(false, json, rel, Default::default()).await;
                 add_user(&auth_cache, "alice", "lura_alice", UserRole::User).await;
                 create_domain(&app, "dom").await;
                 for engine in GRANTS {
@@ -1092,7 +1198,8 @@ mod tests {
     #[test]
     fn set_permission_checks_the_name_by_the_domain_rule() {
         crate::core::engine_runtime::block_on(async {
-            let (app, auth_cache, _json, _rel, _dir) = make_app_with_engines(false, false, false).await;
+            let (app, auth_cache, _json, _rel, _dir) =
+                make_app_with_engines(false, false, false, Default::default()).await;
             add_user(&auth_cache, "erin", "lura_erin", UserRole::User).await;
             let long_name = "a".repeat(51);
 
@@ -1119,7 +1226,8 @@ mod tests {
     #[test]
     fn set_permission_unknown_user_404_even_with_allow_missing() {
         crate::core::engine_runtime::block_on(async {
-            let (app, _auth_cache, _json, _rel, _dir) = make_app_with_engines(false, false, false).await;
+            let (app, _auth_cache, _json, _rel, _dir) =
+                make_app_with_engines(false, false, false, Default::default()).await;
 
             assert_eq!(set_perm(&app, "ghost_user", "dom", Some("kv"), None).await, StatusCode::NOT_FOUND);
             assert_eq!(set_perm(&app, "ghost_user", "dom", None, Some(true)).await, StatusCode::NOT_FOUND);
@@ -1143,7 +1251,8 @@ mod tests {
     #[test]
     fn set_permission_allow_missing_roundtrip_activates_on_domain_creation() {
         crate::core::engine_runtime::block_on(async {
-            let (app, auth_cache, _json, _rel, _dir) = make_app_with_engines(true, true, false).await;
+            let (app, auth_cache, _json, _rel, _dir) =
+                make_app_with_engines(true, true, false, Default::default()).await;
             add_user(&auth_cache, "root", "lura_root", UserRole::Admin).await;
             add_user(&auth_cache, "alice", "lura_alice", UserRole::User).await;
 
@@ -1197,7 +1306,8 @@ mod tests {
     #[test]
     fn set_permission_deleting_domain_answers_404() {
         crate::core::engine_runtime::block_on(async {
-            let (app, auth_cache, json, rel, _dir) = make_app_with_engines(false, true, true).await;
+            let (app, auth_cache, json, rel, _dir) =
+                make_app_with_engines(false, true, true, Default::default()).await;
             add_user(&auth_cache, "frank", "lura_frank", UserRole::User).await;
             create_domain(&app, "doomed").await;
             let resp = send(&app, Method::DELETE, "/store-api/domains/doomed", Body::empty()).await;
@@ -1223,7 +1333,7 @@ mod tests {
     /// Auth-on app with an admin, the user `worker` (no grants yet) and the
     /// domains `a`, `b`, `c`, `x`, beside the default one.
     async fn listing_fixture() -> (axum::Router, Arc<AuthCache>, tempfile::TempDir) {
-        let (app, cache, _json, _rel, dir) = make_app_with_engines(true, true, true).await;
+        let (app, cache, _json, _rel, dir) = make_app_with_engines(true, true, true, Default::default()).await;
         add_user(&cache, "boss", LISTING_ADMIN_KEY, UserRole::Admin).await;
         add_user(&cache, "worker", LISTING_USER_KEY, UserRole::User).await;
         for name in ["a", "b", "c", "x"] {
@@ -1318,7 +1428,8 @@ mod tests {
     #[test]
     fn the_domain_listing_is_unfiltered_when_auth_is_off() {
         crate::core::engine_runtime::block_on(async {
-            let (app, _cache, _json, _rel, _dir) = make_app_with_engines(false, true, true).await;
+            let (app, _cache, _json, _rel, _dir) =
+                make_app_with_engines(false, true, true, Default::default()).await;
             create_domain(&app, "b").await;
             let resp = send(&app, Method::GET, DOMAIN_LISTING, Body::empty()).await;
             assert_eq!(resp.status(), StatusCode::OK);
@@ -1419,7 +1530,8 @@ mod tests {
     #[test]
     fn the_domain_routes_answer_with_their_statuses_and_texts() {
         crate::core::engine_runtime::block_on(async {
-            let (app, _cache, _json, _rel, _dir) = make_app_with_engines(false, true, true).await;
+            let (app, _cache, _json, _rel, _dir) =
+                make_app_with_engines(false, true, true, Default::default()).await;
             let call = |method: Method, uri: &'static str, body: &'static str| {
                 let app = app.clone();
                 async move { text_of(send(&app, method, uri, Body::from(body)).await).await }
@@ -1482,7 +1594,8 @@ mod tests {
     fn prefix_collision_rest_answers_409_and_names_the_other_domain() {
         crate::core::engine_runtime::block_on(async {
             let [a, b] = crate::control::testing::names_sharing_a_prefix();
-            let (app, _cache, _json, _rel, _dir) = make_app_with_engines(false, true, true).await;
+            let (app, _cache, _json, _rel, _dir) =
+                make_app_with_engines(false, true, true, Default::default()).await;
             create_domain(&app, a).await;
             let body = Body::from(serde_json::json!({ "name": b }).to_string());
             assert_eq!(

@@ -82,10 +82,20 @@ The key starts with `lura_`. Use it for the first authenticated request:
 curl -H "Authorization: Bearer <key>" http://localhost:3000/version
 ```
 
-To use your own key instead of a generated one, set `LURADB_ADMIN_KEY` in
-the container's environment before the first start. The stock `compose.yaml`
-doesn't forward host variables into the container, so this needs a `docker
-run`/`docker compose run -e` invocation, or your own `environment:` entry.
+To use your own key (at least 32 characters of `A-Z a-z 0-9 _ - . ~ +`)
+instead of a generated one, set `LURADB_ADMIN_KEY` in the container's
+environment before the first start. The stock `compose.yaml` doesn't forward
+host variables into the container, so this needs a `docker run`/`docker
+compose run -e` invocation, or your own `environment:` entry.
+
+To change the key in an existing `etc` volume, stop the container, write the
+new key (same rules) into the config and start it again:
+
+```sh
+docker compose stop
+docker compose run --rm --entrypoint sed luradb -i 's/^api_key = .*/api_key = "<new key>"/' /etc/luradb/luradb.toml
+docker compose up -d
+```
 
 ## Why compose
 

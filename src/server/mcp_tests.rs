@@ -3,7 +3,7 @@
 
 use super::tests::{exchange, test_config, then_shutdown};
 use super::*;
-use crate::config::AdminEntry;
+use crate::config::{AdminEntry, AdminKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -150,7 +150,7 @@ pub(super) fn mcp_config(dir: &Path, tune: impl FnOnce(&mut LuraConfig)) -> Lura
 /// Auth on with one admin, `admin_key`.
 pub(super) fn with_admin(cfg: &mut LuraConfig, admin_key: &str) {
     cfg.auth.enabled = true;
-    cfg.auth.admins = vec![AdminEntry { name: ADMIN.to_string(), api_key: admin_key.to_string() }];
+    cfg.auth.admins = vec![AdminEntry { name: ADMIN.to_string(), api_key: AdminKey::new(admin_key) }];
 }
 
 /// Starts a server with MCP on, runs `client` against its REST and MCP

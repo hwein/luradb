@@ -3587,7 +3587,8 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let config = || {
             let mut cfg = one_shard_config(dir.path(), false);
-            cfg.auth.admins = vec![crate::config::AdminEntry { name: "root".into(), api_key: "lura_root".into() }];
+            let api_key = crate::config::AdminKey::new("lura_root");
+            cfg.auth.admins = vec![crate::config::AdminEntry { name: "root".into(), api_key }];
             cfg
         };
         let cfg = config();

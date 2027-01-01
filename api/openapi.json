@@ -10,7 +10,7 @@
       "name": "FSL-1.1-ALv2",
       "identifier": "FSL-1.1-ALv2"
     },
-    "version": "0.37.0",
+    "version": "0.38.0",
     "x-luradb-server-version": "0.7.2-dev"
   },
   "paths": {
@@ -55,7 +55,7 @@
           "Auth"
         ],
         "summary": "Returns all created users (admins and regular users) with their domain\npermission matrix. API keys are not included.",
-        "description": "For `role == \"Admin\"`, `permissions` is meaningless for access control:\nadmins have unconditional access regardless of its contents. It\nis usually empty for an admin but not guaranteed to be — e.g. a user\npromoted to admin via `luradb.toml` keeps any permissions set before the\npromotion. Never read an empty array as \"no access\" or a non-empty one as\na restriction on an Admin row.\n\nThe list reflects the permission table as stored — it is not cross-checked\nagainst existing domains, so an entry set with `?allow_missing=true` for a\ndomain not created yet is shown too. Deleting a domain removes the\npermissions on it.",
+        "description": "For `role == \"Admin\"`, `permissions` is meaningless for access control:\nadmins have unconditional access regardless of its contents. It\nis usually empty for an admin but not guaranteed to be — e.g. permissions\nset on an admin over the API. Never read an empty array as \"no access\" or\na non-empty one as a restriction on an Admin row.\n\nThe list reflects the permission table as stored — it is not cross-checked\nagainst existing domains, so an entry set with `?allow_missing=true` for a\ndomain not created yet is shown too. Deleting a domain removes the\npermissions on it.",
         "operationId": "list_users",
         "responses": {
           "200": {
@@ -138,7 +138,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Deletes a user and all of their domain permissions.\nThe user's API key becomes invalid immediately — in-flight requests with the old key then get `401`.",
+        "summary": "Deletes a user and all of their domain permissions.\nThe user's API key becomes invalid immediately — in-flight requests with the old key then get `401`.\nAn admin from [[auth.admins]] gets 409: remove it from the config and restart.",
         "operationId": "delete_user",
         "parameters": [
           {
@@ -157,6 +157,16 @@
           },
           "404": {
             "description": "User not found",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user is an admin from [[auth.admins]] in the config; change the config and restart",
             "content": {
               "text/plain": {
                 "schema": {
@@ -310,7 +320,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Generates a new API key for the user and immediately invalidates the old one.\nThe new key is returned **only in this response**.\nUse this after key leaks or for regular key rotation.",
+        "summary": "Generates a new API key for the user and immediately invalidates the old one.\nThe new key is returned **only in this response**.\nUse this after a key leak or for regular rotation of a key; an admin from [[auth.admins]] gets 409: set a new api_key in the config and restart.",
         "operationId": "rotate_key",
         "parameters": [
           {
@@ -336,6 +346,16 @@
           },
           "404": {
             "description": "User not found",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user is an admin from [[auth.admins]] in the config; change the config and restart",
             "content": {
               "text/plain": {
                 "schema": {

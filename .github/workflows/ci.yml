@@ -40,6 +40,9 @@ jobs:
           done
           exit "$fail"
 
+      - name: Container entrypoint key check
+        run: sh packaging/docker/entrypoint-test.sh
+
       # io_uring needs a VM, not a container (Docker's default seccomp
       # blocks it); uname -r logs the kernel the tests ran on. Fork PRs run
       # on fresh GitHub-hosted machines so outside code never reaches a

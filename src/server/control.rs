@@ -512,7 +512,7 @@ async fn prepare_control(
     let auth_cache = Arc::new(AuthCache::new(Arc::clone(system_store), oauth_resource));
     let admins: Vec<&str> = config.auth.admins.iter().map(|admin| admin.name.as_str()).collect();
     auth_cache.load_from_engine(&admins).await?;
-    reconcile_admins(&auth_cache, &config.auth.admins, config.auth.enabled).await?;
+    reconcile_admins(&auth_cache, &config.auth.admins, config.auth.enabled, config_path).await?;
     tracing::info!("Auth cache loaded.");
 
     // The control plane is attached to every engine of every shard before

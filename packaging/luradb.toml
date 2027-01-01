@@ -39,12 +39,16 @@ enabled = true
 trusted_uids = []
 
 # Admin accounts: every start creates or updates them and removes admins no
-# longer listed here. Default: none.
+# longer listed here; they cannot be deleted or rotated over the API.
+# Default: none.
 [[auth.admins]]
-# Name of the admin account.
+# Name of the admin account: 1-50 characters of [a-zA-Z0-9_-], unique,
+# not the name of an existing user.
 name = "admin"
-# Secret of the admin account, sent as a Bearer token.
-# Placeholder — postinst replaces it with a random key on first install.
+# Secret of the admin account, sent as a Bearer token:
+# at least 32 characters, unique.
+# Placeholder — postinst replaces it with a random key on first install;
+# the server refuses to start while it is still here.
 api_key = "@GENERATED_ON_INSTALL@"
 
 # Files of the key-value engine and the system store. Relative paths resolve

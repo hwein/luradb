@@ -471,6 +471,9 @@ pub struct EngineFiles {
     enabled: bool,
 }
 
+/// What the last block of a file wastes at most.
+const BLOCK: u64 = 4096;
+
 /// A store the start converts from the previous data format.
 struct OldStore {
     vlog: PathBuf,
@@ -489,6 +492,21 @@ impl OldStore {
     fn written_to(&self, on_volume: &impl Fn(&Path) -> bool) -> u64 {
         let sstables = if on_volume(&self.sstables) { self.new_sstables() } else { 0 };
         sstables + if on_volume(&self.vlog) { self.size.value_logs } else { 0 }
+    }
+
+    /// The bytes its converted SSTables take there beyond the old ones. Few
+    /// keys make a table grow by more than an eighth; the store under way has
+    /// room to spare for those.
+    fn growth_on(&self, on_volume: &impl Fn(&Path) -> bool) -> u64 {
+        if on_volume(&self.sstables) { self.size.sstables.div_ceil(8) } else { 0 }
+    }
+
+    /// What the blocks of its new files waste there: those of its SSTables,
+    /// of the manifest and a first compaction, of its value logs and of the
+    /// next one.
+    fn waste_on(&self, on_volume: &impl Fn(&Path) -> bool) -> u64 {
+        let sstables = if on_volume(&self.sstables) { self.size.tables + 2 } else { 0 };
+        (sstables + if on_volume(&self.vlog) { self.size.generations + 1 } else { 0 }) * BLOCK
     }
 
     /// The bytes an interrupted conversion left on that volume.
@@ -520,15 +538,19 @@ fn old_stores(engines: &[EngineFiles]) -> Vec<OldStore> {
 /// The bytes the conversion of `stores`, in their order, needs on the volume
 /// `on_volume` tells. Each store deletes what an interrupted conversion left
 /// beside it, then converts and deletes its old files before the next one
-/// starts, so the neediest counts. The first compaction of the system store
-/// can run beside the conversion of the others.
-fn conversion_bytes(stores: &[OldStore], on_volume: impl Fn(&Path) -> bool) -> u64 {
+/// starts, so the neediest counts, beside what those before it have grown. The
+/// first compaction of the system store can run beside the conversion of the
+/// others, also if an earlier start converted it: `system` is its size then.
+fn conversion_bytes(stores: &[OldStore], system: u64, on_volume: impl Fn(&Path) -> bool) -> u64 {
     let compacting = stores.iter().filter(|store| store.system && on_volume(&store.sstables));
-    let compaction: u64 = compacting.map(OldStore::new_sstables).sum();
-    let (mut needed, mut left) = (0, 0);
+    let converts = stores.iter().any(|store| on_volume(&store.sstables) || on_volume(&store.vlog));
+    let compaction = compacting.map(OldStore::new_sstables).sum::<u64>() + if converts { system } else { 0 };
+    let waste: u64 = stores.iter().map(|store| store.waste_on(&on_volume)).sum();
+    let (mut needed, mut left, mut grown) = (0, 0, 0);
     for store in stores {
         left += store.left_on(&on_volume);
-        needed = (store.written_to(&on_volume) + compaction).saturating_sub(left).max(needed);
+        needed = (grown + store.written_to(&on_volume) + compaction + waste).saturating_sub(left).max(needed);
+        grown += store.growth_on(&on_volume);
     }
     needed
 }
@@ -553,7 +575,11 @@ pub fn check_room(probe: &dyn Probe, engines: &[EngineFiles]) -> anyhow::Result<
             .filter(|engine| on_volume(&engine.sstables) || on_volume(&engine.vlog))
             .map(|engine| wal_bytes(&engine.wal))
             .sum();
-        let conversion = conversion_bytes(&old_stores, on_volume);
+        let converted = |engine: &&EngineFiles| {
+            engine.system && on_volume(&engine.sstables) && !old_stores.iter().any(|store| store.system)
+        };
+        let system = engines.iter().filter(converted).map(|engine| sstable_bytes(&engine.sstables)).sum();
+        let conversion = conversion_bytes(&old_stores, system, on_volume);
         let needed = logs + conversion;
         if free < needed {
             let volume = path.display().to_string();
@@ -561,6 +587,13 @@ pub fn check_room(probe: &dyn Probe, engines: &[EngineFiles]) -> anyhow::Result<
         }
     }
     Ok(())
+}
+
+/// The bytes of the SSTables in `dir`.
+fn sstable_bytes(dir: &Path) -> u64 {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let tables = files.filter(|file| file.path().extension().is_some_and(|extension| extension == "sst"));
+    tables.filter_map(|table| table.metadata().ok()).map(|file| file.len()).sum()
 }
 
 fn free_space(probe: &dyn Probe, path: &Path) -> anyhow::Result<Space> {
@@ -1776,26 +1809,32 @@ pub(crate) mod tests {
         }
 
         // The key-value store has 544 bytes of SSTables and 1600 of value
-        // logs, the system store 568 and none, and a log of 16 bytes.
-        assert_eq!(needed_on(&config, &probe, &sstables), (680, true));
-        assert_eq!(needed_on(&config, &probe, &data), (16 + 1600 + 710, true));
+        // logs, the system store 568 and none, and a log of 16 bytes. Each
+        // store wastes up to three blocks beside its table and two beside
+        // its value log; the system store may have grown by 71 bytes.
+        let on_sstables = 680 + 3 * BLOCK;
+        let on_data = 16 + 71 + 1600 + 710 + 7 * BLOCK;
+        assert_eq!(needed_on(&config, &probe, &sstables), (on_sstables, true));
+        assert_eq!(needed_on(&config, &probe, &data), (on_data, true));
 
         for name in ["MANIFEST", "sstable_000000.sst"] {
             std::fs::rename(sstables.join("shard_0").join(name), sstables.join(name)).unwrap();
         }
         std::fs::rename(data.join("shard_0/luradb.vlog"), data.join("luradb.vlog")).unwrap();
-        assert_eq!(needed_on(&config, &probe, &sstables), (680, true));
-        assert_eq!(needed_on(&config, &probe, &data), (16 + 1600 + 710, true));
+        assert_eq!(needed_on(&config, &probe, &sstables), (on_sstables, true));
+        assert_eq!(needed_on(&config, &probe, &data), (on_data, true));
 
         std::fs::write(sstables.join("sstable_000001.sst"), [0; 80]).unwrap();
         std::fs::write(data.join("luradb.vlog.upgrade.2"), [0; 300]).unwrap();
-        assert_eq!(needed_on(&config, &probe, &sstables), (600, true));
-        assert_eq!(needed_on(&config, &probe, &data), (16 + 1600 + 710 - 300, true));
+        assert_eq!(needed_on(&config, &probe, &sstables), (on_sstables - 80, true));
+        assert_eq!(needed_on(&config, &probe, &data), (on_data - 300, true));
 
-        std::fs::write(sstables.join("sstable_000001.sst"), [0; 10_000]).unwrap();
+        std::fs::write(sstables.join("sstable_000001.sst"), [0; 20_000]).unwrap();
         std::fs::create_dir_all(&config.storage.wal_path).unwrap();
         std::fs::write(Path::new(&config.storage.wal_path).join("00000001.wal"), [0; 50]).unwrap();
-        assert_eq!(needed_on(&config, &probe, &sstables), (50, false));
+        // The blocks are asked for from the first store on, which has nothing
+        // left beside it.
+        assert_eq!(needed_on(&config, &probe, &sstables), (50 + 3 * BLOCK, true));
     }
 
     // What a store has left beside it is free for itself and the stores
@@ -1819,22 +1858,42 @@ pub(crate) mod tests {
         }
 
         // Three logs of 16 bytes; the stores write 710, 2280, 680 and 1660
-        // bytes in this order, and the system store compacts 710.
+        // bytes in this order, the first grows by 71, and the system store
+        // compacts 710.
+        let waste = 4 * 5 * BLOCK;
+        let needed = 71 + 2280 + 710 + waste;
         for (store, left, conversion) in [
-            ("sys/sstables", 0, 2280 + 710),
-            ("sys/sstables", 1000, 2280 + 710 - 1000),
-            ("sys/sstables", 2990, 0),
-            ("sys/sstables", 10_000, 0),
-            ("sstables/shard_0", 1000, 2280 + 710 - 1000),
-            ("sstables/shard_0", 10_000, 710 + 710),
-            ("json_sstables/shard_0", 10_000, 2280 + 710),
-            ("rel_sstables/shard_0", 10_000, 2280 + 710),
+            ("sys/sstables", 0, needed),
+            ("sys/sstables", 1000, needed - 1000),
+            ("sys/sstables", needed, 0),
+            ("sys/sstables", 100_000, 0),
+            ("sstables/shard_0", 1000, needed - 1000),
+            ("sstables/shard_0", 100_000, 710 + 710 + waste),
+            ("json_sstables/shard_0", 100_000, needed),
+            ("rel_sstables/shard_0", 100_000, needed),
         ] {
             let unused = data.join(store).join("sstable_000099.sst");
-            std::fs::write(&unused, vec![0; left]).unwrap();
+            std::fs::write(&unused, vec![0; left as usize]).unwrap();
             assert_eq!(needed_on(&config, &probe, &data), (48 + conversion, conversion > 0), "{left} bytes in {store}");
             std::fs::remove_file(unused).unwrap();
         }
+    }
+
+    // Before the last store converts, those before it have grown: room for the
+    // neediest one alone is not enough.
+    #[test]
+    fn format_upgrade_room_counts_the_growth_of_every_store_before() {
+        let store = |sstables| OldStore {
+            vlog: "/data/vlog".into(),
+            sstables: "/data/sstables".into(),
+            size: StoreSize { tables: 1, generations: 1, sstables, ..StoreSize::default() },
+            system: false,
+        };
+        let stores = [store(4000), store(4000), store(4000)];
+        assert_eq!(conversion_bytes(&stores, 0, |_| true), 500 + 500 + 5000 + 3 * 5 * BLOCK);
+        assert_eq!(conversion_bytes(&stores, 300, |_| true), 300 + 500 + 500 + 5000 + 3 * 5 * BLOCK);
+        assert_eq!(conversion_bytes(&stores, 0, |path| path.ends_with("vlog")), 3 * 2 * BLOCK);
+        assert_eq!(conversion_bytes(&stores, 300, |_| false), 0);
     }
 
     // The shards of an engine convert in the order of their numbers.

@@ -3122,7 +3122,8 @@ mod tests {
     }
 
     // The start needs the room of the write-ahead logs, of the conversion of
-    // the largest store and of the first compaction of the system store, and
+    // the largest store, of what the stores before it grow, of the first
+    // compaction of the system store and of the blocks of the new files, and
     // not of all stores; without it nothing changes. What an interrupted
     // conversion left counts as free.
     #[test]
@@ -3146,6 +3147,8 @@ mod tests {
         let grown = |tables: u64| tables + tables.div_ceil(4);
         let largest = sizes.iter().map(|(tables, vlog)| grown(*tables) + vlog).max().unwrap();
         let system = grown(sizes[0].0);
+        let growth = sizes[0].0.div_ceil(8);
+        let waste = |stores: u64| stores * 5 * 4096;
         let files = || stores.map(|(tables, vlog)| (std::fs::read(at(tables).join("MANIFEST")).unwrap(), std::fs::read(at(vlog)).unwrap()));
 
         let probe = FakeProbe::new();
@@ -3158,19 +3161,21 @@ mod tests {
             assert_eq!(exit_code(&err), 4);
             assert!(err.to_string().contains("and the conversion of the largest store to the current data format"), "{err:#}");
         };
-        let needed = logs() + largest + system;
+        let needed = logs() + growth + largest + system + waste(4);
         let before = files();
         for free in [
-            logs() + sizes.iter().map(|(tables, _)| grown(*tables)).max().unwrap() + system,
-            logs() + sizes.iter().map(|(tables, vlog)| tables + vlog).max().unwrap() + system,
-            logs() + largest,
+            logs() + growth + sizes.iter().map(|(tables, _)| grown(*tables)).max().unwrap() + system + waste(4),
+            logs() + growth + sizes.iter().map(|(tables, vlog)| tables + vlog).max().unwrap() + system + waste(4),
+            logs() + growth + largest + waste(4),
+            logs() + largest + system + waste(4),
+            logs() + growth + largest + system,
             needed - 1,
         ] {
             assert!(free < needed);
             refused(free);
             assert!(files() == before, "{free} bytes free");
         }
-        assert!(needed < logs() + system + sizes.iter().map(|(tables, vlog)| grown(*tables) + vlog).sum::<u64>());
+        assert!(needed < logs() + system + waste(4) + sizes.iter().map(|(tables, vlog)| grown(*tables) + vlog).sum::<u64>());
 
         // A table no manifest names goes only when its store has its turn,
         // here after the largest one.
@@ -3188,8 +3193,13 @@ mod tests {
         assert_eq!(manifests_with(&dir, b"{"), 3);
         let left = size_to_convert(&at(stores[1].1), &at(stores[1].0)).unwrap().left_value_logs;
         assert_eq!(left, 16 + sizes[1].1);
-        refused(logs() + largest - left - 1);
-        probe.set_free(dir.path(), logs() + largest - left);
+        // The converted system store may still compact.
+        let tables = std::fs::read_dir(at("sys/sstables")).unwrap().map(|file| file.unwrap().path());
+        let tables = tables.filter(|path| path.extension().is_some_and(|extension| extension == "sst"));
+        let system: u64 = tables.map(|path| std::fs::metadata(path).unwrap().len()).sum();
+        assert!(system > 0);
+        refused(logs() + largest + system + waste(3) - left - 1);
+        probe.set_free(dir.path(), logs() + largest + system + waste(3) - left);
         serve_on(every_engine(&dir), dir.path(), assert_k_is_there);
         assert_eq!(manifests_with(&dir, b"LURAMAN\x01"), 4);
 

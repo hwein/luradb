@@ -141,10 +141,12 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The bytes of a store of the previous format, and of what an interrupted
-/// conversion left beside it.
+/// The files and bytes of a store of the previous format, and the bytes an
+/// interrupted conversion left beside it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoreSize {
+    pub tables: u64,
+    pub generations: u64,
     pub sstables: u64,
     pub value_logs: u64,
     pub left_sstables: u64,
@@ -157,9 +159,12 @@ pub(crate) fn size_to_convert(vlog_path: &Path, sstable_dir: &Path) -> Option<St
     let bytes = std::fs::read(sstable_dir.join("MANIFEST")).ok().filter(|bytes| legacy::is_manifest(bytes))?;
     let listed = listed_tables(&serde_json::from_slice(&bytes).ok()?);
     let size = |path: PathBuf| std::fs::metadata(path).map_or(0, |file| file.len());
+    let generations = generations(vlog_path).ok()?;
     Some(StoreSize {
+        tables: listed.len() as u64,
+        generations: generations.len() as u64,
         sstables: listed.iter().map(|id| size(FileManager::path_in(sstable_dir, *id))).sum(),
-        value_logs: generations(vlog_path).ok()?.into_iter().map(|(_, path)| size(path)).sum(),
+        value_logs: generations.into_iter().map(|(_, path)| size(path)).sum(),
         left_sstables: left_tables(sstable_dir, &listed).ok()?.into_iter().map(size).sum(),
         left_value_logs: copies(vlog_path).ok()?.into_iter().map(|(_, path)| size(path)).sum(),
     })
@@ -1130,7 +1135,7 @@ pub(crate) mod tests {
             let dir = fixture("store-gc");
             let sst = dir.path().join("sst");
             let size = || size_to_convert(&vlog_path(&dir), &sst);
-            let whole = StoreSize { sstables: 376 + 240 + 568 + 184, value_logs: 12_288, ..StoreSize::default() };
+            let whole = StoreSize { tables: 4, generations: 1, sstables: 376 + 240 + 568 + 184, value_logs: 12_288, ..StoreSize::default() };
             assert_eq!(size(), Some(StoreSize { ..whole }));
 
             test_stop_after(dir.path(), 2);

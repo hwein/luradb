@@ -1236,27 +1236,32 @@ mod tests {
     }
 
     /// What a data directory of the previous data format needs free: for its
-    /// write-ahead logs, for the conversion of the system store and of the
-    /// key-value, JSON and relational one, and for the first compaction of
-    /// the system store.
+    /// write-ahead logs and the blocks of the new files, for the conversion
+    /// of the system store and of the key-value, JSON and relational one,
+    /// each with the growth of those before it, and for the first compaction
+    /// of the system store.
     fn room(dir: &Path) -> (u64, [u64; 4], u64) {
         let size = |name: &str| std::fs::metadata(dir.join(name)).unwrap().len();
         let logs = ["sys/wal", "luradb.wal", "json.wal", "rel.wal"]
             .iter()
             .flat_map(|log| std::fs::read_dir(dir.join(log)).unwrap())
             .map(|file| file.unwrap().metadata().unwrap().len())
-            .sum();
-        let tables = |store: &str| {
-            let bytes = size(&format!("{store}/sstable_000000.sst"));
-            bytes + bytes.div_ceil(4)
-        };
+            .sum::<u64>();
+        let old = |store: &str| size(&format!("{store}/sstable_000000.sst"));
+        let tables = |store: &str| old(store) + old(store).div_ceil(4);
+        let mut grown = 0;
         let stores = [
-            tables("sys/sstables") + size("sys/vlog"),
-            tables("sstables/shard_0") + size("shard_0/luradb.vlog"),
-            tables("json_sstables/shard_0") + size("shard_0/json.vlog"),
-            tables("rel_sstables/shard_0") + size("shard_0/rel.vlog"),
-        ];
-        (logs, stores, tables("sys/sstables"))
+            ("sys/sstables", "sys/vlog"),
+            ("sstables/shard_0", "shard_0/luradb.vlog"),
+            ("json_sstables/shard_0", "shard_0/json.vlog"),
+            ("rel_sstables/shard_0", "shard_0/rel.vlog"),
+        ]
+        .map(|(store, vlog)| {
+            let needed = grown + tables(store) + size(vlog);
+            grown += old(store).div_ceil(8);
+            needed
+        });
+        (logs + 4 * 5 * 4096, stores, tables("sys/sstables"))
     }
 
     // The store of an engine that is off counts like the others: a change of

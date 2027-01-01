@@ -44,6 +44,7 @@ use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}};
@@ -334,7 +335,7 @@ impl Janitor {
         let probe = self.manifest.read().clone();
         let probe_live: u64 = memtable_live
             + self
-                .collect_live_pointers(&probe)
+                .collect_live_pointers(&probe, true)
                 .await?
                 .iter()
                 .map(|value| u64::from(value.len))
@@ -408,7 +409,7 @@ impl Janitor {
         // Invariant 2: snapshot the manifest AFTER the barrier — a snapshot
         // taken earlier would not list the tables the barrier just wrote.
         let manifest_snapshot = self.manifest.read().clone();
-        let mut live = self.collect_live_pointers(&manifest_snapshot).await?;
+        let mut live = self.collect_live_pointers(&manifest_snapshot, false).await?;
         // Pointers already in N+1 (a concurrent flush can have landed them in a
         // snapshot table) stay untouched.
         live.retain(|value| source_ids.contains(&value.file_id));
@@ -419,7 +420,7 @@ impl Janitor {
         let remap = self.copy_live_values(&live, &new_vlog).await?;
 
         let (new_level_metas, old_file_ids) =
-            self.rebuild_all_sstables(&manifest_snapshot, &remap, new_id).await?;
+            self.rebuild_all_sstables(&manifest_snapshot, &remap, &source_ids, new_id).await?;
         let sstables_rebuilt = old_file_ids.len();
 
         // Before the manifest changes in memory, not just before its save: a
@@ -511,23 +512,27 @@ impl Janitor {
 
     /// Collects the live values every SSTable of `manifest` points to.
     ///
-    /// Skips a table whose file cannot be read: a compaction may have deleted
-    /// it since `manifest` was taken. A damaged one fails the cycle.
-    async fn collect_live_pointers(&self, manifest: &Manifest) -> Result<Vec<LiveValue>> {
+    /// A table that cannot be read fails the cycle: its values would get no
+    /// copy and go with their generation. With `skip_missing`, for an
+    /// estimate without the maintenance lock, one whose file is gone is
+    /// skipped: a compaction may have deleted it since `manifest` was taken.
+    async fn collect_live_pointers(&self, manifest: &Manifest, skip_missing: bool) -> Result<Vec<LiveValue>> {
+        let missing = |e: &anyhow::Error| {
+            e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound)
+        };
         let mut live: Vec<LiveValue> = Vec::new();
 
         for level_idx in 0..manifest.levels.len() {
             for meta in manifest.get_level(level_idx) {
-                let data = match self.file_manager.read_sstable(meta.file_id).await {
-                    Ok(d) => d,
-                    Err(e) => {
+                let opened = match self.file_manager.read_sstable(meta.file_id).await {
+                    Err(e) if skip_missing && missing(&e) => {
                         eprintln!("[Janitor] Cannot read SSTable {}: {e}", meta.file_id);
                         continue;
                     }
+                    read => read.and_then(SSTableReader::open),
                 };
                 let path = self.file_manager.file_path(meta.file_id);
-                let mut reader = SSTableReader::open(data)
-                    .map_err(|e| LsmStorageEngine::sstable_open_error(meta.file_id, &path, e))?;
+                let mut reader = opened.map_err(|e| LsmStorageEngine::sstable_open_error(meta.file_id, &path, e))?;
                 reader.set_file(meta.file_id, path);
                 Self::collect_table_pointers(&reader, &mut live)?;
             }
@@ -625,12 +630,14 @@ impl Janitor {
         }
     }
 
-    /// Rebuilds one SSTable with pointers remapped into generation `new_id`.
+    /// Rebuilds one SSTable with pointers remapped into generation `new_id`;
+    /// fails on a value of the generations `source_ids` that `remap` lacks.
     async fn rebuild_sstable(
         &self,
         meta: &SSTableMetadata,
         level_idx: usize,
         remap: &HashMap<(u32, u64), u64>,
+        source_ids: &[u32],
         new_id: u32,
     ) -> Result<SSTableMetadata> {
         let reader = LsmStorageEngine::open_sstable_reader(&self.file_manager, meta.file_id, false).await?;
@@ -652,11 +659,19 @@ impl Janitor {
 
             match dbv {
                 DataBlockValue::Pointer(mut vp) => {
-                    // Only pointers into a collected generation move; sentinels
-                    // and pointers already in `new_id` miss the remap key.
+                    // Sentinels, pointers to no bytes and those already in
+                    // `new_id` have no copy and stay. A value of a source
+                    // generation without one would go with that generation.
                     if let Some(&new_offset) = remap.get(&(vp.file_id, vp.value_offset)) {
                         vp.value_offset = new_offset;
                         vp.file_id = new_id;
+                    } else if vp.value_len > 0 && source_ids.contains(&vp.file_id) {
+                        anyhow::bail!(
+                            "SSTable {} names a value at offset {} of value log generation {} that was not copied",
+                            meta.file_id,
+                            vp.value_offset,
+                            vp.file_id
+                        );
                     }
                     builder.add(key_vec, vp);
                 }
@@ -689,6 +704,7 @@ impl Janitor {
         &self,
         manifest: &Manifest,
         remap: &HashMap<(u32, u64), u64>,
+        source_ids: &[u32],
         new_id: u32,
     ) -> Result<(Vec<Vec<SSTableMetadata>>, Vec<(usize, u64)>)> {
         let num_levels = manifest.levels.len();
@@ -698,7 +714,7 @@ impl Janitor {
         for level_idx in 0..num_levels {
             let mut new_level: Vec<SSTableMetadata> = Vec::new();
             for meta in manifest.get_level(level_idx) {
-                new_level.push(self.rebuild_sstable(meta, level_idx, remap, new_id).await?);
+                new_level.push(self.rebuild_sstable(meta, level_idx, remap, source_ids, new_id).await?);
                 old_file_ids.push((level_idx, meta.file_id));
             }
             new_level_metas.push(new_level);
@@ -795,10 +811,13 @@ fn live_bytes_per_generation(source_ids: &[u32], live: &[LiveValue]) -> Vec<(u32
 mod tests {
     use super::*;
     use crate::config::BlockCacheConfig;
+    use crate::engines::lsm::engine::tests::{damage, engine_split, flush_new_table, gc_always, vlog_value};
     use crate::engines::lsm::key::Timestamp;
     use crate::engines::lsm::memtable::{MemTable, Value};
     use crate::engines::lsm::version::Version;
+    use crate::engines::StorageEngine;
     use crate::storage::format::ValuePointer;
+    use crate::storage::test_fault;
     use crate::storage::vlog::VLogError;
 
     /// The engine-less fixtures' state: `vlog` as the only generation, plus
@@ -985,7 +1004,7 @@ mod tests {
                 max_timestamp: 0,
             };
 
-            let rebuilt = fx.janitor.rebuild_sstable(&meta, 1, &HashMap::new(), 2).await.unwrap();
+            let rebuilt = fx.janitor.rebuild_sstable(&meta, 1, &HashMap::new(), &[], 2).await.unwrap();
             let reader = SSTableReader::open(file_manager.read_sstable(rebuilt.file_id).await.unwrap()).unwrap();
             assert_eq!(reader.bloom_capacity(), 1000);
         })
@@ -1004,7 +1023,7 @@ mod tests {
             bytes[..block].fill(0xFF);
             std::fs::write(&table, &bytes).unwrap();
 
-            let err = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), 2).await.unwrap_err();
+            let err = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), &[], 2).await.unwrap_err();
             let damaged = err.downcast_ref::<crate::storage::DamagedData>().expect("DamagedData");
             assert_eq!(damaged.path, table);
             let what = format!("SSTable {} cannot be read (checksum mismatch in the data block at offset 0", meta.file_id);
@@ -1022,7 +1041,7 @@ mod tests {
             let table = fx.janitor.file_manager.file_path(meta.file_id);
             flip_bit(&table, footer_offset(&std::fs::read(&table).unwrap()));
 
-            let rebuilt = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), 2).await;
+            let rebuilt = fx.janitor.rebuild_sstable(&meta, 0, &HashMap::new(), &[], 2).await;
             let (path, text) = damage(rebuilt.unwrap_err());
             assert_eq!(path, table);
             assert!(text.contains("cannot be read (checksum mismatch in the footer)"), "{text}");
@@ -1213,9 +1232,144 @@ mod tests {
         })
     }
 
-    // Collect-phase read errors are non-fatal: the table is skipped, the cycle continues.
+    /// Lets the next read of `table` behind the flush barrier of `janitor`
+    /// fail: the one of its second scan.
+    fn fail_second_scan(janitor: &mut Janitor, table: &Path, errno: i32) {
+        let (table, barrier) = (table.to_path_buf(), janitor.flush_barrier.take());
+        janitor.flush_barrier = Some(Arc::new(move || {
+            test_fault::fail_next_reads(&table, errno, 1);
+            let flushed = barrier.as_ref().map(|barrier| barrier());
+            Box::pin(async move {
+                match flushed {
+                    Some(flushed) => flushed.await,
+                    None => Ok(()),
+                }
+            })
+        }));
+    }
+
+    // A table that either scan cannot read for a reason that may pass fails
+    // the cycle before it copies or replaces anything. Its value stays
+    // readable, also after a restart, and the next cycle runs.
     #[test]
-    fn test_gc_unreadable_sstable_skipped_not_fatal() {
+    fn a_table_a_scan_cannot_read_for_now_fails_the_cycle_and_keeps_its_value() {
+        crate::core::engine_runtime::block_on(async {
+            for (second_scan, restarted) in [(true, false), (true, true), (false, false), (false, true)] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let mut engine = Arc::new(engine_split(dir.path()).await.unwrap());
+                engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+                let file_id = flush_new_table(&engine).await;
+                let mut janitor = engine.build_janitor(gc_always());
+                let table = janitor.file_manager.file_path(file_id);
+                let barrier = janitor.flush_barrier.clone();
+                if second_scan {
+                    fail_second_scan(&mut janitor, &table, libc::EMFILE);
+                } else {
+                    test_fault::fail_next_reads(&table, libc::EMFILE, 1);
+                }
+
+                let err = janitor.run_gc().await.unwrap_err();
+                assert!(!err.is::<DamagedData>(), "{err:#}");
+                let what = format!("cannot open SSTable file {}: ", table.display());
+                assert!(format!("{err:#}").starts_with(&what), "{err:#}");
+                let version = janitor.version.get();
+                assert_eq!(version.vlog_ids(), if second_scan { vec![1, 2] } else { vec![1] });
+                assert_eq!(version.level(0).iter().map(|t| t.file_id).collect::<Vec<_>>(), [file_id]);
+                assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+
+                janitor.flush_barrier = barrier;
+                if restarted {
+                    drop((version, janitor, engine)); // crash
+                    engine = Arc::new(engine_split(dir.path()).await.unwrap());
+                    assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+                    janitor = engine.build_janitor(gc_always());
+                }
+                assert!(janitor.run_gc().await.unwrap().ran);
+                assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+                drop((janitor, engine)); // crash
+                let engine = engine_split(dir.path()).await.unwrap();
+                assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+            }
+        })
+    }
+
+    // A table the device cannot read, and one gone where no compaction can
+    // have deleted it, fail the cycle as damage before it copies a value; no
+    // later one runs.
+    #[test]
+    fn a_table_damaged_or_gone_in_a_scan_stops_the_cleanup_before_it_copies() {
+        crate::core::engine_runtime::block_on(async {
+            for (second_scan, errno, what) in [
+                (false, libc::EIO, "cannot be read (Input/output error"),
+                (true, libc::EIO, "cannot be read (Input/output error"),
+                (true, libc::ENOENT, "is listed in the manifest but missing"),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let mut fx = gc_fixture(dir.path()).await;
+                let file_id = fx.janitor.manifest.read().get_level(0)[0].file_id;
+                let table = fx.janitor.file_manager.file_path(file_id);
+                if second_scan {
+                    fail_second_scan(&mut fx.janitor, &table, errno);
+                } else {
+                    test_fault::fail_next_reads(&table, errno, 1);
+                }
+
+                let (path, text) = damage(fx.janitor.run_gc().await.unwrap_err());
+                assert_eq!(path, table);
+                assert!(text.contains(&format!("SSTable {file_id} {what}")), "{text}");
+                let active = Arc::clone(&fx.version.get().active_vlog);
+                assert_eq!((active.id(), active.size()), if second_scan { (2, 16) } else { (1, 1016) });
+                assert_eq!(fx.version.get().vlog[&1].read(16, 100).unwrap(), fx.live_val);
+                assert!(fx.vlog_path.exists());
+
+                assert!(!fx.janitor.run_gc().await.unwrap().ran);
+                assert_eq!(fx.version.get().active_vlog.id(), active.id());
+            }
+        })
+    }
+
+    // A rebuild fails on a value of a source generation that has no copy.
+    // Pointers to no bytes and into the new generation have none and stay as
+    // they are.
+    #[test]
+    fn a_rebuild_fails_on_a_value_without_a_copy() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let fx = gc_fixture(dir.path()).await;
+            let file_manager = &fx.janitor.file_manager;
+            let pointer = |file_id, value_len| ValuePointer { value_offset: 40, expire_at: 0, file_id, value_len, checksum: 9 };
+            for (found, passes) in [
+                (pointer(1, 1), false),
+                (pointer(1, 0), true),
+                (pointer(2, 1), true),
+                (ValuePointer::NULL, true),
+                (ValuePointer::TOMBSTONE, true),
+            ] {
+                let file_id = file_manager.allocate_file_id();
+                let mut builder = SSTableBuilder::new(1);
+                builder.add(b"k".to_vec(), ValuePointer { ..found });
+                file_manager.write_sstable(file_id, builder.finish().unwrap()).await.unwrap();
+                let meta = SSTableMetadata { file_id, ..fx.janitor.manifest.read().get_level(0)[0].clone() };
+                let remap = HashMap::from([((1, 16), 16)]);
+
+                let rebuilt = fx.janitor.rebuild_sstable(&meta, 0, &remap, &[1], 2).await;
+                if !passes {
+                    let expected = format!("SSTable {file_id} names a value at offset 40 of value log generation 1 that was not copied");
+                    assert_eq!(rebuilt.unwrap_err().to_string(), expected);
+                    continue;
+                }
+                let table = file_manager.read_sstable(rebuilt.unwrap().file_id).await.unwrap();
+                let reader = SSTableReader::open(table).unwrap();
+                let (_, value) = reader.iter().next().unwrap().unwrap();
+                let DataBlockValue::Pointer(kept) = value else { panic!("no pointer") };
+                assert_eq!(kept, found);
+            }
+        })
+    }
+
+    // A table gone since the manifest was read does not fail the estimate.
+    #[test]
+    fn test_gc_skips_a_missing_sstable_in_its_estimate() {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let vlog_path = dir.path().join("vlog");
@@ -1243,7 +1397,6 @@ mod tests {
                 Arc::new(AtomicU64::new(0)),
             );
 
-            // With `?` instead of `continue` in the collect phase this would be Err.
             let stats = janitor.run_gc().await.unwrap();
             assert!(!stats.ran);
         })

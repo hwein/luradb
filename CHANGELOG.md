@@ -20,8 +20,6 @@ All notable changes to LuraDB are documented in this file.
 
 ### Fixed
 
-- Admins from [[auth.admins]] keep their creation time across restarts.
-
 - **BREAKING** Startup rejects a domains.default_domain that is not a valid domain name instead of creating that domain.
 - A domains.max_name_length below 7, the length of the default domain name, is raised to 7 with a startup warning.
 - **BREAKING** API: `POST /store-api/domains` and `POST /store-api/auth/users/{name}/permissions` answer 413 instead of 400 to a request body over 2 MiB.
@@ -86,6 +84,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** A start stops with exit code 5 and names the entry when an entry of the relational catalog or one of its id counters cannot be read; the cleanup of dropped tables no longer deletes the rows of such a table.
 - **BREAKING** A start stops with exit code 5 and names the file when a manifest, a value log or an SSTable file of the data directory is missing or damaged.
 - **BREAKING** A start stops with exit code 5 and names the record when a user, permission, OAuth, domain or JSON index record cannot be read and cannot be rebuilt from another source; an engine's domain record of an active domain and configured admins are rewritten with a warning.
+- Admins from [[auth.admins]] keep their creation time across restarts.
 
 ### Security
 

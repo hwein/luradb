@@ -706,7 +706,7 @@ mod tests {
             let (cache, _dir) = test_cache().await;
             let key = "a".repeat(32);
             cache.upsert_user(record("alice", &key, UserRole::User, 1)).await.unwrap();
-            cache.upsert_user(record("old", "old key", UserRole::Admin, 1)).await.unwrap();
+            cache.upsert_user(record("old", &"o".repeat(32), UserRole::Admin, 1)).await.unwrap();
             let admins = [admin("bob", &"b".repeat(32)), admin("alice", &"c".repeat(32))];
             let path = Path::new("/etc/luradb/luradb.toml");
 
@@ -729,7 +729,7 @@ mod tests {
     fn admin_reconcile_keeps_the_creation_time() {
         crate::core::engine_runtime::block_on(async {
             let (cache, _dir) = test_cache().await;
-            cache.upsert_user(record("root", "old key", UserRole::Admin, 1000)).await.unwrap();
+            cache.upsert_user(record("root", &"o".repeat(32), UserRole::Admin, 1000)).await.unwrap();
             let key = "n".repeat(32);
             let admins = [admin("root", &key), admin("extra", &"e".repeat(32))];
 

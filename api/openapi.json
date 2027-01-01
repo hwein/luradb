@@ -320,7 +320,7 @@
         "tags": [
           "Auth"
         ],
-        "summary": "Generates a new API key for the user and immediately invalidates the old one.\nThe new key is returned **only in this response**.\nUse this after a key leak or for regular rotation of a key; an admin from [[auth.admins]] gets 409: set a new api_key in the config and restart.",
+        "summary": "Generates a new API key for the user and immediately invalidates the old one.\nThe new key is returned **only in this response**.\nUse this after a key leak or for regular rotation of a key; an admin from\n[[auth.admins]] gets 409: set a new api_key in the config and restart.",
         "operationId": "rotate_key",
         "parameters": [
           {

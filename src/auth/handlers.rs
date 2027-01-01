@@ -175,7 +175,8 @@ fn err(status: StatusCode, msg: &str) -> Response {
 
 /// The next start would undo a change to an admin from the config.
 fn config_admin_conflict(name: &str, remedy: &str) -> Response {
-    let reason = format!("409 Conflict: admin '{name}' comes from [[auth.admins]] in the config; {remedy} and restart the server");
+    let reason =
+        format!("409 Conflict: admin '{name}' comes from [[auth.admins]] in the config; {remedy} and restart the server");
     err(StatusCode::CONFLICT, &reason)
 }
 
@@ -495,7 +496,8 @@ pub async fn remove_permission(
 )]
 /// Generates a new API key for the user and immediately invalidates the old one.
 /// The new key is returned **only in this response**.
-/// Use this after a key leak or for regular rotation of a key; an admin from [[auth.admins]] gets 409: set a new api_key in the config and restart.
+/// Use this after a key leak or for regular rotation of a key; an admin from
+/// [[auth.admins]] gets 409: set a new api_key in the config and restart.
 pub async fn rotate_key(
     State(state): State<AuthState>,
     Path(name): Path<String>,
@@ -567,7 +569,7 @@ mod tests {
             for (name, role) in
                 [("root", UserRole::Admin), ("ops", UserRole::Admin), ("old", UserRole::Admin), ("alice", UserRole::User)]
             {
-                add_user(&auth_cache, name, name, role).await;
+                add_user(&auth_cache, name, &name.repeat(32), role).await;
             }
             let delete = |name: &str| {
                 let uri = format!("/store-api/auth/users/{name}");
@@ -609,8 +611,8 @@ mod tests {
             let (app, auth_cache, _json, _rel, _dir) = make_app_with_engines(false, false, false, config).await;
             let key = "a".repeat(32);
             add_user(&auth_cache, "root", &key, UserRole::Admin).await;
-            add_user(&auth_cache, "old", "old", UserRole::Admin).await;
-            add_user(&auth_cache, "alice", "alice", UserRole::User).await;
+            add_user(&auth_cache, "old", &"b".repeat(32), UserRole::Admin).await;
+            add_user(&auth_cache, "alice", &"c".repeat(32), UserRole::User).await;
             let rotate = |name: &str| {
                 let uri = format!("/store-api/auth/users/{name}/rotate-key");
                 let app = app.clone();

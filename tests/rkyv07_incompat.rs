@@ -9,7 +9,8 @@
 //! mere alignment artifact.
 
 use luradb::ipc::ShmCommand;
-use luradb::storage::format::{BloomFilter, DataBlock, IndexBlock, SSTableFooter};
+use luradb::storage::format::BloomFilter;
+use luradb::storage::legacy::{DataBlock, IndexBlock, SSTableFooter};
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
 use rkyv::Archived;

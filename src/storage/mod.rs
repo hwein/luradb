@@ -1,4 +1,5 @@
 pub mod format;
+pub mod legacy;
 pub mod sstable;
 pub mod vlog;
 pub mod bloom;

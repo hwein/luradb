@@ -462,12 +462,13 @@ fn probe_volume(
 }
 
 /// The files of one engine the recovery reads and writes.
-struct EngineFiles {
+pub struct EngineFiles {
     wal: PathBuf,
     vlog: PathBuf,
     sstables: PathBuf,
     /// Those of the system store.
     system: bool,
+    enabled: bool,
 }
 
 /// A store the start converts from the previous data format.
@@ -530,6 +531,40 @@ fn conversion_bytes(stores: &[OldStore], on_volume: impl Fn(&Path) -> bool) -> u
         needed = (store.written_to(&on_volume) + compaction).saturating_sub(left).max(needed);
     }
     needed
+}
+
+/// Refuses a volume the recovery of `engines` writes to with less free than
+/// the write-ahead logs recovering onto it and the conversion of stores of
+/// the previous data format take ([`NoRoomToRecover`]). Creates nothing.
+pub fn check_room(probe: &dyn Probe, engines: &[EngineFiles]) -> anyhow::Result<()> {
+    let old_stores = old_stores(engines);
+    let mut checked = Vec::new();
+    for path in engines.iter().flat_map(|engine| [&engine.sstables, &engine.vlog]).filter_map(|path| existing(path)) {
+        let Space { device, free, .. } = free_space(probe, &path)?;
+        if checked.contains(&device) {
+            continue;
+        }
+        checked.push(device);
+        let on_volume = |path: &Path| {
+            existing(path).and_then(|path| probe.space(&path).ok()).is_some_and(|space| space.device == device)
+        };
+        let logs: u64 = engines
+            .iter()
+            .filter(|engine| on_volume(&engine.sstables) || on_volume(&engine.vlog))
+            .map(|engine| wal_bytes(&engine.wal))
+            .sum();
+        let conversion = conversion_bytes(&old_stores, on_volume);
+        let needed = logs + conversion;
+        if free < needed {
+            let volume = path.display().to_string();
+            return Err(NoRoomToRecover { volume, free, needed, converts: conversion > 0 }.into());
+        }
+    }
+    Ok(())
+}
+
+fn free_space(probe: &dyn Probe, path: &Path) -> anyhow::Result<Space> {
+    probe.space(path).map_err(|e| anyhow::anyhow!("reading the free space of {}: {e}", path.display()))
 }
 
 /// How a probe value stands against its thresholds.
@@ -598,10 +633,8 @@ impl ResourceWatch {
     /// The first step of a start, before any recovery: creates every data
     /// directory, relative ones under `base`, and the parents of the data
     /// files; finds the volumes they lie on and resolves the thresholds on
-    /// each; refuses a volume the recovery writes to with less free than the
-    /// write-ahead logs recovering onto it and the conversion of stores of
-    /// the previous data format take ([`NoRoomToRecover`]); resolves
-    /// the memory budget; then starts a probe thread per volume, paced by
+    /// each; refuses one without room for the recovery ([`check_room`]);
+    /// resolves the memory budget; then starts a probe thread per volume, paced by
     /// `ticker`. Returns the watch, whose state stays normal until its first
     /// [`Self::tick`], and its start lines.
     pub fn start(
@@ -614,7 +647,7 @@ impl ResourceWatch {
         let [warn, block, resume] = config.resources.disk_thresholds()?;
         let mut volumes: Vec<Volume> = Vec::new();
         for path in &paths {
-            let space = probe.space(path).map_err(|e| anyhow::anyhow!("reading the free space of {}: {e}", path.display()))?;
+            let space = free_space(&*probe, path)?;
             if volumes.iter().any(|volume| volume.device == space.device) {
                 continue;
             }
@@ -642,29 +675,7 @@ impl ResourceWatch {
             });
         }
 
-        let engines = engine_files(config, base);
-        let old_stores = old_stores(&engines);
-        for volume in &volumes {
-            let on_volume = |path: &Path| {
-                existing(path).and_then(|path| probe.space(&path).ok()).is_some_and(|space| space.device == volume.device)
-            };
-            let logs: u64 = engines
-                .iter()
-                .filter(|engine| on_volume(&engine.sstables) || on_volume(&engine.vlog))
-                .map(|engine| wal_bytes(&engine.wal))
-                .sum();
-            let conversion = conversion_bytes(&old_stores, on_volume);
-            let needed = logs + conversion;
-            if volume.space.free < needed {
-                return Err(NoRoomToRecover {
-                    volume: volume.path.display().to_string(),
-                    free: volume.space.free,
-                    needed,
-                    converts: conversion > 0,
-                }
-                .into());
-            }
-        }
+        check_room(&*probe, &engine_files(config, base))?;
 
         let budget_threshold = config.resources.memory_budget()?;
         let (total, cgroup) = probe.mem_limits().map_err(|e| anyhow::anyhow!("reading the memory limits: {e}"))?;
@@ -1060,41 +1071,35 @@ fn existing(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok().or_else(|| path.parent().and_then(|parent| std::fs::canonicalize(parent).ok()))
 }
 
-/// The files of every engine whose recovery runs at the start, the system
-/// store's included, in the order the start opens them.
-fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
+/// The files of the system store and of every engine, on or off, in the
+/// order the start opens them.
+fn all_files(config: &LuraConfig, base: &Path) -> [EngineFiles; 4] {
     let system_dir = base.join(&config.storage.system_dir);
-    let mut engines = vec![
+    let engine = |enabled: bool, wal: &str, vlog: &str, sstables: &str| EngineFiles {
+        wal: base.join(wal),
+        vlog: base.join(vlog),
+        sstables: base.join(sstables),
+        system: false,
+        enabled,
+    };
+    let (kv, json, rel) = (&config.storage, &config.json, &config.rel);
+    [
         EngineFiles {
             wal: system_dir.join(system::WAL_FILE),
             vlog: system_dir.join(system::VLOG_FILE),
             sstables: system_dir.join(system::SSTABLE_DIR),
             system: true,
+            enabled: true,
         },
-        EngineFiles {
-            wal: base.join(&config.storage.wal_path),
-            vlog: base.join(&config.storage.vlog_path),
-            sstables: base.join(&config.storage.sstable_dir),
-            system: false,
-        },
-    ];
-    if config.json.enabled {
-        engines.push(EngineFiles {
-            wal: base.join(&config.json.wal_path),
-            vlog: base.join(&config.json.vlog_path),
-            sstables: base.join(&config.json.sstable_dir),
-            system: false,
-        });
-    }
-    if config.rel.enabled {
-        engines.push(EngineFiles {
-            wal: base.join(&config.rel.wal_path),
-            vlog: base.join(&config.rel.vlog_path),
-            sstables: base.join(&config.rel.sstable_dir),
-            system: false,
-        });
-    }
-    engines
+        engine(true, &kv.wal_path, &kv.vlog_path, &kv.sstable_dir),
+        engine(json.enabled, &json.wal_path, &json.vlog_path, &json.sstable_dir),
+        engine(rel.enabled, &rel.wal_path, &rel.vlog_path, &rel.sstable_dir),
+    ]
+}
+
+/// Those of them whose recovery runs at the start.
+fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
+    all_files(config, base).into_iter().filter(|engine| engine.enabled).collect()
 }
 
 /// The bytes of the write-ahead log at `path`: its segments, or the file of

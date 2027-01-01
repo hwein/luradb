@@ -1002,7 +1002,13 @@ pub(crate) fn coerce_json(t: ColumnType, v: &Value, ctx: &str) -> Result<ScalarV
                     Ok(ScalarValue::Timestamp(ms))
                 }
                 Some(ms) => Err(timestamp_out_of_range(ctx, ms)),
-                None => Err(type_mismatch(t, "timestamp", ctx)),
+                // A fraction, an exponent or an integer beyond i64.
+                None => match n.as_f64() {
+                    Some(ms) if (MIN_TIMESTAMP_MILLIS as f64..=MAX_TIMESTAMP_MILLIS as f64).contains(&ms) => {
+                        Err(type_mismatch(t, "real", ctx))
+                    }
+                    _ => Err(timestamp_out_of_range(ctx, n)),
+                },
             },
             _ => Err(type_mismatch(t, "number", ctx)),
         },
@@ -1033,7 +1039,7 @@ fn timestamp_mismatch(ctx: &str) -> RelStoreError {
     }
 }
 
-fn timestamp_out_of_range(ctx: &str, ms: i64) -> RelStoreError {
+fn timestamp_out_of_range(ctx: &str, ms: impl std::fmt::Display) -> RelStoreError {
     RelStoreError::TypeMismatch {
         context: format!("TIMESTAMP value for {ctx}"),
         expected: "millis from -62167219200000 to 253402300799999 (years 0000 to 9999)".to_string(),
@@ -2866,10 +2872,17 @@ mod tests {
             let range = "millis from -62167219200000 to 253402300799999 (years 0000 to 9999)";
             let over = format!("type mismatch in TIMESTAMP value for ts: expected {range}, got 253402300800000");
             let under = format!("type mismatch in TIMESTAMP value for ts: expected {range}, got -62167219200001");
+            let out_of_range = |got| format!("type mismatch in TIMESTAMP value for ts: expected {range}, got {got}");
+            let (beyond_i64, large, small) = (out_of_range("9223372036854775808"), out_of_range("1e+18"), out_of_range("-1e+19"));
+            let real = "type mismatch in value for ts: expected Timestamp, got real".to_string();
             for (sql, params, text) in [
                 ("INSERT INTO t VALUES (3, 253402300800000)", vec![], &over),
                 ("INSERT INTO t VALUES (4, -62167219200001)", vec![], &under),
                 ("INSERT INTO t VALUES (?, ?)", vec![json!(5), json!(253_402_300_800_000i64)], &over),
+                ("INSERT INTO t VALUES (?, ?)", vec![json!(5), json!(1u64 << 63)], &beyond_i64),
+                ("INSERT INTO t VALUES (?, ?)", vec![json!(5), json!(1e18)], &large),
+                ("INSERT INTO t VALUES (?, ?)", vec![json!(5), json!(-1e19)], &small),
+                ("INSERT INTO t VALUES (?, ?)", vec![json!(5), json!(1.5)], &real),
                 ("UPDATE t SET ts = 253402300800000 WHERE id = 1", vec![], &over),
             ] {
                 assert_eq!(&err(&rel, sql, &params).await.to_string(), text, "{sql}");

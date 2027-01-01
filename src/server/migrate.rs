@@ -21,7 +21,7 @@ use crate::control::{system, Engine};
 use crate::core::{
     engine_runtime,
     storage_thread::{StorageHandle, WalTarget},
-    wal::{self, WriteAheadLog},
+    wal::{self, WalError, WriteAheadLog},
 };
 use crate::engines::json::JsonEngine;
 use crate::engines::lsm::{
@@ -30,7 +30,7 @@ use crate::engines::lsm::{
     RawEntry, RawValue,
 };
 use crate::engines::rel::RelEngine;
-use crate::storage::sync_dir;
+use crate::storage::{sync_dir, DamagedData, MIGRATION_KEY_REMEDY, MIGRATION_WAL_REMEDY, WAL_REMEDY};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -59,7 +59,16 @@ pub fn migrate_shards(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
     let _tokio = tokio.enter();
     let runtime = engine_runtime::build(engine_runtime::DEFAULT_REMOTE_WAKES)?;
-    engine_runtime::run(&runtime, migrate(config, shards))
+    engine_runtime::run(&runtime, migrate(config, shards)).map_err(with_migration_remedy)
+}
+
+/// `error` with the way out of a damaged log that helps here: turning an
+/// engine off does not.
+fn with_migration_remedy(mut error: anyhow::Error) -> anyhow::Error {
+    if let Some(damaged) = error.downcast_mut::<DamagedData>().filter(|damaged| damaged.remedy == WAL_REMEDY) {
+        damaged.remedy = MIGRATION_WAL_REMEDY.to_string();
+    }
+    error
 }
 
 async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
@@ -92,8 +101,8 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
             );
         }
         let mut unflushed = false;
-        for mut log in wal::recover_path(&files.wal).await? {
-            unflushed |= log.next().await.transpose()?.is_some();
+        for mut log in wal::recover_path(&files.wal).await.map_err(WalError::into_anyhow)? {
+            unflushed |= log.next().await.transpose().map_err(WalError::into_anyhow)?.is_some();
         }
         let way = if enabled {
             "start the server once to flush, then shut it down".to_string()
@@ -345,8 +354,11 @@ async fn copy(
         let mut batches: Vec<(Vec<RawEntry>, usize)> = targets.iter().map(|_| (Vec::new(), 0)).collect();
         for entry in reader.export_raw(snapshot.snapshot())? {
             let entry = entry?;
-            let shard = recovery::owner(&entry.key, marker.shards)
-                .with_context(|| format!("the key '{}' belongs to no domain", String::from_utf8_lossy(&entry.key)))?;
+            let shard = recovery::owner(&entry.key, marker.shards).ok_or_else(|| DamagedData {
+                path: source.sstable_dir().to_path_buf(),
+                what: format!("the key '{}' belongs to no domain", entry.key.escape_ascii()),
+                remedy: MIGRATION_KEY_REMEDY.to_string(),
+            })?;
             let (batch, bytes) = &mut batches[shard];
             *bytes += entry.key.len() + if let RawValue::Bytes(value) = &entry.value { value.len() } else { 0 };
             batch.push(entry);

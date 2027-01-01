@@ -181,7 +181,7 @@ The service stops with its own exit code in three cases:
 
 - **3:** the disk reported an error while making written data durable (`fsync`), or writes of a data file (write-ahead log, value log, SSTable) failed for good: at once on a read-only file system, otherwise at the third failure in a row of the same log, or of three flushes in a row, a failed `fsync` of a new SSTable included, a full disk or quota excepted. The log shows `data sync failed on <path>` or `data write failed on <path>`; until the stop, `/health` answers `status: "degraded"` and gives the failures in a row in `io`; `/store-api/metrics` names the file in its `io`. systemd starts the service again, and the start recovers every confirmed write from the write-ahead log. A write that failed with an error to the client may be there after the restart. Meanwhile, a failing flush or compaction logs its error once and then every 60th time, and a flush is retried once a second.
 - **4:** at the start, a volume has less free space than the recovery needs (`not enough free disk space to recover`). systemd does not restart the service; free space, then run `sudo systemctl start luradb`. A start below `disk_free_block` with room for the recovery does not stop: the service starts with writes refused (`507`) and reads going on.
-- **5:** at the start, data the start needs is missing, unreadable or inconsistent (`unusable data in <path>: …`). systemd does not restart the service, and every further start stops the same way; the message names the file or record and the way out, see "Data the start cannot use".
+- **5:** at the start, data the start needs is missing, unreadable or inconsistent (`unusable data in <path>: …`). systemd does not restart the service, and every further start stops the same way; the message names the file or record and the way out, see "Data the start cannot use". --migrate-shards also stops with exit code 5, see "Data the start cannot use".
 
 The unit allows three starts within five minutes, manual ones included; after that systemd refuses further starts until `sudo systemctl reset-failed luradb`.
 
@@ -228,6 +228,15 @@ When the message names a manifest, a value log or an SSTable file, a store has l
 - backup.dir lies in the data directory by default: `luradb_backups` under `/var/lib/luradb`. If you move the data directory away, the backups go with it; let `dir` under `[backup]` point to where they are.
 - Without a backup, the data of that store cannot be brought back: what remains is to leave its engine off, or to start on a new data directory without that data.
 - Never delete the manifest and the SSTable files of a store to force a start: a store directory without both counts as new, and the server starts with that store empty and without a message.
+
+When the message names a write-ahead log segment or log directory, a segment is missing or the log holds records no crash leaves behind: out of order, with a log sequence number (LSN) above the highest one a log can reach, or with a key of no domain. A record torn off at the end of a log ends the start with exit code 1 instead.
+
+- The logs are the directories `storage.wal_path` (key-value engine), `json.wal_path`, `rel.wal_path` and `wal` in `storage.system_dir` (system store: users, API keys, permissions and the list of domains).
+- Bring a missing segment back first: if it was moved or left out of a copy, put it back into its directory. Then run `sudo systemctl start luradb`.
+- For `json.wal_path` and `rel.wal_path`, `[json] enabled = false` or `[rel] enabled = false` starts the server without that engine, as in (a) and with the same warnings about schedules and backups; the start does not read its log then.
+- For every log, also those of the key-value engine and the system store, which have no switch: stop the service and rename the log directory. Moving the log directory aside starts the server without the writes in it that the data files do not hold yet; those writes are lost. Changes to users, API keys and permissions can be among them: a deleted user, a replaced key or a revoked permission is then back. Check them after the start. The directory moved aside can stay for an examination; the server creates a new one.
+- Otherwise follow (b), for the JSON engine with `[json]` in place of `[rel]`, for the key-value engine and the system store from step 2.
+- --migrate-shards stops with exit code 5 when a write-ahead log misses a segment or a data file holds a key of no domain; the shard count stays unchanged, and switching an engine off does not help it. For a log, put the segment back or start the service without --migrate-shards and follow the way out its start names; for a key of no domain, restore backups into a server with a new data directory and the new shard count.
 
 ## Backup and restore
 

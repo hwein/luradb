@@ -84,6 +84,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** A start stops with exit code 5 and names the entry when an entry of the relational catalog or one of its id counters cannot be read; the cleanup of dropped tables no longer deletes the rows of such a table.
 - **BREAKING** A start stops with exit code 5 and names the file when a manifest, a value log or an SSTable file of the data directory is missing or damaged.
 - **BREAKING** A start stops with exit code 5 and names the record when a user, permission, OAuth, domain or JSON index record cannot be read and cannot be rebuilt from another source; an engine's domain record of an active domain and configured admins are rewritten with a warning.
+- **BREAKING** A start stops with exit code 5 and names the file when a write-ahead log misses a segment, holds records out of order or a key of no domain, or a log or manifest holds an LSN above the highest one a log can reach; --migrate-shards stops the same way on a missing segment or a key of no domain.
 - Admins from [[auth.admins]] keep their creation time across restarts.
 
 ### Security

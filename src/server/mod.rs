@@ -3687,6 +3687,213 @@ mod tests {
         assert_eq!(value.as_deref(), Some("clé".as_bytes()));
     }
 
+    async fn store_k(addr: SocketAddr) {
+        assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k", "clé")).await.0, 200);
+    }
+
+    async fn assert_k_is_there(addr: SocketAddr) {
+        let key = request(addr, &get("/store-api/kv/default/keys/k")).await;
+        assert_eq!(key, (200, "clé".as_bytes().to_vec()));
+    }
+
+    /// The key of a document or value `name` of the default domain behind
+    /// the engine's `prefix`.
+    fn key_in_default(prefix: &str, name: &str) -> Vec<u8> {
+        format!("{prefix}:{:016x}:{name}", crate::engines::lsm::domain::fnv64(b"default")).into_bytes()
+    }
+
+    // The key of no domain does not stop a start, but a change of the shard
+    // count, which leaves the data as it is.
+    #[test]
+    fn domainless_key_stops_the_migration_and_leaves_the_data() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        serve_on(config(), dir.path(), store_k);
+        let sstables = PathBuf::from(config().storage.sstable_dir);
+        engine_runtime::block_on(async {
+            let (kv, _hub) = open_kv_engine(&config(), Some(0)).await;
+            kv.put(b"hub-probe\xff", b"v").await.unwrap();
+            kv.shutdown().await;
+        });
+
+        let err = migrate_shards(&config(), 2).unwrap_err();
+        assert_eq!(exit_code(&err), 5, "{err:#}");
+        let expected = format!(
+            r"unusable data in {}: the key 'hub-probe\xff' belongs to no domain; {}",
+            layout::shard_dir(&sstables, 0).display(),
+            crate::storage::MIGRATION_KEY_REMEDY
+        );
+        assert!(format!("{err:#}").contains(&expected), "{err:#}");
+        let left: Vec<String> =
+            std::fs::read_dir(&sstables).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left, ["shard_0"]);
+        serve_on(config(), dir.path(), assert_k_is_there);
+    }
+
+    /// The last segment of the write-ahead log in `log_dir`.
+    fn last_segment(log_dir: &Path) -> PathBuf {
+        crate::core::wal::segments_in(log_dir).unwrap().pop().expect("a segment").1
+    }
+
+    /// Appends the DELETE record `lsn` of `key` to the log in `log_dir`.
+    fn append_delete_record(log_dir: &Path, lsn: u64, key: &[u8]) {
+        let mut log = std::fs::read(last_segment(log_dir)).unwrap();
+        log.extend_from_slice(&lsn.to_be_bytes());
+        log.push(2);
+        log.extend_from_slice(&1u64.to_be_bytes());
+        log.extend_from_slice(&(key.len() as u32).to_be_bytes());
+        log.extend_from_slice(key);
+        std::fs::write(last_segment(log_dir), log).unwrap();
+    }
+
+    /// The start LSN in the header of the last segment in `log_dir`.
+    fn head_lsn(log_dir: &Path) -> u64 {
+        u64::from_be_bytes(std::fs::read(last_segment(log_dir)).unwrap()[8..16].try_into().unwrap())
+    }
+
+    /// Fails unless `err` has exit code 5 and contains each of `parts`.
+    fn assert_exit_5_over(err: &anyhow::Error, parts: &[&str]) {
+        assert_eq!(exit_code(err), 5, "{err:#}");
+        let text = format!("{err:#}");
+        for part in parts {
+            assert!(text.contains(part), "{part} missing in {text}");
+        }
+    }
+
+    // The rest of an interrupted cut back is skipped; a record below the one
+    // before it stops every start, until the log is out of the way.
+    #[test]
+    fn wal_damage_start_stops_on_a_disordered_record_until_the_log_is_moved_aside() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        let log = PathBuf::from(config().storage.wal_path);
+        let key = key_in_default("d", "k");
+        serve_on(config(), dir.path(), store_k);
+        append_delete_record(&log, head_lsn(&log), &key);
+        serve_on(config(), dir.path(), assert_k_is_there);
+
+        let head = head_lsn(&log);
+        append_delete_record(&log, head + 1, &key);
+        append_delete_record(&log, head, &key);
+        let segment = last_segment(&log);
+        let damaged = std::fs::read(&segment).unwrap();
+        let what = format!(
+            "unusable data in {}: a record has the LSN {head}, but the record before it has the LSN {}; the LSNs of a log only rise; {}",
+            segment.display(),
+            head + 1,
+            crate::storage::WAL_REMEDY
+        );
+        let first = halted_start(config(), dir.path());
+        assert_exit_5_over(&first, &[&what]);
+        assert_eq!(std::fs::read(&segment).unwrap(), damaged);
+        let second = halted_start(config(), dir.path());
+        assert_eq!(exit_code(&second), 5);
+        assert_eq!(format!("{second:#}"), format!("{first:#}"));
+
+        let err = migrate_shards(&config(), 2).unwrap_err();
+        assert_eq!(exit_code(&err), 1, "{err:#}");
+        assert!(format!("{err:#}").contains("holds writes that are not flushed yet"), "{err:#}");
+
+        set_aside(&log);
+        serve_on(config(), dir.path(), assert_k_is_there);
+    }
+
+    #[test]
+    fn wal_damage_start_stops_on_a_flushed_lsn_above_the_highest_lsn() {
+        use crate::storage::manifest::{Manifest, ManifestManager};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        serve_on(config(), dir.path(), |_| async {});
+        let store = Path::new(&config().storage.system_dir).join("sstables");
+        let save = |manifest: &Manifest| {
+            engine_runtime::block_on(async { ManifestManager::new(&store).save(manifest).await.unwrap() });
+        };
+        let manifest = engine_runtime::block_on(async { ManifestManager::new(&store).load().await.unwrap().unwrap() });
+        save(&Manifest { flushed_lsn: crate::core::wal::MAX_LSN + 1, ..manifest.clone() });
+        let err = halted_start(config(), dir.path());
+        assert_exit_5_over(&err, &["sstables/MANIFEST", "the manifest holds the flushed LSN 9223372036854775808"]);
+
+        save(&manifest);
+        serve_on(config(), dir.path(), |_| async {});
+    }
+
+    #[test]
+    fn wal_damage_start_a_damaged_json_log_starts_with_json_off() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |json: bool| {
+            let mut cfg = one_shard_config(dir.path(), false);
+            cfg.json.enabled = json;
+            cfg
+        };
+        serve_on(config(true), dir.path(), store_k);
+        let log = PathBuf::from(config(true).json.wal_path);
+        let (head, key) = (head_lsn(&log), key_in_default("DOC", "x"));
+        append_delete_record(&log, head + 1, &key);
+        append_delete_record(&log, head, &key);
+
+        let err = halted_start(config(true), dir.path());
+        assert_exit_5_over(&err, &[&format!("unusable data in {}: a record has", last_segment(&log).display())]);
+        serve_on(config(false), dir.path(), assert_k_is_there);
+
+        // The migration reads the first record of a disabled engine's log.
+        let segment = last_segment(&log);
+        std::fs::write(&segment, crate::core::wal::wal_header(head)).unwrap();
+        append_delete_record(&log, crate::core::wal::MAX_LSN + 1, &key);
+        let err = migrate_shards(&config(false), 2).unwrap_err();
+        let what = format!("unusable data in {}: a record has the LSN 9223372036854775808, above", segment.display());
+        assert_exit_5_over(&err, &[&what, crate::storage::MIGRATION_WAL_REMEDY]);
+    }
+
+    // In the log of the key-value engine, which the migration reads itself,
+    // and in that of the system store, which it leaves to the storage thread.
+    #[test]
+    fn wal_damage_start_stops_on_a_missing_segment_until_it_is_back() {
+        use crate::storage::{MIGRATION_WAL_REMEDY, WAL_REMEDY};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        serve_on(config(), dir.path(), |_| async {});
+        let system_log = Path::new(&config().storage.system_dir).join(crate::control::system::WAL_FILE);
+        for log in [PathBuf::from(config().storage.wal_path), system_log] {
+            let [first, missing, third] = [1, 2, 3].map(|n| crate::core::wal::segment_path(&log, n));
+            std::fs::copy(&first, &third).unwrap();
+            let what = format!(
+                "unusable data in {}: the segment {} of the write-ahead log is missing; ",
+                log.display(),
+                missing.display()
+            );
+            let err = halted_start(config(), dir.path());
+            assert_exit_5_over(&err, &[&format!("{what}{WAL_REMEDY}")]);
+            assert!(third.exists());
+
+            let err = migrate_shards(&config(), 2).unwrap_err();
+            assert_exit_5_over(&err, &[&format!("{what}{MIGRATION_WAL_REMEDY}")]);
+            assert!(!format!("{err:#}").contains("enabled = false"), "{err:#}");
+            assert!(third.exists());
+
+            std::fs::remove_file(&third).unwrap();
+            serve_on(config(), dir.path(), |_| async {});
+        }
+    }
+
+    // The segment a checkpoint prepared before a crash, in the log of the
+    // engine whose data moves.
+    #[test]
+    fn wal_damage_start_an_empty_prepared_segment_stops_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |shards: u16| {
+            let mut cfg = one_shard_config(dir.path(), false);
+            cfg.multicore.shards = shards;
+            cfg
+        };
+        serve_on(config(1), dir.path(), store_k);
+        let prepared = crate::core::wal::segment_path(Path::new(&config(1).storage.wal_path), 2);
+        std::fs::write(&prepared, crate::core::wal::wal_header(0)).unwrap();
+
+        migrate_shards(&config(2), 2).unwrap();
+        assert!(!prepared.exists());
+        serve_on(config(2), dir.path(), assert_k_is_there);
+    }
+
     // Shard 1 leaves its pings unanswered: /health answers 503 once the
     // ping times out, with the full report naming shard 1.
     #[test]

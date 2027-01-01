@@ -4,6 +4,7 @@
 //! enabling recovery after crashes.
 
 use crate::core::engine_runtime::spawn_io;
+use crate::core::wal::MAX_LSN;
 use crate::engines::lsm::key::{InternalKey, Timestamp};
 use crate::storage::file_manager::parse_sstable_id;
 use crate::storage::DamagedData;
@@ -225,8 +226,8 @@ impl ManifestManager {
 
     /// Loads the manifest from disk and seeds the stale-save guard from its
     /// version. `None` is a new store: no manifest and no SSTables. Fails
-    /// with [`DamagedData`] if the manifest is missing beside SSTables or its
-    /// content is none.
+    /// with [`DamagedData`] if the manifest is missing beside SSTables, its
+    /// content is none or its flushed LSN is above [`MAX_LSN`].
     pub async fn load(&self) -> Result<Option<Manifest>> {
         let path = self.manifest_path.clone();
         let data = match spawn_io(async move { compio::fs::read(path).await }).await {
@@ -238,6 +239,12 @@ impl ManifestManager {
         let manifest: Manifest = serde_json::from_slice(&data).map_err(|e| {
             DamagedData::store_file(&self.manifest_path, format!("the manifest cannot be read ({e})"))
         })?;
+        let flushed = manifest.flushed_lsn;
+        if flushed > MAX_LSN {
+            let what =
+                format!("the manifest holds the flushed LSN {flushed}, above {MAX_LSN}, the highest LSN a log can reach");
+            return Err(DamagedData::store_file(&self.manifest_path, what).into());
+        }
 
         *self.last_saved_version.lock().await = manifest.version;
 
@@ -612,6 +619,27 @@ mod tests {
         let err = load_from(dir.path()).unwrap_err();
         assert_eq!(err.downcast_ref::<DamagedData>().expect("DamagedData").path, path);
         assert!(err.to_string().contains("the manifest cannot be read (expected"), "{err}");
+    }
+
+    #[test]
+    fn wal_lsn_limit_flushed_lsn_above_the_highest_lsn_stops_the_load() {
+        let dir = TempDir::new().unwrap();
+        let load_with = |flushed_lsn| {
+            let manifest = Manifest { version: 1, flushed_lsn, ..Manifest::new() };
+            crate::core::engine_runtime::block_on(ManifestManager::new(dir.path()).save(&manifest)).unwrap();
+            load_from(dir.path())
+        };
+        assert_eq!(load_with(MAX_LSN).unwrap().unwrap().flushed_lsn, MAX_LSN);
+        for (flushed_lsn, shown) in [(MAX_LSN + 1, "9223372036854775808"), (u64::MAX, "18446744073709551615")] {
+            let err = load_with(flushed_lsn).unwrap_err();
+            let damaged = err.downcast_ref::<DamagedData>().expect("DamagedData");
+            assert_eq!(damaged.path, dir.path().join("MANIFEST"));
+            assert_eq!(
+                damaged.what,
+                format!("the manifest holds the flushed LSN {shown}, above 9223372036854775807, the highest LSN a log can reach")
+            );
+            assert_eq!(damaged.remedy, crate::storage::STORE_FILE_REMEDY);
+        }
     }
 
     // A path the operating system does not resolve is neither damage nor a

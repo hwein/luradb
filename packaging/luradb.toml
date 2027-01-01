@@ -54,7 +54,8 @@ api_key = "@GENERATED_ON_INSTALL@"
 # against the working directory; no two data paths may resolve to the same location.
 [storage]
 # Write-ahead log: a directory of segment files of about 64 MiB each, which the server
-# creates, writes and deletes; never change anything in it by hand. The path may be a
+# creates, writes and deletes; never change anything in it by hand
+# except as "Data the start cannot use" in INSTALL.md says. The path may be a
 # symlink, the segments then lie at its target. A log file of an earlier LuraDB version
 # at the path becomes such a directory on the first start; an earlier version does not
 # start on it. Default: luradb.wal
@@ -65,8 +66,9 @@ vlog_path = "/var/lib/luradb/luradb.vlog"
 sstable_dir = "/var/lib/luradb/sstables"
 # Directory of the system store, which keeps the users, API key hashes and permissions
 # apart from domain data. Its write-ahead log wal is a directory of segment files the
-# server creates, writes and deletes; never change anything in it by hand. wal may be a
-# symlink, the segments then lie at its target.
+# server creates, writes and deletes; never change anything in it by hand
+# except as "Data the start cannot use" in INSTALL.md says. wal may be a symlink,
+# the segments then lie at its target.
 # Default: luradb_sys beside the SSTable directory
 system_dir = "/var/lib/luradb/luradb_sys"
 # Writes waiting for the storage thread, which writes the write-ahead logs of all

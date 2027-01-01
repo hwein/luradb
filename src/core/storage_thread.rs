@@ -13,7 +13,7 @@
 //! (async backpressure) and await the result over a tokio `oneshot`.
 
 use crate::core::wal::{
-    log_location, segment_path, segments_in, wal_header, MIGRATING_SUFFIX, WAL_HEADER_LEN, WAL_MAGIC,
+    log_location, missing_segment, segment_path, segments_in, wal_header, MIGRATING_SUFFIX, WAL_HEADER_LEN, WAL_MAGIC,
 };
 #[cfg(test)]
 use crate::storage::test_trace;
@@ -763,9 +763,10 @@ fn create_segment(dir: &Path, n: u64, start_lsn: u64) -> std::io::Result<File> {
 }
 
 /// Opens the log directory at `path`, created if missing: removes the
-/// segments a checkpoint left half prepared, drops a last segment without
-/// records that follows another, refuses an unsafe-end marker beside any
-/// segment but the last, applies the last one's, and opens the last one.
+/// segments a checkpoint left half prepared, refuses a gap between segments,
+/// drops a last segment without records that follows another, refuses an
+/// unsafe-end marker beside any segment but the last, applies the last
+/// one's, and opens the last one.
 fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> {
     let location = log_location(path)?;
     if create_dir_if_missing(&location)? {
@@ -783,6 +784,10 @@ fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> 
     if segments.is_empty() {
         create_segment(&dir, 1, 0)?;
         segments = segments_in(&dir)?;
+    }
+    // Before an empty last segment goes, which may be what shows the gap.
+    if let Some(damaged) = missing_segment(&dir, &segments) {
+        return Err(damaged.into());
     }
     let (segment, file, start_lsn) = loop {
         let (segment, last) = segments.last().cloned().expect("a segment");
@@ -3023,6 +3028,22 @@ mod tests {
         assert_eq!(append_all(&mut state, WalTarget::Kv, &[b"next"])[0].0, kept.len() as u64);
         assert_eq!(state.wals[0].segment, 1);
         assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), [&kept[..], &framed(&[(1, b"next")])].concat());
+    }
+
+    // A gap in the segments stops the start before it removes the empty
+    // last segment that shows the gap.
+    #[test]
+    fn wal_chain_the_hub_refuses_a_missing_segment() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
+        let log = &wals[0].1;
+        write_segment(log, &wal_header(0));
+        std::fs::write(segment_path(log, 3), wal_header(0)).unwrap();
+
+        let Err(err) = open_state(&cfg(false, 64), &wals) else { panic!("the start must fail") };
+        let damaged = err.downcast_ref::<crate::storage::DamagedData>().unwrap_or_else(|| panic!("no damage: {err:#}"));
+        assert_eq!(damaged.path, std::fs::canonicalize(log).unwrap());
+        assert_eq!(names_in(log), ["00000001.wal", "00000003.wal"]);
     }
 
     // Segments a checkpoint left half prepared are removed at the start.

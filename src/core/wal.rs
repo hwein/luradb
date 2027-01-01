@@ -4,6 +4,7 @@ use crate::core::storage_thread::{
 };
 use crate::core::storage_thread::{StorageHandle, WalMark, WalPermit, WalSegments, WalTarget};
 use crate::storage::write_failures::IoFailures;
+use crate::storage::{DamagedData, WAL_REMEDY};
 #[cfg(test)]
 use crate::storage::write_failures::WriteFailures;
 use std::collections::VecDeque;
@@ -37,6 +38,10 @@ pub fn wal_header(start_lsn: u64) -> [u8; WAL_HEADER_LEN as usize] {
     header
 }
 
+/// The highest LSN a log can reach: a start that finds one above it stops, so
+/// that the counter cannot overflow.
+pub const MAX_LSN: u64 = i64::MAX as u64;
+
 /// Where the single-file log of an earlier version waits for recovery once
 /// its segment directory has taken its place: `<path>.migrating`.
 pub const MIGRATING_SUFFIX: &str = ".migrating";
@@ -55,8 +60,8 @@ fn segment_number(name: &OsStr) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The segments of the log directory `dir`, oldest first; a gap in their
-/// numbers is an error.
+/// The segments of the log directory `dir`, oldest first;
+/// [`missing_segment`] finds a gap in their numbers.
 pub(crate) fn segments_in(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     let mut segments = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -66,14 +71,16 @@ pub(crate) fn segments_in(dir: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
         }
     }
     segments.sort();
-    if let Some(pair) = segments.windows(2).find(|pair| pair[1].0 != pair[0].0 + 1) {
-        let missing = segment_path(dir, pair[0].0 + 1);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("the segment {} of the write-ahead log is missing", missing.display()),
-        ));
-    }
     Ok(segments)
+}
+
+/// The first gap in the numbers of `segments`, those of the log directory
+/// `dir`. Segments go oldest first, each removal synced: no crash leaves one.
+pub(crate) fn missing_segment(dir: &Path, segments: &[(u64, PathBuf)]) -> Option<DamagedData> {
+    let pair = segments.windows(2).find(|pair| pair[1].0 != pair[0].0 + 1)?;
+    let missing = segment_path(dir, pair[0].0 + 1);
+    let what = format!("the segment {} of the write-ahead log is missing", missing.display());
+    Some(DamagedData { path: dir.to_path_buf(), what, remedy: WAL_REMEDY.to_string() })
 }
 
 /// `path` with every symlink of its last component followed, also to a
@@ -130,6 +137,20 @@ pub enum WalError {
     Io(#[from] std::io::Error),
     #[error("A partial write to the WAL was detected. Expected to write {expected} bytes, but only wrote {wrote}. The WAL is now in an inconsistent state.")]
     PartialWrite { expected: usize, wrote: usize },
+    /// The log holds what no crash leaves behind; see [`Self::into_anyhow`].
+    #[error(transparent)]
+    Damaged(DamagedData),
+}
+
+impl WalError {
+    /// The error as `anyhow` carries it, with [`DamagedData`] itself as the
+    /// error: `?` would hide it from the exit code.
+    pub fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            WalError::Damaged(damaged) => anyhow::Error::new(damaged),
+            e => anyhow::Error::new(e),
+        }
+    }
 }
 
 /// Represents a single, parsed entry from the Write-Ahead Log.
@@ -182,6 +203,12 @@ pub struct WalReader {
     framed: bool,
     /// The log has this version's header.
     lsns_continue: bool,
+    /// The file read now, a segment or a single file.
+    path: PathBuf,
+    /// The start LSN in its header.
+    start_lsn: u64,
+    /// LSN of the record before the one read last in the same file.
+    before: Option<u64>,
     /// LSN of the record read last.
     lsn: u64,
     max_lsn: u64,
@@ -199,6 +226,9 @@ impl WalReader {
             file: None,
             framed: false,
             lsns_continue: false,
+            path: PathBuf::new(),
+            start_lsn: 0,
+            before: None,
             lsn: 0,
             max_lsn: 0,
             record: Vec::new().into_iter(),
@@ -216,8 +246,9 @@ impl WalReader {
         }
         let next = loop {
             match self.next_record().await {
-                Ok(None) if !self.rest.is_empty() => {
-                    if let Err(e) = self.open_next_segment().await {
+                Ok(None) => {
+                    let Some(segment) = self.rest.pop_front() else { break Ok(None) };
+                    if let Err(e) = self.open_segment(segment).await {
                         break Err(e);
                     }
                 }
@@ -242,19 +273,20 @@ impl WalReader {
         }
     }
 
-    /// Opens the next segment; its header must start at the last LSN of the
-    /// segment before, or of none for the first.
-    async fn open_next_segment(&mut self) -> Result<(), WalError> {
-        let Some(path) = self.rest.pop_front() else { return Ok(()) };
+    /// Opens the next segment, `path`; its header must start at the last LSN
+    /// of the segment before, or of none for the first.
+    async fn open_segment(&mut self, path: PathBuf) -> Result<(), WalError> {
         let first = self.segment.is_none();
         self.segment = Some(path.clone());
-        let mut file = BufReader::with_capacity(RECOVERY_READ_BUFFER, File::open(&path).await?);
+        self.path = path;
+        let mut file = BufReader::with_capacity(RECOVERY_READ_BUFFER, File::open(&self.path).await?);
         let start = match read_next::<{ WAL_HEADER_LEN as usize }>(&mut file).await? {
             Some(head) if head[..WAL_MAGIC.len()] == WAL_MAGIC => {
                 u64::from_be_bytes(head[WAL_MAGIC.len()..].try_into().expect("8 bytes"))
             }
             _ => return Err(invalid_data("the segment has no header of this version")),
         };
+        self.start_at(start)?;
         if first {
             (self.lsns_continue, self.max_lsn) = (true, start);
         } else if start != self.max_lsn {
@@ -265,6 +297,45 @@ impl WalReader {
         }
         (self.file, self.framed) = (Some(file), true);
         Ok(())
+    }
+
+    /// Takes `start` as the start LSN of the file at `self.path`.
+    fn start_at(&mut self, start: u64) -> Result<(), WalError> {
+        if start > MAX_LSN {
+            return Err(self.damaged(format!(
+                "the log starts after LSN {start}, above {MAX_LSN}, the highest LSN a log can reach"
+            )));
+        }
+        (self.start_lsn, self.before) = (start, None);
+        Ok(())
+    }
+
+    /// Checks the LSN of a record read in full, in a log that frames its
+    /// records.
+    fn check_lsn(&self) -> Result<(), WalError> {
+        let (lsn, start) = (self.lsn, self.start_lsn);
+        if lsn > MAX_LSN {
+            return Err(self.damaged(format!(
+                "a record has the LSN {lsn}, above {MAX_LSN}, the highest LSN a log can reach"
+            )));
+        }
+        let Some(before) = self.before.filter(|_| self.lsns_continue) else { return Ok(()) };
+        if lsn <= before {
+            return Err(self.damaged(format!(
+                "a record has the LSN {lsn}, but the record before it has the LSN {before}; the LSNs of a log only rise"
+            )));
+        }
+        if before <= start && lsn > start {
+            return Err(self.damaged(format!(
+                "a record has the LSN {lsn} behind a record at or below the header's LSN {start}; a log holds records \
+                 up to its header's LSN only as the rest of a cut back"
+            )));
+        }
+        Ok(())
+    }
+
+    fn damaged(&self, what: String) -> WalError {
+        WalError::Damaged(DamagedData { path: self.path.clone(), what, remedy: WAL_REMEDY.to_string() })
     }
 
     /// `e` with the name of the segment it happened in, of the same kind.
@@ -278,6 +349,12 @@ impl WalReader {
     }
 
     /// The entries of the next record, `None` at the end of the log.
+    ///
+    /// In a log of this version the LSNs of a file rise; gaps are allowed.
+    /// Records up to the header's LSN are the rest of a cut back that a crash
+    /// stopped between the new header and the cut, so none above it follows
+    /// them. Only a record read in full is checked: a torn end is no damage.
+    /// Logs of earlier formats are not checked for the order of their LSNs.
     async fn next_record(&mut self) -> Result<Option<Vec<(u64, WalEntry)>>, WalError> {
         let Some(file) = self.file.as_mut() else { return Ok(None) };
         // A clean end of the log can only fall before a record.
@@ -292,6 +369,10 @@ impl WalReader {
         };
         let mut entries = Vec::new();
         read_record(file, entry_type, self.lsn, &mut entries).await?;
+        if self.framed {
+            self.check_lsn()?;
+            self.before = Some(self.lsn);
+        }
         Ok(Some(entries))
     }
 
@@ -318,7 +399,7 @@ impl WalReader {
 /// first format has neither, and its records get the LSNs 1 to n in file
 /// order.
 pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
-    let mut reader = WalReader::empty();
+    let mut reader = WalReader { path: path.as_ref().to_path_buf(), ..WalReader::empty() };
     let mut file = match File::open(path.as_ref()).await {
         Ok(f) => BufReader::with_capacity(RECOVERY_READ_BUFFER, f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(reader),
@@ -337,7 +418,8 @@ pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
                     n => filled += n,
                 }
             }
-            reader.max_lsn = u64::from_be_bytes(start);
+            reader.start_at(u64::from_be_bytes(start))?;
+            reader.max_lsn = reader.start_lsn;
             reader.lsns_continue = true;
             true
         }
@@ -355,14 +437,33 @@ pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
 /// read as one log. A missing directory reads as an empty log; a torn
 /// record, a segment without this version's header or one that does not
 /// start where the one before ends fails the read and names the segment.
+///
+/// A missing segment, an LSN above [`MAX_LSN`] and a record out of order are
+/// [`WalError::Damaged`]. No crash is: records up to the header's LSN are
+/// read as the rest of a cut back it interrupted, and last segments without
+/// records behind another, as a checkpoint prepares them, are left out, not
+/// removed.
 pub async fn recover_dir(dir: impl AsRef<Path>) -> Result<WalReader, WalError> {
+    let dir = dir.as_ref();
     let mut reader = WalReader::empty();
-    reader.rest = match segments_in(dir.as_ref()) {
+    let mut segments = match segments_in(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(reader),
-        segments => segments?.into_iter().map(|(_, path)| path).collect(),
+        segments => segments?,
     };
-    if let Err(e) = reader.open_next_segment().await {
-        return Err(reader.in_segment(e));
+    if let Some(damaged) = missing_segment(dir, &segments) {
+        return Err(WalError::Damaged(damaged));
+    }
+    while let [_, .., (_, last)] = &segments[..] {
+        if std::fs::metadata(last)?.len() > WAL_HEADER_LEN {
+            break;
+        }
+        segments.pop();
+    }
+    reader.rest = segments.into_iter().map(|(_, path)| path).collect();
+    if let Some(first) = reader.rest.pop_front() {
+        if let Err(e) = reader.open_segment(first).await {
+            return Err(reader.in_segment(e));
+        }
     }
     Ok(reader)
 }
@@ -1764,6 +1865,195 @@ mod tests {
             std::fs::write(segment_path(&log, 3), wal_header(1)).unwrap();
             let err = recover_all(&log).await.unwrap_err();
             assert!(err.to_string().contains("00000002.wal of the write-ahead log is missing"), "{err}");
+        })
+    }
+
+    #[test]
+    fn wal_damage_kind_reaches_the_exit_code() {
+        use anyhow::Context;
+        let damaged = DamagedData { path: "/data/kv.wal/00000001.wal".into(), what: "x".into(), remedy: "y".into() };
+        let io = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        for (error, is_damage, code) in [(WalError::Damaged(damaged), true, 5), (WalError::Io(io), false, 1)] {
+            let error = Err::<(), _>(error.into_anyhow()).context("recover /data/kv.wal").unwrap_err();
+            assert_eq!(error.downcast_ref::<DamagedData>().is_some(), is_damage, "{error:#}");
+            assert_eq!(crate::server::exit_code(&error), code, "{error:#}");
+        }
+    }
+
+    /// Fails unless the log at `log` stops the read as damage of `path`, for
+    /// a reason that contains `what`.
+    async fn assert_damaged(log: &Path, path: &Path, what: &str) {
+        let error = recover_all(log).await.expect_err(what).into_anyhow();
+        let damaged = error.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage, {what}: {error:#}"));
+        assert_eq!(damaged.path, path, "{what}");
+        let text = error.to_string();
+        assert!(text.contains(what) && text.ends_with(&format!("; {WAL_REMEDY}")), "{what} missing in {text}");
+    }
+
+    /// The LSNs of the log at `log` and its highest one.
+    async fn recovered_lsns(log: &Path) -> (Vec<u64>, u64) {
+        let recovered = recover_all(log).await.unwrap();
+        (recovered.entries.iter().map(|(lsn, _)| *lsn).collect(), recovered.max_lsn)
+    }
+
+    /// `header`, then a record under each of `lsns`.
+    fn log_behind(header: &[u8], lsns: &[u64]) -> Vec<u8> {
+        let mut log = header.to_vec();
+        for lsn in lsns {
+            log.extend_from_slice(&lsn.to_be_bytes());
+            log.extend_from_slice(&delete_record(b"k"));
+        }
+        log
+    }
+
+    // The LSNs of a file rise, and records up to the header's LSN, the rest
+    // of a cut back, have none above it behind them. A torn end is no damage,
+    // whatever LSN its frame holds.
+    #[test]
+    fn wal_order_a_record_at_or_below_the_one_before_stops_the_read() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let rest = |lsn| format!("a record has the LSN {lsn} behind a record at or below the header's LSN 9; a log");
+            let fallen = |lsn, before| {
+                format!("a record has the LSN {lsn}, but the record before it has the LSN {before}; the LSNs of a log only rise")
+            };
+            for (lsns, what) in [
+                (&[10, 3, 11][..], fallen(3, 10)),
+                (&[10, 10], fallen(10, 10)),
+                (&[10, 11, 10], fallen(10, 11)),
+                (&[7, 5], fallen(5, 7)),
+                (&[9, 9], fallen(9, 9)),
+                (&[3, 11], rest(11)),
+                (&[9, 10], rest(10)),
+                (&[5, 10, 7], rest(10)),
+            ] {
+                let log = write_log(&dir, &log_behind(&wal_header(9), lsns));
+                assert_damaged(&log, &log, &what).await;
+            }
+            for (lsns, max_lsn) in [(&[5, 9][..], 9), (&[8, 9], 9), (&[10, 11], 11), (&[10, 12], 12)] {
+                let log = write_log(&dir, &log_behind(&wal_header(9), lsns));
+                assert_eq!(recovered_lsns(&log).await, (lsns.to_vec(), max_lsn));
+            }
+
+            let whole = log_behind(&wal_header(9), &[10]);
+            let low = log_behind(&[], &[3]);
+            for (end, expected) in [
+                (&low[..low.len() - 1], None),
+                (&low[..5], None),
+                (&[0; 24], Some("Invalid WAL entry type")),
+            ] {
+                let err = recover_all(write_log(&dir, &[&whole[..], end].concat())).await.unwrap_err();
+                let WalError::Io(io) = &err else { panic!("a torn end is no damage: {err}") };
+                match expected {
+                    Some(text) => assert!(io.to_string().contains(text), "{io}"),
+                    None => assert_eq!(io.kind(), std::io::ErrorKind::UnexpectedEof, "{io}"),
+                }
+            }
+        })
+    }
+
+    // Each segment is checked against its own header; gaps are allowed, and
+    // a log of an earlier format may start again at a lower LSN.
+    #[test]
+    fn wal_order_segments_gaps_and_earlier_formats() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let first = log_behind(&wal_header(0), &[1, 2]);
+            let log = write_segments(&dir, &[first.clone(), log_behind(&wal_header(2), &[4, 3])]);
+            let what = "a record has the LSN 3, but the record before it has the LSN 4";
+            assert_damaged(&log, &segment_path(&log, 2), what).await;
+            let log = write_segments(&dir, &[first, log_behind(&wal_header(2), &[3, 5])]);
+            assert_eq!(recovered_lsns(&log).await, (vec![1, 2, 3, 5], 5));
+
+            let log = write_log(&dir, &log_of(&[(10, &delete_record(b"a")), (12, &delete_record(b"b"))]));
+            assert_eq!(recovered_lsns(&log).await, (vec![10, 12], 12));
+            let log = write_log(&dir, &log_behind(&PREVIOUS_WAL_MAGIC, &[10, 3]));
+            assert_eq!(recovered_lsns(&log).await, (vec![10, 3], 10));
+        })
+    }
+
+    #[test]
+    fn wal_lsn_limit_above_the_highest_lsn_stops_the_read() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let below = wal_header(MAX_LSN - 1);
+            for (log, lsns) in [
+                (wal_header(MAX_LSN).to_vec(), vec![]),
+                (log_behind(&below, &[MAX_LSN]), vec![MAX_LSN]),
+                (log_behind(&PREVIOUS_WAL_MAGIC, &[MAX_LSN]), vec![MAX_LSN]),
+            ] {
+                assert_eq!(recovered_lsns(&write_log(&dir, &log)).await, (lsns, MAX_LSN));
+            }
+
+            let header = |lsn: u64| format!("the log starts after LSN {lsn}, above 9223372036854775807, the highest LSN a log can reach");
+            let record = |lsn: u64| format!("a record has the LSN {lsn}, above 9223372036854775807, the highest LSN a log can reach");
+            for (log, what) in [
+                (wal_header(MAX_LSN + 1).to_vec(), header(9223372036854775808)),
+                (wal_header(u64::MAX).to_vec(), header(18446744073709551615)),
+                (log_behind(&below, &[MAX_LSN + 1]), record(9223372036854775808)),
+                (log_behind(&below, &[u64::MAX]), record(18446744073709551615)),
+                (log_behind(&PREVIOUS_WAL_MAGIC, &[MAX_LSN + 1]), record(9223372036854775808)),
+            ] {
+                let log = write_log(&dir, &log);
+                assert_damaged(&log, &log, &what).await;
+            }
+
+            let too_high = wal_header(MAX_LSN + 1).to_vec();
+            let log = write_segments(&dir, std::slice::from_ref(&too_high));
+            assert_damaged(&log, &segment_path(&log, 1), &header(MAX_LSN + 1)).await;
+            let second = log_behind(&too_high, &[MAX_LSN + 2]);
+            let log = write_segments(&dir, &[log_behind(&wal_header(0), &[1]), second]);
+            assert_damaged(&log, &segment_path(&log, 2), &header(MAX_LSN + 1)).await;
+        })
+    }
+
+    // Nothing of the log is removed by a read: neither beside a gap nor an
+    // empty last segment that is left out.
+    #[test]
+    fn wal_chain_a_missing_segment_stops_the_read_and_an_empty_last_one_is_left_out() {
+        crate::core::engine_runtime::block_on(async {
+            let one = log_behind(&wal_header(0), &[1]);
+            let empty = |start| wal_header(start).to_vec();
+            let cases = [
+                (vec![(1, one.clone()), (3, log_behind(&wal_header(1), &[2]))], Err("00000002.wal")),
+                (vec![(1, one.clone()), (3, empty(0))], Err("00000002.wal")),
+                (vec![(2, one.clone()), (3, empty(1)), (5, empty(1)), (7, empty(1))], Err("00000004.wal")),
+                (vec![(1, log_behind(&wal_header(0), &[1, 2])), (2, empty(0))], Ok((vec![1, 2], 2))),
+                (vec![(1, one.clone()), (2, empty(1))], Ok((vec![1], 1))),
+                (vec![(4, one.clone()), (5, empty(0)[..11].to_vec())], Ok((vec![1], 1))),
+                (vec![(1, one.clone()), (2, empty(0)), (3, empty(0))], Ok((vec![1], 1))),
+                (vec![(1, empty(7))], Ok((vec![], 7))),
+                (vec![(1, empty(7)), (2, empty(0))], Ok((vec![], 7))),
+            ];
+            for (segments, expected) in cases {
+                let dir = TempDir::new().unwrap();
+                let log = dir.path().join("log");
+                std::fs::create_dir(&log).unwrap();
+                for (n, bytes) in &segments {
+                    std::fs::write(segment_path(&log, *n), bytes).unwrap();
+                }
+                match expected {
+                    Ok(read) => assert_eq!(recovered_lsns(&log).await, read),
+                    Err(missing) => {
+                        let what = format!("the segment {} of the write-ahead log is missing", log.join(missing).display());
+                        assert_damaged(&log, &log, &what).await;
+                    }
+                }
+                for (n, bytes) in &segments {
+                    assert_eq!(&std::fs::read(segment_path(&log, *n)).unwrap(), bytes);
+                }
+            }
+
+            // One byte behind the header is a torn record, not an empty segment.
+            let dir = TempDir::new().unwrap();
+            let log = write_segments(&dir, &[one, [&wal_header(1)[..], &[0]].concat()]);
+            let err = recover_all(&log).await.unwrap_err();
+            assert!(matches!(&err, WalError::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof), "{err}");
+            assert!(err.to_string().contains("00000002.wal"), "{err}");
+
+            // A missing directory is an empty log, an unreadable one is not.
+            assert!(recover_dir(dir.path().join("missing")).await.unwrap().next().await.is_none());
+            assert!(recover_dir(segment_path(&log, 1)).await.is_err());
         })
     }
 

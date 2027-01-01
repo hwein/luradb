@@ -110,6 +110,26 @@ pub const STORE_FILE_REMEDY: &str = "put the file back if it was moved or lost i
     otherwise restore backups into a server with a new data directory and keep backup.dir (see \"Data the start \
     cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
 
+/// The way out of damage to a write-ahead log.
+pub const WAL_REMEDY: &str = "put the segment back if it was moved or lost in a copy; for a log under the paths of \
+    [json] or [rel], [json] enabled = false or [rel] enabled = false starts the server without that engine; moving the \
+    log directory aside starts the server without the writes in it that the data files do not hold yet, \
+    which are then lost, changes to users, keys and permissions among them; otherwise restore backups into a server with \
+    a new data directory and keep backup.dir (see \"Data the start cannot use\" in packaging/INSTALL.md of the LuraDB \
+    source repository)";
+
+/// [`WAL_REMEDY`] for a change of the shard count, which reads the logs of
+/// disabled engines too.
+pub const MIGRATION_WAL_REMEDY: &str = "the shard count is unchanged; put the segment back if it was moved or lost in \
+    a copy, otherwise start the server without --migrate-shards and follow the way out its start names (see \"Data the \
+    start cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of a key of no domain in the data files while the shard count
+/// changes.
+pub const MIGRATION_KEY_REMEDY: &str = "the shard count is unchanged; for the new shard count, restore backups into a \
+    server with a new data directory and that shard count (see \"Data the start cannot use\" in packaging/INSTALL.md of \
+    the LuraDB source repository)";
+
 /// The way out of an unreadable user or permission record.
 pub const AUTH_RECORD_REMEDY: &str = "restore backups from before the damage into a server with a new data directory \
     and keep backup.dir, with include_auth to bring back users and grants, or without it and create them again by hand \

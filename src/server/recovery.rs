@@ -11,6 +11,7 @@ use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine, Recovery};
 use crate::storage::file_manager::FileManager;
 use crate::storage::manifest::ManifestManager;
 use crate::storage::vlog::{refuse_damaged_store, VLog};
+use crate::storage::{DamagedData, WAL_REMEDY};
 use anyhow::Context;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,10 +40,9 @@ pub(crate) async fn open_sharded(
     }
     let owner_of = |lsn: u64, entry: &WalEntry| {
         owner(entry.key(), shards).ok_or_else(|| {
-            anyhow::anyhow!(
-                "record {lsn} holds the key '{}', which belongs to no domain",
-                String::from_utf8_lossy(entry.key())
-            )
+            let what =
+                format!("record {lsn} holds the key '{}', which belongs to no domain", entry.key().escape_ascii());
+            DamagedData { path: files.wal.clone(), what, remedy: WAL_REMEDY.to_string() }.into()
         })
     };
     LsmStorageEngine::replay_wal(&files.wal, &instances, owner_of)
@@ -218,6 +218,29 @@ mod tests {
                 .err()
                 .expect("the recovery must fail");
             assert!(format!("{err:#}").contains("'hub-probe', which belongs to no domain"), "{err:#}");
+        })
+    }
+
+    #[test]
+    fn domainless_key_in_the_log_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let files = files(dir.path());
+            let engine = single(&files).await;
+            engine.put(b"hub-probe\xff", b"v").await.unwrap();
+            engine.stop_background_tasks().await;
+            drop(engine);
+
+            let hub = TestHub::start(&[(WalTarget::Kv, &files.wal)]);
+            let err = open_sharded(&files, 2, || hub.wal(WalTarget::Kv), LsmEngineOptions::default)
+                .await
+                .err()
+                .expect("the recovery must fail");
+            let damaged = err.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage: {err:#}"));
+            assert_eq!(damaged.path, files.wal);
+            assert_eq!(damaged.what, r"record 1 holds the key 'hub-probe\xff', which belongs to no domain");
+            assert_eq!(damaged.remedy, WAL_REMEDY);
+            assert_eq!(crate::server::exit_code(&err), 5);
         })
     }
 

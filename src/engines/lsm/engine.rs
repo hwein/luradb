@@ -24,7 +24,7 @@ use crate::engines::StorageEngine;
 use crate::core::coop::YieldEvery;
 use crate::core::events::{stream_epoch, Resume, SeqRing};
 use crate::core::io_engine::IoEngine;
-use crate::core::wal::{WalEntry, WriteAheadLog};
+use crate::core::wal::{WalEntry, WalError, WriteAheadLog};
 use crate::storage::vlog::{discover_generations, generation_path, VLog, VLogError};
 use crate::storage::sstable::{SSTableBuilder, SSTableReader};
 use crate::storage::format::VersionState;
@@ -758,11 +758,11 @@ impl LsmStorageEngine {
         // `done` is the LSN of the last record read in full: every instance
         // has applied all of its entries up to it.
         let (mut done, mut current, mut max_lsn) = (0, 0, 0);
-        for mut log in crate::core::wal::recover_path(path).await? {
+        for mut log in crate::core::wal::recover_path(path).await.map_err(WalError::into_anyhow)? {
             let flushed: Vec<Option<u64>> =
                 instances.iter().map(|instance| log.lsns_continue().then(|| instance.flushed_lsn())).collect();
             while let Some(next) = log.next().await {
-                let (lsn, entry) = next?;
+                let (lsn, entry) = next.map_err(WalError::into_anyhow)?;
                 if lsn != current {
                     (done, current) = (current, lsn);
                 }
@@ -9182,6 +9182,21 @@ mod tests {
             assert_eq!(std::fs::read(&wal_path).unwrap(), crate::core::wal::wal_header(50));
             engine.put(b"next", b"v").await.unwrap();
             assert_eq!(engine.last_applied_lsn(), 51);
+        })
+    }
+
+    // A flushed LSN near the end of the LSNs would let the next writes
+    // overflow the counter: the engine does not open.
+    #[test]
+    fn wal_lsn_limit_an_engine_does_not_open_above_the_highest_lsn() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            drop(engine_split(dir.path()).await.unwrap());
+            let manifest = Manifest { version: 2, flushed_lsn: u64::MAX - 1, ..Manifest::new() };
+            ManifestManager::new(dir.path().join("sst")).save(&manifest).await.unwrap();
+
+            let err = engine_split(dir.path()).await.err().expect("the engine must not open");
+            assert!(err.downcast_ref::<crate::storage::DamagedData>().is_some(), "{err:#}");
         })
     }
 

@@ -10,7 +10,7 @@ use crate::engines::lsm::memtable::Value;
 use crate::engines::lsm::version::Version;
 use crate::storage::format::{self, CachedValue, VersionState};
 use crate::storage::sstable::SSTableReader;
-use crate::storage::vlog::{checked_value, read_failure, VLogError};
+use crate::storage::vlog::{checked_value, read_failure, VLog, VLogError};
 use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicUsize};
@@ -35,6 +35,15 @@ fn is_expired(expire_at: Option<u64>) -> bool {
 /// packs it into the high 48 bits (`last_modified_at`).
 fn hlc_physical_ms(ts: Timestamp) -> u64 {
     HLCTimestamp::new(ts.as_u64()).physical()
+}
+
+/// The generation `file_id` of `version`, which holds a value of `len` bytes;
+/// `None` for an empty value: a cleanup may have deleted the one it names.
+fn value_log(version: &Version, file_id: u32, len: usize) -> Result<Option<&Arc<VLog>>, VLogError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    version.vlog.get(&file_id).map(Some).ok_or(VLogError::UnknownGeneration { id: file_id })
 }
 
 /// A read plus the stamp of the version it found; a tombstoned or expired
@@ -183,11 +192,7 @@ impl<'a> LsmReader<'a> {
     /// as long as the version holds it. Fails for bytes that do not match
     /// `checksum`.
     async fn read_vlog(&self, file_id: u32, offset: u64, len: usize, checksum: u32) -> Result<Vec<u8>> {
-        let vlog = self
-            .version
-            .vlog
-            .get(&file_id)
-            .ok_or(VLogError::UnknownGeneration { id: file_id })?;
+        let Some(vlog) = value_log(&self.version, file_id, len)? else { return Ok(Vec::new()) };
         let value = vlog.read_async(offset, len).await.map_err(|e| read_failure(vlog.path(), offset, len, e))?;
         checked_value(vlog.path(), offset, value, checksum)
     }
@@ -608,9 +613,14 @@ impl RawScan<'_> {
         let (value, expire_at) = match head.meta {
             Stored::Value(bytes, expire_at) => (RawValue::Bytes(bytes), expire_at),
             Stored::Pointer { file_id, offset, len, expire_at, checksum } => {
-                let vlog = self.version.vlog.get(&file_id).ok_or(VLogError::UnknownGeneration { id: file_id })?;
-                let bytes = vlog.read(offset, len).map_err(|e| read_failure(vlog.path(), offset, len, e))?;
-                (RawValue::Bytes(checked_value(vlog.path(), offset, bytes, checksum)?), expire_at)
+                let bytes = match value_log(self.version, file_id, len)? {
+                    Some(vlog) => {
+                        let bytes = vlog.read(offset, len).map_err(|e| read_failure(vlog.path(), offset, len, e))?;
+                        checked_value(vlog.path(), offset, bytes, checksum)?
+                    }
+                    None => Vec::new(),
+                };
+                (RawValue::Bytes(bytes), expire_at)
             }
             Stored::Null => (RawValue::Null, 0),
             Stored::Tombstone => (RawValue::Tombstone, 0),

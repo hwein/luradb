@@ -9331,6 +9331,44 @@ pub(crate) mod tests {
         })
     }
 
+    // A cleanup leaves the pointer of an empty value as it is and deletes the
+    // generation it names.
+    #[test]
+    fn value_checksum_an_empty_value_outlives_the_generation_it_names() {
+        crate::core::engine_runtime::block_on(async {
+            let options = || LsmEngineOptions {
+                engine: LsmEngineConfig { vlog_inline_threshold: 0, ..Default::default() },
+                ..Default::default()
+            };
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut engine = Arc::new(engine_split_with(dir.path(), options()).await.unwrap());
+            // On to generation 2: every start creates generation 1 anew.
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            let stored = [(b"big".to_vec(), vlog_value(b'b')), (b"empty".to_vec(), Vec::new())];
+            for (key, value) in &stored {
+                engine.put(key, value).await.unwrap();
+            }
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            assert!(!generation_path(&dir.path().join("vlog").join("vlog.log"), 2).exists());
+
+            for restarted in [false, true] {
+                if restarted {
+                    engine.shutdown().await;
+                    drop(engine);
+                    engine = Arc::new(engine_split_with(dir.path(), options()).await.unwrap());
+                }
+                for (key, value) in &stored {
+                    assert_eq!(engine.get(key).await.unwrap().as_ref(), Some(value));
+                }
+                let snapshot = engine.snapshot().await;
+                let reader = engine.build_reader();
+                let exported = reader.export_raw(snapshot.snapshot()).unwrap().map(|entry| entry.unwrap());
+                let exported: Vec<_> = exported.map(|entry| (entry.key, entry.value)).collect();
+                assert_eq!(exported, stored.clone().map(|(key, value)| (key, RawValue::Bytes(value))));
+            }
+        })
+    }
+
     // A value log that is no value log, one of another generation and one
     // with a damaged header each stop the open and stay as they are.
     #[test]

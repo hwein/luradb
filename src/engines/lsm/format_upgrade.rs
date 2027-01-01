@@ -337,14 +337,15 @@ fn convert_entries(entries: Vec<legacy::Entry>, logs: &HashMap<u32, OldLog>, vlo
     Ok(converted)
 }
 
-/// `pointer` into the copy of its value log, with the checksum of its value.
+/// `pointer` into the copy of its value log, with the checksum of its value;
+/// one to no bytes as it is.
 fn convert_pointer(
     pointer: legacy::ValuePointer,
     logs: &HashMap<u32, OldLog>,
     vlog_path: &Path,
 ) -> Result<ValuePointer> {
     let legacy::ValuePointer { file_id, value_offset, value_len, expire_at } = pointer;
-    if file_id == 0 {
+    if file_id == 0 || value_len == 0 {
         return Ok(ValuePointer { value_offset, expire_at, file_id, value_len, checksum: 0 });
     }
     let Some(log) = logs.get(&file_id) else {
@@ -453,6 +454,7 @@ fn step(_dir: &Path) -> Result<()> {
 pub(crate) mod tests {
     use super::*;
     use crate::engines::lsm::engine::tests::{damage, engine_split, flip_bit, flush_new_table, gc_always, vlog_value};
+    use crate::engines::lsm::key::Timestamp;
     use crate::engines::lsm::reader::GetResult;
     use crate::engines::StorageEngine;
     use crate::core::engine_runtime::block_on;
@@ -842,6 +844,24 @@ pub(crate) mod tests {
             assert!(text.contains("does not match its checksum"), "{text}");
             assert_reads(&engine, &[(b"a", Some(b"alpha"))]).await;
         })
+    }
+
+    // A cleanup of the previous version may have deleted the value log an
+    // empty value names.
+    #[test]
+    fn format_upgrade_converts_an_empty_value_whose_value_log_is_gone() {
+        let convert = |value_len| {
+            let pointer = legacy::ValuePointer { file_id: 3, value_offset: 40, value_len, expire_at: 7 };
+            let (user_key, timestamp) = (b"k".to_vec(), Timestamp::new(5));
+            let entry = legacy::Entry { user_key, timestamp, value: legacy::DataBlockValue::Pointer(pointer) };
+            convert_entries(vec![entry], &HashMap::new(), Path::new("vlog.log"))
+        };
+        let empty = ValuePointer { value_offset: 40, expire_at: 7, file_id: 3, value_len: 0, checksum: 0 };
+        let key = InternalKey::new(b"k".to_vec(), Timestamp::new(5)).encode();
+        assert_eq!(convert(0).unwrap(), [(key, DataBlockValue::Pointer(empty))]);
+        let (path, text) = damage(convert(1).unwrap_err());
+        assert_eq!(path, Path::new("vlog.log.3"));
+        assert!(text.contains("the value log is missing, but an SSTable names a value in it"), "{text}");
     }
 
     async fn assert_collected_store(dir: &TempDir, values: &[u8]) {

@@ -89,6 +89,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** Checksums over SSTables, values and manifests report damaged data with its file; a start stops on it with exit code 5.
 - A crash after a failed save of a manifest no longer loses confirmed writes.
 - The value log cleanup no longer loses stored values when it cannot read an SSTable for a moment, for example with too many files open.
+- With `lsm.vlog_inline_threshold = 0`, keys with an empty value stay readable after a value log cleanup.
 - Admins from [[auth.admins]] keep their creation time across restarts.
 
 ### Security

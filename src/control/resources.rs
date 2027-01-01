@@ -630,13 +630,12 @@ pub struct ResourceWatch {
 }
 
 impl ResourceWatch {
-    /// The first step of a start, before any recovery: creates every data
-    /// directory, relative ones under `base`, and the parents of the data
-    /// files; finds the volumes they lie on and resolves the thresholds on
-    /// each; refuses one without room for the recovery ([`check_room`]);
-    /// resolves the memory budget; then starts a probe thread per volume, paced by
-    /// `ticker`. Returns the watch, whose state stays normal until its first
-    /// [`Self::tick`], and its start lines.
+    /// Before any recovery: creates every data directory, relative ones under
+    /// `base`, and the parents of the data files; finds the volumes they lie
+    /// on and resolves the thresholds on each; refuses one without room for
+    /// the recovery ([`check_room`]); resolves the memory budget; then starts
+    /// a probe thread per volume, paced by `ticker`. Returns the watch, whose
+    /// state stays normal until its first [`Self::tick`], and its start lines.
     pub fn start(
         config: &LuraConfig,
         base: &Path,

@@ -9461,7 +9461,7 @@ pub(crate) mod tests {
     }
 
     /// A SET record of `key` and `value` stamped `timestamp`, without expiry.
-    fn set_record(timestamp: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+    pub(crate) fn set_record(timestamp: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
         let mut record = vec![1u8];
         record.extend_from_slice(&timestamp.to_be_bytes());
         record.extend_from_slice(&(key.len() as u32).to_be_bytes());

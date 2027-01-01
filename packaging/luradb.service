@@ -24,8 +24,8 @@ LimitNOFILE=65536
 LimitMEMLOCK=infinity
 # Exit code 3: the disk failed to make written data durable (fsync); the restart
 # recovers every confirmed write from the write-ahead log. Exit code 4: a volume lacks
-# the free space the recovery needs; no restart until space is freed and the service is
-# started again.
+# the free space the recovery or the conversion of older data needs; no restart until
+# space is freed and the service is started again. --migrate-shards also exits with it.
 # Exit code 5: data the start needs is missing, unreadable or inconsistent; no restart, the error names the file or record and the way out.
 # Exit code 5 also covers data of a newer data format.
 Restart=on-failure

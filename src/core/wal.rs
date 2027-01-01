@@ -766,10 +766,10 @@ pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
 /// A missing segment, an LSN above [`MAX_LSN`], a record out of order, an
 /// unreadable record of a confirmed write, a segment of this version that
 /// does not start where the one before ends and one with the header of a
-/// newer version are [`WalError::Damaged`]. No
-/// crash is: records up to the header's LSN are read as the rest of a cut
-/// back it interrupted, last segments without records behind another, as a
-/// checkpoint prepares them, are left out, and the end it cut off is skipped
+/// newer version are [`WalError::Damaged`]. No crash is: records up to the
+/// header's LSN are read as the rest of a cut back it interrupted, last
+/// segments without records behind another, as a checkpoint prepares them,
+/// are left out, and the end it cut off is skipped
 /// ([`WalReader::skipped_end`]). Nothing is removed.
 pub async fn recover_dir(dir: impl AsRef<Path>) -> Result<WalReader, WalError> {
     let dir = dir.as_ref();

@@ -128,7 +128,7 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     #[cfg(test)]
     let probe = &*super::test_hook::probe(&config.storage.system_dir);
     let base = std::env::current_dir().context("reading the working directory")?;
-    resources::check_room(probe,&resources::stores_to_rewrite(config, &base))?;
+    resources::check_room(probe, &resources::stores_to_rewrite(config, &base))?;
 
     let (mut storage_thread, hub) = start_storage_thread(config, Default::default())?;
     let opened = system::open_with_wal(system_dir, WriteAheadLog::with_storage_handle(hub.clone(), WalTarget::Sys)).await;
@@ -520,10 +520,11 @@ mod tests {
     use super::super::{test_hook, Server};
     use super::*;
     use crate::control::resources::{tests::{FakeProbe, GB}, NoRoomToRecover};
-    use crate::storage::NEWER_DATA_REMEDY;
     use crate::control::slots::domain_name_for_shard;
     use crate::engines::lsm::domain::fnv64;
+    use crate::engines::lsm::engine::tests::set_record;
     use crate::engines::lsm::hlc::{HLCTimestamp, HybridLogicalClock};
+    use crate::storage::NEWER_DATA_REMEDY;
     use serde_json::{json, Value};
     use std::future::Future;
     use std::net::SocketAddr;
@@ -1149,8 +1150,69 @@ mod tests {
         serve(cfg(), assert_table_has_three_rows);
     }
 
+    /// A data directory as the previous version leaves it when its change
+    /// from two data shards to one stops after the first data root: that
+    /// root holds the new layout, it waits in the others, and only the log of
+    /// the system store holds the marker. Every store has the previous format.
+    fn interrupted_by_the_previous_version() -> tempfile::TempDir {
+        let dir = old_data_directory();
+        let cfg = config(dir.path(), 0);
+        let roots = roots(engine_files(&cfg).iter().map(|(_, files)| files));
+        let marker = Marker { shards: 1, staging: "migrate_20260101T000000Z".to_string(), roots };
+        for root in &marker.roots {
+            let staging = root.join(&marker.staging);
+            std::fs::create_dir(&staging).unwrap();
+            std::fs::rename(layout::shard_dir(root, 0), layout::shard_dir(&staging, 0)).unwrap();
+            for k in 0..2 {
+                mark(&layout::shard_dir(root, k), "old");
+            }
+        }
+        swap(&marker.roots[0], &marker.roots[0].join(&marker.staging), 1).unwrap();
+
+        let segment = last_segment(&Path::new(&cfg.storage.system_dir).join(system::WAL_FILE));
+        let mut log = std::fs::read(&segment).unwrap();
+        assert!(log.starts_with(&wal::UNCHECKED_WAL_MAGIC));
+        let lsn = u64::from_be_bytes(log[8..].try_into().unwrap());
+        // Stamps right above the highest one in the store.
+        let stamp = 117_884_634_754_842_624;
+        let count = set_record(stamp + 1, b"__sys:meta:shards", b"2");
+        let migration = set_record(stamp + 2, b"__sys:meta:migration", &serde_json::to_vec(&marker).unwrap());
+        log.extend(wal::unchecked_frames(&[(lsn + 1, &count), (lsn + 2, &migration)]));
+        std::fs::write(&segment, log).unwrap();
+        dir
+    }
+
+    // Whether or not a refused start has converted the system store before the
+    // tool runs. The tool moves the stores of the engines without opening
+    // them; the next start converts those.
     #[test]
     fn migrate_format_an_interrupted_migration_of_the_previous_version_is_finished() {
+        for start_first in [true, false] {
+            let dir = interrupted_by_the_previous_version();
+            let cfg = || config(dir.path(), 0);
+            let system = Path::new(&cfg().storage.system_dir).join("sstables/MANIFEST");
+            let engines = || engine_files(&cfg()).map(|(_, files)| layout::shard_dir(&files.sstables, 0).join("MANIFEST"));
+            assert!(!is_converted(&system));
+            if start_first {
+                let err = refused_start(cfg());
+                assert!(format!("{err:#}").contains("shard migration incomplete — rerun the migration tool"), "{err:#}");
+                assert!(!data_format_file(&cfg()).exists());
+            }
+
+            migrate_shards(&cfg(), 1).unwrap();
+            assert_marked(&cfg());
+            assert!(is_converted(&system));
+            assert_eq!(engines().map(is_converted), [false; 3]);
+            assert!(staging_left(&roots(engine_files(&cfg()).iter().map(|(_, files)| files))).is_empty());
+            serve(cfg(), assert_table_has_three_rows);
+            assert_eq!(engines().map(is_converted), [true; 3]);
+        }
+    }
+
+    // The same by the tool of this version, which converts the stores it
+    // builds: it marks the data directory only once it has finished.
+    #[test]
+    fn migrate_format_an_interrupted_migration_marks_once_it_is_finished() {
         let dir = old_data_directory();
         let cfg = || config(dir.path(), 0);
         let root = std::fs::canonicalize(&cfg().storage.sstable_dir).unwrap();

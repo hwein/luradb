@@ -1,14 +1,13 @@
 //! The control-plane thread: refuses data of a newer version, starts the
-//! storage hub and the system store,
-//! moves an old data directory into the shard layout, recovers every
-//! engine's write-ahead log onto the data shards' instances, starts the
-//! shards and releases them once the control plane is attached to all of
-//! them. It then serves the requests without a domain and the shared-memory
-//! clients, drops the write-ahead log segments the SSTables hold and, at the
-//! end, stops the log janitor, the backup schedules and the running backup or
-//! restore, then shared memory, drains the shards, truncates each write-ahead
-//! log whose engine flushed on every shard to one empty segment, and stops
-//! the hub.
+//! storage hub and the system store, moves an old data directory into the
+//! shard layout, recovers every engine's write-ahead log onto the data
+//! shards' instances, starts the shards and releases them once the control
+//! plane is attached to all of them. It then serves the requests without a
+//! domain and the shared-memory clients, drops the write-ahead log segments
+//! the SSTables hold and, at the end, stops the log janitor, the backup
+//! schedules and the running backup or restore, then shared memory, drains
+//! the shards, truncates each write-ahead log whose engine flushed on every
+//! shard to one empty segment, and stops the hub.
 
 use super::{
     layout,

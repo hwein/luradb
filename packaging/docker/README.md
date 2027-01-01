@@ -128,6 +128,8 @@ stays stopped. LuraDB stops with its own exit code in three cases:
 - **4:** at the start, a volume has less free space than the recovery or the
   conversion of older data needs (`not enough free disk space to recover`).
   Every further start fails the same way until space is freed.
+  --migrate-shards also stops with exit code 4 when a volume lacks the room
+  for the conversion.
 - **5:** at the start, data the start needs is missing, unreadable or
   inconsistent (`unusable data in <path>: …`). Every further start stops
   the same way; the message names the file or record and the way out, see

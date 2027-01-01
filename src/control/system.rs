@@ -235,7 +235,7 @@ mod tests {
     use super::*;
     use crate::core::storage_thread::{TestHub, WalTarget};
 
-/// Fails unless the data format file in `dir` stops the start with
+    /// Fails unless the data format file in `dir` stops the start with
     /// exactly `what` and `remedy`.
     fn assert_format_refused(dir: &Path, what: &str, remedy: &str) {
         let err = check_data_format(dir).expect_err(what);

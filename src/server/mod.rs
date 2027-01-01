@@ -3346,6 +3346,35 @@ mod tests {
         assert_marked(&config());
     }
 
+    // A mark that fails finds every log cut back already: none holds the
+    // record it had at the start.
+    #[test]
+    fn data_format_the_mark_follows_the_cut_back_of_every_log() {
+        use crate::storage::test_fault;
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || {
+            let mut cfg = test_config(dir.path());
+            (cfg.json.enabled, cfg.rel.enabled) = (true, true);
+            cfg
+        };
+        serve_on(config(), dir.path(), |_| async {});
+        std::fs::remove_file(data_format_file(&config())).unwrap();
+        let logs = [config().storage.wal_path, config().json.wal_path, config().rel.wal_path].map(PathBuf::from);
+        for log in &logs {
+            append_delete_record(log, head_lsn(log) + 1, &key_in_default("d", "k"));
+            assert!(!holds_only_its_header(log), "{}", log.display());
+        }
+
+        let temporary = data_format_file(&config()).with_extension("tmp");
+        test_fault::fail_writes_of(&temporary);
+        let err = halted_start(config(), dir.path());
+        test_fault::allow_writes_of(&temporary);
+        assert!(format!("{err:#}").contains(&temporary.display().to_string()), "{err:#}");
+        for log in &logs {
+            assert!(holds_only_its_header(log), "{}", log.display());
+        }
+    }
+
     /// The header of a write-ahead log of the version after this one.
     pub(super) fn newer_wal_header() -> [u8; 16] {
         let mut header = crate::core::wal::wal_header(0);

@@ -20,6 +20,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** The first start converts the SSTables, value logs and manifests of an existing data directory once; earlier versions cannot start on the converted data directory.
 - **BREAKING** The write-ahead log has a new format; the first start replays a log of the previous format, and earlier versions cannot start on the new one.
 - **BREAKING** Every data directory carries the version of its data format, and a start or --migrate-shards stops with exit code 5 on a data directory of a newer data format.
+- **BREAKING** --migrate-shards stops with exit code 4 when there is no room to convert the stores of the previous version.
 
 ### Fixed
 

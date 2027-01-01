@@ -148,10 +148,8 @@ fn now_secs() -> u64 {
 
 /// Scans one MemTable for keys starting with `prefix`.
 ///
-/// Encoded keys lead with the user key, so a prefix's entries are contiguous:
-/// the scan starts at `prefix` and ends at the first encoded key without it.
-/// Inside, the user key is still checked — a shorter one plus its stamp bytes
-/// can start with `prefix`.
+/// The encoded keys of a prefix stand together: the scan starts at the encoded
+/// `prefix` and ends at the first encoded key without it.
 ///
 /// Callers process sources newest-first, so the first version seen for a
 /// user-key anywhere is its newest and decides for good (`decided`): live
@@ -176,13 +174,14 @@ async fn scan_memtable_for_prefix(
     decided: &mut BTreeSet<Vec<u8>>,
     coop: &mut YieldEvery,
 ) {
-    for (encoded_key, value) in mt.iter_from(prefix) {
+    let prefix = InternalKey::encode_prefix(prefix);
+    for (encoded_key, value) in mt.iter_from(&prefix) {
         coop.tick().await;
-        if live.len() >= limit || !encoded_key.starts_with(prefix) {
+        if live.len() >= limit || !encoded_key.starts_with(&prefix) {
             return;
         }
         if let Some(user_key) = InternalKey::extract_user_key(&encoded_key) {
-            if !user_key.starts_with(prefix) || decided.contains(user_key) {
+            if decided.contains(&*user_key) {
                 continue;
             }
             let ts = InternalKey::extract_timestamp(&encoded_key);
@@ -197,7 +196,7 @@ async fn scan_memtable_for_prefix(
             }
             decided.insert(user_key.to_vec());
             if is_live_version(&value, now) {
-                live.insert(user_key.to_vec());
+                live.insert(user_key.into_owned());
             }
             coop.tick().await;
         }
@@ -1458,10 +1457,10 @@ impl LsmStorageEngine {
                 let Some(user_key) = InternalKey::extract_user_key(&encoded_key) else {
                     continue;
                 };
-                if user_key <= after || value.version_state(now) != VersionState::Expired {
+                if *user_key <= *after || value.version_state(now) != VersionState::Expired {
                     continue;
                 }
-                push_expired_candidate(&mut candidates, limit, user_key.to_vec());
+                push_expired_candidate(&mut candidates, limit, user_key.into_owned());
             }
         }
 
@@ -4333,23 +4332,21 @@ mod tests {
         })
     }
 
-    // A shorter user key plus its stamp bytes can start with the prefix: it
-    // must neither be returned nor end the range before a real match.
+    // What follows a shorter user key in its encoding, terminator or stamp,
+    // can go on like the prefix: the key must neither be returned nor end the
+    // range before a real match.
     #[test]
     fn test_scan_keys_skips_shorter_key_whose_stamp_starts_with_prefix() {
         crate::core::engine_runtime::block_on(async {
             let (engine, _dir) = make_engine().await;
             engine.put(b"k", b"v").await.unwrap();
             let (ts, _) = engine.newest_version(b"k").await.unwrap().unwrap();
-            let mut prefix = b"k".to_vec();
-            prefix.push(ts.to_be_bytes()[0]);
-            // All-0xFF tail: sorts behind the encoded "k" plus stamp.
-            let mut matching = prefix.clone();
-            matching.resize(1 + 8, 0xFF);
-            engine.put(&matching, b"v").await.unwrap();
-
-            let scanned = engine.scan_keys(&prefix).await.unwrap();
-            assert_eq!(scanned, vec![matching]);
+            for next in [0xFF, ts.to_be_bytes()[0]] {
+                let prefix = [b'k', next];
+                let matching = [b'k', next, b'a'].to_vec();
+                engine.put(&matching, b"v").await.unwrap();
+                assert_eq!(engine.scan_keys(&prefix).await.unwrap(), [matching]);
+            }
         })
     }
 
@@ -4910,7 +4907,7 @@ mod tests {
         let mut newest: Option<(u64, Vec<u8>)> = None;
         for memtable in sources {
             for (encoded_key, value) in memtable.iter() {
-                if InternalKey::extract_user_key(&encoded_key) != Some(user_key) {
+                if InternalKey::extract_user_key(&encoded_key).as_deref() != Some(user_key) {
                     continue;
                 }
                 let Some(stamp) = InternalKey::extract_timestamp(&encoded_key) else { continue };
@@ -5023,23 +5020,23 @@ mod tests {
     }
 
     // Each entry contributes its encoded internal key
-    // (user key + 8-byte stamp) plus its stored value bytes; TTL is not counted.
+    // (user key, 2-byte terminator, 8-byte stamp) plus its stored value bytes; TTL is not counted.
     #[test]
     fn test_memtable_size_is_the_sum_of_entry_bytes() {
         crate::core::engine_runtime::block_on(async {
             let (engine, _dir) = make_engine().await;
             assert_eq!(engine.stats().memtable_size, 0, "a fresh MemTable holds no bytes");
 
-            engine.put(b"alpha", b"12345").await.unwrap(); // 5 + 8 + 5 = 18
-            engine.put("clé".as_bytes(), "clé".as_bytes()).await.unwrap(); // 4 + 8 + 4 = 16
-            engine.put_with_ttl(b"beta", b"xyz", 3600).await.unwrap(); // 4 + 8 + 3 = 15
-            engine.set_null(b"gamma").await.unwrap(); // 5 + 8 + 0 = 13
+            engine.put(b"alpha", b"12345").await.unwrap(); // 5 + 10 + 5 = 20
+            engine.put("clé".as_bytes(), "clé".as_bytes()).await.unwrap(); // 4 + 10 + 4 = 18
+            engine.put_with_ttl(b"beta", b"xyz", 3600).await.unwrap(); // 4 + 10 + 3 = 17
+            engine.set_null(b"gamma").await.unwrap(); // 5 + 10 + 0 = 15
             engine
                 .write_batch(vec![BatchOp::Put { key: b"delta".to_vec(), value: b"batched".to_vec() }])
                 .await
-                .unwrap(); // 5 + 8 + 7 = 20
+                .unwrap(); // 5 + 10 + 7 = 22
 
-            assert_eq!(engine.stats().memtable_size, 18 + 16 + 15 + 13 + 20);
+            assert_eq!(engine.stats().memtable_size, 20 + 18 + 17 + 15 + 22);
         })
     }
 
@@ -5050,11 +5047,11 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (engine, _dir) = make_engine().await;
 
-            engine.put(b"k", b"v1").await.unwrap(); // 1 + 8 + 2 = 11
-            engine.put(b"k", b"v22").await.unwrap(); // 1 + 8 + 3 = 12
-            engine.put(b"k", b"v333").await.unwrap(); // 1 + 8 + 4 = 13
+            engine.put(b"k", b"v1").await.unwrap(); // 1 + 10 + 2 = 13
+            engine.put(b"k", b"v22").await.unwrap(); // 1 + 10 + 3 = 14
+            engine.put(b"k", b"v333").await.unwrap(); // 1 + 10 + 4 = 15
 
-            assert_eq!(engine.stats().memtable_size, 11 + 12 + 13);
+            assert_eq!(engine.stats().memtable_size, 13 + 14 + 15);
         })
     }
 
@@ -5064,9 +5061,9 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (engine, _dir) = make_engine().await;
 
-            engine.delete(b"gone").await.unwrap(); // 4 + 8 + 0
+            engine.delete(b"gone").await.unwrap(); // 4 + 10 + 0
 
-            assert_eq!(engine.stats().memtable_size, 12);
+            assert_eq!(engine.stats().memtable_size, 14);
         })
     }
 
@@ -5079,24 +5076,24 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let engine = engine_with_threshold(&dir, 1000).await;
-            let value = [b'x'; 20]; // 2-byte keys: 2 + 8 + 20 = 30 bytes per entry
+            let value = [b'x'; 20]; // 2-byte keys: 2 + 10 + 20 = 32 bytes per entry
 
-            for i in 0..33 {
+            for i in 0..31 {
                 engine.put(format!("{i:02}").as_bytes(), &value).await.unwrap();
             }
             let stats = engine.stats();
-            assert_eq!(stats.memtable_size, 990);
-            assert_eq!(stats.num_immutable_memtables, 0, "33 small entries stay below 1000 bytes");
+            assert_eq!(stats.memtable_size, 992);
+            assert_eq!(stats.num_immutable_memtables, 0, "31 small entries stay below 1000 bytes");
 
-            engine.put(b"33", &value).await.unwrap();
+            engine.put(b"31", &value).await.unwrap();
             let stats = engine.stats();
-            assert_eq!(stats.memtable_size, 1020, "the crossing write lands in the active MemTable");
+            assert_eq!(stats.memtable_size, 1024, "the crossing write lands in the active MemTable");
             assert_eq!(stats.num_immutable_memtables, 0, "the check ran before that write");
 
-            engine.put(b"34", &value).await.unwrap();
+            engine.put(b"32", &value).await.unwrap();
             let stats = engine.stats();
             assert_eq!(stats.num_immutable_memtables, 1, "the next write rotates first");
-            assert_eq!(stats.memtable_size, 30, "and lands in the fresh MemTable");
+            assert_eq!(stats.memtable_size, 32, "and lands in the fresh MemTable");
         })
     }
 
@@ -5107,10 +5104,10 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let engine = engine_with_threshold(&dir, 1000).await;
-            let value = vec![b'x'; 600]; // 1 + 8 + 600 = 609 bytes per entry
+            let value = vec![b'x'; 600]; // 1 + 10 + 600 = 611 bytes per entry
 
-            engine.put(b"a", &value).await.unwrap(); // 609
-            engine.put(b"b", &value).await.unwrap(); // 1218: crosses, no rotation yet
+            engine.put(b"a", &value).await.unwrap(); // 611
+            engine.put(b"b", &value).await.unwrap(); // 1222: crosses, no rotation yet
             assert_eq!(engine.stats().num_immutable_memtables, 0);
 
             engine.put(b"c", &value).await.unwrap();
@@ -5129,7 +5126,7 @@ mod tests {
             engine.put(b"big", &big).await.unwrap();
 
             let pointer = std::mem::size_of::<crate::storage::format::ValuePointer>();
-            assert_eq!(engine.stats().memtable_size, 3 + 8 + pointer);
+            assert_eq!(engine.stats().memtable_size, 3 + 10 + pointer);
         })
     }
 
@@ -5140,13 +5137,13 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let engine = engine_with_threshold(&dir, 1).await;
-            engine.put(b"k", b"v").await.unwrap(); // 1 + 8 + 1 = 10
+            engine.put(b"k", b"v").await.unwrap(); // 1 + 10 + 1 = 12
 
-            engine.put(b"k2", b"v22").await.unwrap(); // rotates first; 2 + 8 + 3 = 13
+            engine.put(b"k2", b"v22").await.unwrap(); // rotates first; 2 + 10 + 3 = 15
 
             let stats = engine.stats();
             assert_eq!(stats.num_immutable_memtables, 1);
-            assert_eq!(stats.memtable_size, 13, "the fresh MemTable counts only the new write");
+            assert_eq!(stats.memtable_size, 15, "the fresh MemTable counts only the new write");
         })
     }
 
@@ -5165,7 +5162,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert_eq!(engine.stats().memtable_size, 1 + 8 + 3);
+            assert_eq!(engine.stats().memtable_size, 1 + 10 + 3);
         })
     }
 
@@ -5571,7 +5568,7 @@ mod tests {
             let memtable = engine.pin_memtable();
             let tombstone_in = |memtable: &MemTable| {
                 memtable.iter().any(|(encoded, value)| {
-                    InternalKey::extract_user_key(&encoded) == Some(b"k".as_slice()) && matches!(value, Value::Tombstone)
+                    InternalKey::extract_user_key(&encoded).as_deref() == Some(b"k".as_slice()) && matches!(value, Value::Tombstone)
                 })
             };
 
@@ -8554,9 +8551,9 @@ mod tests {
     fn test_a_flush_saves_the_watermark_of_its_rotation_as_the_flushed_lsn() {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
-            // Five entries of a 2-byte key, its 8-byte stamp and a 1-byte value.
+            // Five entries of a 2-byte key, its terminator and stamp and a 1-byte value.
             let options = LsmEngineOptions {
-                engine: LsmEngineConfig { memtable_size_threshold: 5 * 11, ..Default::default() },
+                engine: LsmEngineConfig { memtable_size_threshold: 5 * 13, ..Default::default() },
                 ..Default::default()
             };
             let engine = Arc::new(engine_split_with(dir.path(), options).await.unwrap());
@@ -9197,6 +9194,32 @@ mod tests {
 
             let err = engine_split(dir.path()).await.err().expect("the engine must not open");
             assert!(err.downcast_ref::<crate::storage::DamagedData>().is_some(), "{err:#}");
+        })
+    }
+
+    // A longer key whose bytes lie between the stamps of a key's tombstone
+    // and of its older version does not separate the two: the compaction
+    // that drops the tombstone below a snapshot drops the version too.
+    #[test]
+    fn key_order_a_deleted_key_stays_deleted_through_compaction() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"k", b"old").await.unwrap();
+            let (_, _, stamp) = engine.get_latest_with_stamp(b"k").await.unwrap();
+            engine.delete(b"k").await.unwrap();
+            let longer = [&b"k"[..], &(u64::MAX - stamp - 1).to_be_bytes(), b"x"].concat();
+            engine.put(&longer, b"other").await.unwrap();
+
+            let snapshot = engine.snapshot().await;
+            flush_new_table(&engine).await;
+            engine.compact_level(0).await.unwrap();
+            assert_eq!(engine.version().level(1).len(), 1);
+
+            assert_eq!(engine.get(b"k").await.unwrap(), None);
+            assert_eq!(engine.get_with_snapshot(b"k", snapshot.snapshot()).await.unwrap(), GetResult::Absent);
+            assert_eq!(engine.get(&longer).await.unwrap(), Some(b"other".to_vec()));
+            assert_eq!(engine.scan_keys(b"k").await.unwrap(), [longer]);
         })
     }
 

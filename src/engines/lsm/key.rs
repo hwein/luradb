@@ -1,9 +1,15 @@
 //! MVCC Key structures for LSM-Tree
 //!
 //! This module implements the internal key representation for MVCC support.
-//! Physical keys in the LSM are composed of: UserKey + Timestamp (inverted).
+//! Physical keys in the LSM are composed of: escaped user key, terminator,
+//! inverted timestamp.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
+
+/// Ends the user key in an encoded key. Every 0xFF before it is doubled, so
+/// it sorts between 0xFE and 0xFF and is found in no other place.
+const TERMINATOR: [u8; 2] = [0xFF, 0x00];
 
 /// A timestamp used for MVCC.
 /// Internally stored as u64, but inverted for sorting (newest first).
@@ -59,8 +65,8 @@ impl Ord for Timestamp {
 
 /// Internal key representation: UserKey + Timestamp.
 ///
-/// The physical layout on disk is: [user_key_bytes][inverted_timestamp_be]
-/// This ensures that for the same user key, newer versions appear first in sort order.
+/// The physical layout on disk is: [user_key, each 0xFF doubled][0xFF 0x00][inverted_timestamp_be]
+/// All versions of a user key stand together in sort order, the newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InternalKey {
     user_key: Vec<u8>,
@@ -78,50 +84,75 @@ impl InternalKey {
         &self.user_key
     }
 
+    pub fn into_user_key(self) -> Vec<u8> {
+        self.user_key
+    }
+
     /// Returns the timestamp.
     pub fn timestamp(&self) -> Timestamp {
         self.timestamp
     }
 
     /// Encodes the internal key into a byte vector.
-    /// Format: [user_key][timestamp_inverted_be]
+    /// Format: [user_key, each 0xFF doubled][0xFF 0x00][timestamp_inverted_be]
     pub fn encode(&self) -> Vec<u8> {
-        let mut encoded = Vec::with_capacity(self.user_key.len() + 8);
-        encoded.extend_from_slice(&self.user_key);
-        encoded.extend_from_slice(&self.timestamp.to_be_bytes());
-        encoded
+        [&*Self::encode_prefix(&self.user_key), &TERMINATOR, &self.timestamp.to_be_bytes()].concat()
+    }
+
+    /// What exactly the encoded keys whose user key starts with `prefix`
+    /// start with.
+    pub fn encode_prefix(prefix: &[u8]) -> Cow<'_, [u8]> {
+        if !prefix.contains(&0xFF) {
+            return Cow::Borrowed(prefix);
+        }
+        let doubled = prefix.iter().flat_map(|&byte| std::iter::repeat_n(byte, if byte == 0xFF { 2 } else { 1 }));
+        Cow::Owned(doubled.collect())
     }
 
     /// Decodes an internal key from a byte slice.
-    /// Returns None if the slice is too short.
+    /// Returns None if the slice is no encoded key.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < 8 {
-            return None;
-        }
-
-        let ts_offset = bytes.len() - 8;
-        let user_key = bytes[..ts_offset].to_vec();
-        let ts_bytes: [u8; 8] = bytes[ts_offset..].try_into().ok()?;
-        let timestamp = Timestamp::from_be_bytes(ts_bytes);
-
-        Some(Self { user_key, timestamp })
+        let user_key = Self::extract_user_key(bytes)?.into_owned();
+        Some(Self { user_key, timestamp: Self::extract_timestamp(bytes)? })
     }
 
-    /// Extracts the user key from an encoded internal key without allocating.
-    pub fn extract_user_key(encoded: &[u8]) -> Option<&[u8]> {
-        if encoded.len() < 8 {
-            return None;
+    /// Extracts the user key from an encoded internal key; allocates only
+    /// for one with a 0xFF.
+    pub fn extract_user_key(encoded: &[u8]) -> Option<Cow<'_, [u8]>> {
+        let (escaped, _) = Self::split(encoded)?;
+        if !escaped.contains(&0xFF) {
+            return Some(Cow::Borrowed(escaped));
         }
-        Some(&encoded[..encoded.len() - 8])
+        let mut user_key = Vec::with_capacity(escaped.len());
+        let mut bytes = escaped.iter();
+        while let Some(&byte) = bytes.next() {
+            if byte == 0xFF && bytes.next() != Some(&0xFF) {
+                return None;
+            }
+            user_key.push(byte);
+        }
+        Some(Cow::Owned(user_key))
     }
 
     /// Extracts the timestamp from an encoded internal key.
     pub fn extract_timestamp(encoded: &[u8]) -> Option<Timestamp> {
-        if encoded.len() < 8 {
-            return None;
-        }
-        let ts_bytes: [u8; 8] = encoded[encoded.len() - 8..].try_into().ok()?;
-        Some(Timestamp::from_be_bytes(ts_bytes))
+        Self::split(encoded).map(|(_, timestamp)| timestamp)
+    }
+
+    /// The escaped user key and the timestamp around the terminator.
+    fn split(encoded: &[u8]) -> Option<(&[u8], Timestamp)> {
+        let (key, timestamp) = encoded.split_last_chunk::<8>()?;
+        Some((key.strip_suffix(&TERMINATOR)?, Timestamp::from_be_bytes(*timestamp)))
+    }
+
+    /// Compares two keys, given as user key and timestamp, as their
+    /// encodings compare.
+    pub fn cmp_parts(a: (&[u8], Timestamp), b: (&[u8], Timestamp)) -> Ordering {
+        let common = a.0.iter().zip(b.0).take_while(|(x, y)| x == y).count();
+        // Twice the byte where the keys part, so the end of a key fits
+        // between 0xFE and 0xFF.
+        let rank = |key: &[u8]| key.get(common).map_or(2 * 0xFF - 1, |&byte| 2 * u16::from(byte));
+        rank(a.0).cmp(&rank(b.0)).then_with(|| a.1.cmp(&b.1))
     }
 }
 
@@ -133,14 +164,7 @@ impl PartialOrd for InternalKey {
 
 impl Ord for InternalKey {
     fn cmp(&self, other: &Self) -> Ordering {
-        // First compare user keys lexicographically
-        match self.user_key.cmp(&other.user_key) {
-            Ordering::Equal => {
-                // For the same user key, newer timestamps come first
-                self.timestamp.cmp(&other.timestamp)
-            }
-            other => other,
-        }
+        Self::cmp_parts((&self.user_key, self.timestamp), (&other.user_key, other.timestamp))
     }
 }
 
@@ -198,7 +222,58 @@ mod tests {
         let encoded = key.encode();
 
         let extracted = InternalKey::extract_user_key(&encoded).unwrap();
-        assert_eq!(extracted, b"test_key");
+        assert_eq!(&*extracted, b"test_key");
+    }
+
+    // Sorted by their bytes, the versions of a key stand together, the newest
+    // first, also of keys that start with another one; `cmp` is that order.
+    #[test]
+    fn key_order_encoding_keeps_versions_together_and_round_trips() {
+        let user_keys: [&[u8]; 8] = [b"", b"k", b"k\x00", b"k\xFE", b"k\xFE\x01", b"k\xFF", b"k\xFF\x00", b"kx"];
+        let stamps = [1, 150, 1 << 56, u64::MAX - 1];
+        let mut keys = Vec::new();
+        for user_key in user_keys {
+            for stamp in stamps {
+                let key = InternalKey::new(user_key.to_vec(), Timestamp::new(stamp));
+                assert_eq!(InternalKey::decode(&key.encode()), Some(key.clone()));
+                assert_eq!(InternalKey::extract_user_key(&key.encode()).as_deref(), Some(user_key));
+                assert_eq!(InternalKey::extract_timestamp(&key.encode()), Some(Timestamp::new(stamp)));
+                keys.push(key);
+            }
+        }
+        for a in &keys {
+            for b in &keys {
+                assert_eq!(a.cmp(b), a.encode().cmp(&b.encode()), "{a:?} and {b:?}");
+            }
+        }
+
+        keys.sort_by_key(InternalKey::encode);
+        let sorted: Vec<(&[u8], u64)> = keys.iter().map(|key| (key.user_key(), key.timestamp().as_u64())).collect();
+        let order: [&[u8]; 8] = [b"", b"k\x00", b"kx", b"k\xFE\x01", b"k\xFE", b"k", b"k\xFF\x00", b"k\xFF"];
+        let expected: Vec<(&[u8], u64)> = [&order[1..], &order[..1]]
+            .concat()
+            .into_iter()
+            .flat_map(|user_key| stamps.iter().rev().map(move |stamp| (user_key, *stamp)))
+            .collect();
+        assert_eq!(sorted, expected);
+
+        // Without the terminator, with half a doubled byte, or too short.
+        let stamp = Timestamp::new(7).to_be_bytes();
+        for body in [&b"k"[..], b"longer-key", b"\x00", b"", b"k\xFF\x01", b"k\xFF\xFF\x00", b"k\xFFa\xFF\x00"] {
+            let encoded = [body, &stamp].concat();
+            assert_eq!(InternalKey::decode(&encoded), None, "{body:?}");
+            assert_eq!(InternalKey::extract_user_key(&encoded), None, "{body:?}");
+        }
+    }
+
+    // Only a key with 0xFF is copied to be read.
+    #[test]
+    fn key_order_user_keys_are_borrowed_from_their_encoding() {
+        for (user_key, borrowed) in [(&b"k\xFE"[..], true), (b"k\xFF", false)] {
+            let encoded = InternalKey::new(user_key.to_vec(), Timestamp::new(7)).encode();
+            let extracted = InternalKey::extract_user_key(&encoded).unwrap();
+            assert_eq!(matches!(extracted, Cow::Borrowed(_)), borrowed, "{user_key:?}");
+        }
     }
 
     #[test]

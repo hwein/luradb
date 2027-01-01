@@ -10,6 +10,7 @@ use crate::storage::DamagedData;
 use rkyv::util::AlignedVec;
 use rkyv::{rancor, Archived};
 use anyhow::{Result, bail};
+use std::borrow::Cow;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +20,8 @@ const BLOCK_SIZE_TARGET: usize = 4096; // 4KB target for data blocks
 const MAX_ENTRIES_PER_BLOCK: usize = BLOCK_SIZE_TARGET / 16 + 1;
 const BLOOM_FALSE_POSITIVE_RATE: f64 = 0.01;
 
-/// True until `key` lies behind the run of keys that start with `prefix`.
+/// True until the encoded `key` lies behind the run of keys that start with
+/// the encoded `prefix`.
 #[inline]
 fn not_behind_prefix_run(key: &[u8], prefix: &[u8]) -> bool {
     key < prefix || key.starts_with(prefix)
@@ -44,24 +46,11 @@ fn check_length(len: u64) -> Result<()> {
     Ok(())
 }
 
-/// Returns the user-key portion of an encoded MVCC key.
-///
-/// MVCC keys have the layout `[user_key][inv_timestamp_be_8_bytes]`.
-/// For non-MVCC keys (len < 8), the key is returned as-is.
+/// The user key of an encoded MVCC key, see [`InternalKey::encode`]; any other
+/// key is its own user key.
 #[inline]
-fn mvcc_user_key(key: &[u8]) -> &[u8] {
-    if key.len() >= 8 { &key[..key.len() - 8] } else { key }
-}
-
-/// Returns the inverted timestamp (big-endian u64) from an encoded MVCC key.
-/// Returns `0` for keys shorter than 8 bytes.
-#[inline]
-fn mvcc_inv_ts(key: &[u8]) -> u64 {
-    if key.len() >= 8 {
-        u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap_or([0u8; 8]))
-    } else {
-        0
-    }
+fn mvcc_user_key(key: &[u8]) -> Cow<'_, [u8]> {
+    InternalKey::extract_user_key(key).unwrap_or(Cow::Borrowed(key))
 }
 
 /// What a finished SSTable holds, known without reading it back.
@@ -128,7 +117,7 @@ impl SSTableBuilder {
 
     fn push(&mut self, key: Vec<u8>, value: DataBlockValue) {
         // Keyed on the user key so that reads at any snapshot timestamp hit.
-        self.filter.insert(mvcc_user_key(&key));
+        self.filter.insert(&mvcc_user_key(&key));
         self.total_keys += 1;
         // Raw value, not `Timestamp::cmp` — that one sorts newest first.
         if let Some(ts) = InternalKey::extract_timestamp(&key) {
@@ -426,8 +415,7 @@ impl SSTableReader {
         key: &[u8],
         cache: &StripedBlockCache,
     ) -> Result<Option<(CachedValue, Timestamp)>> {
-        let bloom_key = mvcc_user_key(key);
-        if !self.bloom_filter.contains(bloom_key) {
+        if !self.bloom_filter.contains(&mvcc_user_key(key)) {
             return Ok(None);
         }
         if let SSTableData::Mapped(mmap) = &self.data {
@@ -436,43 +424,21 @@ impl SSTableReader {
             let size = u64::from(self.footer.index_handle.size) as usize;
             give_up_unless_resident(&mmap[offset..offset + size], "index")?;
         }
-
-        let block_idx = self.find_block(key)?;
-        if let Some(idx) = block_idx {
-            let block_handle = &self.index.entries[idx].1;
-            let block_offset = u64::from(block_handle.offset);
-            let cache_key = BlockCacheKey { file_id: self.file_id, block_offset };
-
-            let raw = self.get_or_cache_block(block_handle, &cache_key, cache)?;
-            let data_block = self.access_block(raw.as_bytes())?;
-
-            for entry in data_block.entries.iter() {
-                if entry.0.as_slice() == key {
-                    let ts = Timestamp::from_inverted(mvcc_inv_ts(entry.0.as_slice()));
-                    return Ok(Some((cached_value_from_archived(&raw, &entry.1), ts)));
-                }
-            }
-        }
-
-        if key.len() >= 8 {
-            return self.newest_visible_version(
-                key,
-                |handle| {
-                    let cache_key = BlockCacheKey { file_id: self.file_id, block_offset: u64::from(handle.offset) };
-                    self.get_or_cache_block(handle, &cache_key, cache)
-                },
-                |raw| self.access_block(raw.as_bytes()),
-                |raw, value, ts| (cached_value_from_archived(raw, value), ts),
-            );
-        }
-
-        Ok(None)
+        self.newest_visible_version(
+            key,
+            |handle| {
+                let cache_key = BlockCacheKey { file_id: self.file_id, block_offset: u64::from(handle.offset) };
+                self.get_or_cache_block(handle, &cache_key, cache)
+            },
+            |raw| self.access_block(raw.as_bytes()),
+            |raw, value, ts| (cached_value_from_archived(raw, value), ts),
+        )
     }
 
-    /// The newest version of `key`'s user key `u` visible at `key`'s
-    /// timestamp. Every visible version of `u` is encoded at or after `key`
-    /// and at most `u‖FF…FF`; longer keys between them are skipped. `load`
-    /// fetches a block, `view` opens it, `hit` maps the matching entry.
+    /// The newest version of `key`'s user key visible at `key`'s timestamp:
+    /// the versions stand together, newest first, so it is the first entry at
+    /// or after `key`, unless that one has another user key. `load` fetches a
+    /// block, `view` opens it, `hit` maps the matching entry.
     fn newest_visible_version<B, R>(
         &self,
         key: &[u8],
@@ -481,27 +447,18 @@ impl SSTableReader {
         hit: impl FnOnce(&B, &ArchivedDataBlockValue, Timestamp) -> R,
     ) -> Result<Option<R>> {
         let user_key = mvcc_user_key(key);
-        let search_inv_ts = mvcc_inv_ts(key);
-        let hi = [user_key, [0xFF; 8].as_slice()].concat();
-
         let start = self.find_block(key)?.unwrap_or(0);
-        for (first_key, handle) in self.index.entries[start..].iter().map(|entry| (&entry.0, &entry.1)) {
-            if first_key.as_slice() > hi.as_slice() {
+        for (i, entry) in self.index.entries.iter().enumerate().skip(start) {
+            // Every block after the start block opens behind `key`.
+            if i > start && mvcc_user_key(entry.0.as_slice()) != user_key {
                 break;
             }
-            let block = load(handle)?;
+            let block = load(&entry.1)?;
             for entry in view(&block)?.entries.iter() {
                 let entry_key = entry.0.as_slice();
-                if entry_key > hi.as_slice() {
-                    return Ok(None);
-                }
-                if mvcc_user_key(entry_key) != user_key {
-                    continue;
-                }
-                // Inverted: at least the search stamp means written at or before the snapshot.
-                let inv_ts = mvcc_inv_ts(entry_key);
-                if inv_ts >= search_inv_ts {
-                    return Ok(Some(hit(&block, &entry.1, Timestamp::from_inverted(inv_ts))));
+                if entry_key >= key {
+                    let ts = InternalKey::extract_timestamp(entry_key).unwrap_or(Timestamp::new(0));
+                    return Ok((mvcc_user_key(entry_key) == user_key).then(|| hit(&block, &entry.1, ts)));
                 }
             }
         }
@@ -575,41 +532,18 @@ impl SSTableReader {
 
     /// Performs a point lookup for a given key.
     ///
-    /// Supports both exact key lookup (non-MVCC) and MVCC-aware lookup where the
-    /// search key carries a snapshot timestamp that may differ from the stored
-    /// write timestamp.  For MVCC keys (len >= 8), the method falls back to
-    /// the newest version visible at the snapshot if the exact match misses.
+    /// An encoded MVCC key carries a snapshot timestamp and finds the newest
+    /// version visible at it; any other key finds itself.
     pub fn get(&self, key: &[u8]) -> Result<Option<DataBlockValue>> {
-        // Bloom filter is keyed on user_key (timestamp stripped) so check accordingly.
-        let bloom_key = mvcc_user_key(key);
-        if !self.bloom_filter.contains(bloom_key) {
+        if !self.bloom_filter.contains(&mvcc_user_key(key)) {
             return Ok(None);
         }
-
-        let block_idx = self.find_block(key)?;
-        if let Some(idx) = block_idx {
-            let block_handle = &self.index.entries[idx].1;
-            let data_block = self.read_data_block(block_handle)?;
-            for entry in data_block.entries.iter() {
-                if entry.0.as_slice() == key {
-                    return Ok(Some(archived_to_owned_dbv(&entry.1)));
-                }
-            }
-        }
-
-        // Keys >= 8 bytes are treated as MVCC-encoded: [user_key][inv_ts_be_8_bytes].
-        // A snapshot taken AFTER the write has a smaller inv_ts than the stored key,
-        // so the exact block search misses.
-        if key.len() >= 8 {
-            return self.newest_visible_version(
-                key,
-                |handle| self.read_data_block(handle),
-                |block| Ok(*block),
-                |_, value, _| archived_to_owned_dbv(value),
-            );
-        }
-
-        Ok(None)
+        self.newest_visible_version(
+            key,
+            |handle| self.read_data_block(handle),
+            |block| Ok(*block),
+            |_, value, _| archived_to_owned_dbv(value),
+        )
     }
 
     /// Binary search: returns the index of the last block whose first full key
@@ -723,39 +657,37 @@ impl SSTableReader {
         prefix: &'a [u8],
         max_inv_ts: Option<u64>,
     ) -> impl Iterator<Item = Result<(Vec<u8>, Timestamp, DataBlockValue)>> + 'a {
-        // The start block may open before the range: those entries pass here
-        // and fall to the filter below. Behind the range, none match.
-        let range_entries = self.iter_blocks(self.prefix_blocks(prefix)).take_while(move |entry| match entry {
-            Ok((key, _)) => not_behind_prefix_run(key, prefix),
-            Err(_) => true,
-        });
+        let prefix = InternalKey::encode_prefix(prefix);
+        // The start block may open before the range: those entries are
+        // skipped. Behind the range, none match.
+        let range_entries = self
+            .iter_blocks(self.prefix_blocks(&prefix))
+            .skip_while({
+                let prefix = prefix.clone();
+                move |entry| entry.as_ref().is_ok_and(|(key, _)| *key < &*prefix)
+            })
+            .take_while(move |entry| entry.as_ref().map_or(true, |(key, _)| key.starts_with(&prefix)));
 
         range_entries.filter_map(move |entry| {
             let (encoded_key, dbv) = match entry {
                 Ok(e) => e,
                 Err(e) => return Some(Err(e)),
             };
-            if encoded_key.len() < 8 {
-                return None;
-            }
-            let user_key = &encoded_key[..encoded_key.len() - 8];
-            if !user_key.starts_with(prefix) {
-                return None;
-            }
-            let inv_ts = mvcc_inv_ts(encoded_key);
+            let user_key = InternalKey::extract_user_key(encoded_key)?;
+            let ts = InternalKey::extract_timestamp(encoded_key)?;
             if let Some(ceiling) = max_inv_ts {
-                if inv_ts < ceiling {
+                if ts.inverted() < ceiling {
                     return None; // newer than the snapshot -- not decisive
                 }
             }
-            Some(Ok((user_key.to_vec(), Timestamp::from_inverted(inv_ts), dbv)))
+            Some(Ok((user_key.into_owned(), ts, dbv)))
         })
     }
 
-    /// Blocks that can hold keys with `prefix`. Every such encoded key starts
-    /// with the prefix, so they form one run in key order: it begins in the
-    /// last block whose first key is `<= prefix` (block 0 if none) and ends
-    /// before the first block that opens behind the run.
+    /// Blocks that can hold keys with the encoded `prefix`. They form one run
+    /// in key order: it begins in the last block whose first key is
+    /// `<= prefix` (block 0 if none) and ends before the first block that
+    /// opens behind the run.
     fn prefix_blocks(&self, prefix: &[u8]) -> Range<usize> {
         let firsts = &self.index.entries;
         let start = firsts
@@ -894,16 +826,16 @@ mod tests {
         let mut builder = SSTableBuilder::new(4);
         builder.add_inline(b"inline-key".to_vec(), b"hello-inline".to_vec(), 99);
         builder.add(
+            b"null-key".to_vec(),
+            ValuePointer { file_id: 0, value_offset: NULL_OFFSET, value_len: 0, expire_at: 0 },
+        );
+        builder.add(
             b"pointer-key".to_vec(),
             ValuePointer { file_id: 3, value_offset: 1234, value_len: 56, expire_at: 7 },
         );
         builder.add(
             b"tombstone-key".to_vec(),
             ValuePointer { file_id: 0, value_offset: u64::MAX, value_len: 0, expire_at: 0 },
-        );
-        builder.add(
-            b"null-key".to_vec(),
-            ValuePointer { file_id: 0, value_offset: NULL_OFFSET, value_len: 0, expire_at: 0 },
         );
         let bytes = builder.finish()?;
         let reader = SSTableReader::open(bytes)?;
@@ -1578,22 +1510,20 @@ mod tests {
         Ok(())
     }
 
-    // A shorter user key plus its stamp bytes can start with the prefix: it
-    // must neither be returned nor end the range before a real match.
+    // The terminator and the stamp of a shorter user key start with the byte
+    // the prefix ends with: the key must neither be returned nor end the
+    // range before a real match.
     #[test]
     fn test_prefix_scan_skips_shorter_key_whose_stamp_starts_with_prefix() -> anyhow::Result<()> {
-        let mut prefix = b"k".to_vec();
-        prefix.push(Timestamp::new(10).to_be_bytes()[0]);
-        // All-0xFF tail: sorts behind the encoded "k" plus stamp.
-        let mut matching = prefix.clone();
-        matching.resize(1 + 8, 0xFF);
+        assert_eq!(Timestamp::new(10).to_be_bytes()[0], 0xFF);
+        let matching = b"k\xFFa".to_vec();
         let reader = build_table(vec![
             version("j", 10, true),
             version("k", 10, true),
             (matching.clone(), 10, true),
         ])?;
 
-        assert_eq!(scan(&reader, &prefix)?, [(matching, true)]);
+        assert_eq!(scan(&reader, b"k\xFF")?, [(matching, true)]);
         Ok(())
     }
 
@@ -1808,7 +1738,7 @@ mod tests {
         versions.extend(numbered("z:", 10));
         let reader = build_table(versions)?;
         assert_eq!(reader.index.entries.len(), 2, "layout precondition");
-        assert_eq!(mvcc_user_key(reader.index.entries[1].0.as_slice()), b"m", "layout precondition");
+        assert_eq!(*mvcc_user_key(reader.index.entries[1].0.as_slice()), *b"m", "layout precondition");
         let cache = StripedBlockCache::new(1024 * 1024, 0.1, 100);
 
         let (_, ts) = reader.get_with_cache_and_ts(&encode(b"m", 15), &cache)?.expect("m@10 is visible at 15");
@@ -1850,18 +1780,19 @@ mod tests {
     }
 
     /// Two versions of `a` with stamps whose inverted form starts with 0xFE,
-    /// and a longer key `a\xFE\x80` that sorts between them. Returns the
-    /// reader and the older version's timestamp.
+    /// and the longer keys `a\xFE\x80`, between the stamps by its bytes, and
+    /// `a\xFF`, which enclose them. Returns the reader and the older
+    /// version's timestamp.
     fn table_with_a_longer_key_between_versions() -> anyhow::Result<(SSTableReader, u64)> {
         let newer = Timestamp::from_inverted(0xFE10_0000_0000_0000).as_u64();
         let older = Timestamp::from_inverted(0xFEF0_0000_0000_0000).as_u64();
-        let longer = b"a\xFE\x80".to_vec();
-        assert!(encode(b"a", newer) < encode(&longer, 10), "layout precondition");
-        assert!(encode(&longer, 10) < encode(b"a", older), "layout precondition");
+        let order = [encode(b"a\xFE\x80", 10), encode(b"a", newer), encode(b"a", older), encode(b"a\xFF", 10)];
+        assert!(order.is_sorted(), "layout precondition");
         let reader = build_table(vec![
             version("a", newer, true),
             version("a", older, true),
-            (longer, 10, true),
+            (b"a\xFE\x80".to_vec(), 10, true),
+            (b"a\xFF".to_vec(), 10, true),
         ])?;
         Ok((reader, older))
     }
@@ -1973,7 +1904,7 @@ mod tests {
 
             let mut filter = BloomFilterImpl::new(self.filter_capacity, 0.01);
             for (key, _) in self.data_blocks.iter().flat_map(|block| &block.entries) {
-                filter.insert(mvcc_user_key(key));
+                filter.insert(&mvcc_user_key(key));
             }
             let bloom_filter = BloomFilter {
                 data: filter.as_bytes().to_vec(),

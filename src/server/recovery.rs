@@ -456,7 +456,7 @@ mod tests {
 
             let max_lsn = shards[0].last_applied_lsn();
             assert_eq!(max_lsn, 600);
-            let largest = keys[0].1.len() + 8 + VALUE;
+            let largest = keys[0].1.len() + 10 + VALUE;
             for shard in 0..2 {
                 let instance = &shards[shard];
                 let peak = instance.replay_peak.load(std::sync::atomic::Ordering::Relaxed);

@@ -541,8 +541,8 @@ mod tests {
 
             engine.write_tombstone_at(&memtable, b"k", client_ts).await.unwrap();
 
-            // The client entry only: 1-byte user key + 8-byte stamp + 6 value bytes.
-            assert_eq!(memtable.size_bytes(), 1 + 8 + 6);
+            // The client entry only: 1-byte user key, 10 bytes of terminator and stamp, 6 value bytes.
+            assert_eq!(memtable.size_bytes(), 1 + 10 + 6);
         })
     }
 

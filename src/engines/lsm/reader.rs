@@ -380,19 +380,20 @@ impl<'a> LsmReader<'a> {
         mut emit: impl FnMut(&[u8], ValueWithMetadata) -> ControlFlow<()>,
     ) -> Result<()> {
         let write_stamps = self.write_stamps;
-        let mut sources: Vec<Box<dyn Iterator<Item = Result<ScanVersion>> + 's>> = Vec::new();
+        let encoded_prefix = InternalKey::encode_prefix(prefix);
+        let encoded_prefix = encoded_prefix.as_ref();
+        let mut sources: Vec<Box<dyn Iterator<Item = Result<ScanVersion>> + '_>> = Vec::new();
         for memtable in self.version.memtables_newest_first() {
             let versions = memtable
-                .iter_from(prefix)
-                .take_while(move |(encoded_key, _)| encoded_key.starts_with(prefix))
+                .iter_from(encoded_prefix)
+                .take_while(move |(encoded_key, _)| encoded_key.starts_with(encoded_prefix))
                 .filter_map(move |(encoded_key, value)| {
-                    let user_key = InternalKey::extract_user_key(&encoded_key)?;
-                    let ts = InternalKey::extract_timestamp(&encoded_key)?;
+                    let key = InternalKey::decode(&encoded_key)?;
+                    let ts = key.timestamp();
                     // A version of a batch being applied does not decide, see
                     // `newest_in_memtables`.
-                    let decides =
-                        user_key.starts_with(prefix) && snapshot.is_visible(ts) && !write_stamps.is_applying(ts);
-                    decides.then(|| Ok((user_key.to_vec(), ts, Self::meta_from_memtable(value, ts))))
+                    let decides = snapshot.is_visible(ts) && !write_stamps.is_applying(ts);
+                    decides.then(|| Ok((key.into_user_key(), ts, Self::meta_from_memtable(value, ts))))
                 });
             sources.push(Box::new(versions));
         }
@@ -438,10 +439,10 @@ impl<'a> LsmReader<'a> {
         let mut sources: Vec<Box<dyn Iterator<Item = Result<ScanVersion<Stored>>> + 's>> = Vec::new();
         for memtable in self.version.memtables_newest_first() {
             let versions = memtable.iter().filter_map(move |(encoded_key, value)| {
-                let user_key = InternalKey::extract_user_key(&encoded_key)?;
-                let ts = InternalKey::extract_timestamp(&encoded_key)?;
+                let key = InternalKey::decode(&encoded_key)?;
+                let ts = key.timestamp();
                 let decides = snapshot.is_visible(ts) && !write_stamps.is_applying(ts);
-                decides.then(|| Ok((user_key.to_vec(), ts, Stored::from(value))))
+                decides.then(|| Ok((key.into_user_key(), ts, Stored::from(value))))
             });
             sources.push(Box::new(versions));
         }
@@ -507,8 +508,7 @@ impl<M> Ord for ScanHead<M> {
         if self.user_key == other.user_key {
             return self.rank.cmp(&other.rank);
         }
-        let (stamp, other_stamp) = (self.ts.to_be_bytes(), other.ts.to_be_bytes());
-        self.user_key.iter().chain(&stamp).cmp(other.user_key.iter().chain(&other_stamp))
+        InternalKey::cmp_parts((&self.user_key, self.ts), (&other.user_key, other.ts))
     }
 }
 

@@ -67,7 +67,7 @@ impl Value {
 ///
 /// Keys are stored as InternalKey (user_key + timestamp), allowing multiple
 /// versions of the same key to coexist. The SkipMap stores encoded InternalKeys
-/// as bytes, which are sorted lexicographically (user_key ascending, timestamp descending).
+/// in the order of their bytes: the versions of a key together, newest first.
 pub struct MemTable {
     /// SkipMap with encoded InternalKey as the key
     map: Arc<SkipMap<Vec<u8>, Value>>,
@@ -159,32 +159,12 @@ impl MemTable {
     /// * `Some((Value, Timestamp))` if a visible version is found
     /// * `None` if no visible version exists
     pub fn get_with_ts(&self, user_key: &[u8], snapshot_ts: Timestamp) -> Option<(Value, Timestamp)> {
-        // Build the search key: UserKey + SnapshotTimestamp
-        let search_key = InternalKey::new(user_key.to_vec(), snapshot_ts);
-        let encoded_search_key = search_key.encode();
-
-        // CORRECTION: We use `encoded_search_key..` (RangeFrom), not `..=`.
-        // Since we sort "Newest First" (inverted TS), a higher timestamp
-        // means a smaller numeric value.
-        // We're looking for entries whose timestamp is <= SnapshotTimestamp.
-        // In inverted space that means: EntryKey >= SearchKey.
-        // So we start at SearchKey and move forward.
-        for entry in self.map.range(encoded_search_key..) {
-            let key_bytes = entry.key();
-            let value = entry.value();
-
-            if let Some(entry_user_key) = InternalKey::extract_user_key(key_bytes.as_slice()) {
-                if entry_user_key == user_key {
-                    let ts = InternalKey::extract_timestamp(key_bytes.as_slice()).unwrap_or(snapshot_ts);
-                    return Some((value.clone(), ts));
-                } else {
-                    // As soon as the UserKey no longer matches, we can stop,
-                    // since the map is sorted by UserKey.
-                    break;
-                }
-            }
-        }
-        None
+        // The versions of a key stand together, newest first: the first entry
+        // at or after the search key is the version, or there is none.
+        let search_key = InternalKey::new(user_key.to_vec(), snapshot_ts).encode();
+        let entry = self.map.range(search_key..).next()?;
+        let found = InternalKey::decode(entry.key())?;
+        (found.user_key() == user_key).then(|| (entry.value().clone(), found.timestamp()))
     }
 
     /// Retrieves all versions of a key (for debugging/testing).
@@ -203,7 +183,7 @@ impl MemTable {
             let value = entry.value();
 
             if let Some(entry_user_key) = InternalKey::extract_user_key(key_bytes.as_slice()) {
-                if entry_user_key == user_key {
+                if *entry_user_key == *user_key {
                     if let Some(ts) = InternalKey::extract_timestamp(key_bytes.as_slice()) {
                         versions.push((ts, value.clone()));
                     }
@@ -223,7 +203,8 @@ impl MemTable {
         })
     }
 
-    /// Like [`Self::iter`], but starting at the first encoded key `>= start`.
+    /// Like [`Self::iter`], but starting at the first encoded key `>= start`,
+    /// for a prefix [`InternalKey::encode_prefix`].
     pub fn iter_from<'a>(&'a self, start: &'a [u8]) -> impl Iterator<Item = (Vec<u8>, Value)> + 'a {
         self.map
             .range::<[u8], _>((Bound::Included(start), Bound::Unbounded))
@@ -303,6 +284,19 @@ mod tests {
         assert!(matches!(tombstone, Some(Value::Tombstone)));
     }
 
+    // A longer key whose bytes behind the shared start lie between the stamps
+    // of a read and of the version it looks for does not hide that version.
+    #[test]
+    fn key_order_memtable_finds_the_version_behind_a_longer_key() {
+        let memtable = MemTable::new();
+        let longer = [&b"k"[..], &(u64::MAX - 150).to_be_bytes(), b"x"].concat();
+        memtable.set(b"k".to_vec(), Timestamp::new(100), Value::Inline(b"A".to_vec(), None));
+        memtable.set(longer, Timestamp::new(10), Value::Inline(b"B".to_vec(), None));
+
+        let found = memtable.get_with_ts(b"k", Timestamp::new(160));
+        assert!(matches!(&found, Some((Value::Inline(v, _), ts)) if v == b"A" && ts.as_u64() == 100), "{found:?}");
+    }
+
     #[test]
     fn test_memtable_get_all_versions() {
         let memtable = MemTable::new();
@@ -324,7 +318,7 @@ mod tests {
         memtable.set(b"key".to_vec(), Timestamp::new(100), Value::Inline(b"old-value".to_vec(), None));
         memtable.set(b"key".to_vec(), Timestamp::new(100), Value::Inline(b"new".to_vec(), None));
 
-        assert_eq!(memtable.size_bytes(), 3 + 8 + 3);
+        assert_eq!(memtable.size_bytes(), 3 + 10 + 3);
     }
 
     // Only offloaded values have bytes in the vLog; their `len` is what counts.

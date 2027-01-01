@@ -152,8 +152,8 @@ impl CompactionJob {
         let user_key = InternalKey::extract_user_key(&encoded_key)?;
         let timestamp = InternalKey::extract_timestamp(&encoded_key)?;
 
-        if group.user_key.as_deref() != Some(user_key) {
-            group.user_key = Some(user_key.to_vec());
+        if group.user_key.as_deref() != Some(&*user_key) {
+            group.user_key = Some(user_key.into_owned());
             group.done = false;
         }
 
@@ -290,7 +290,7 @@ impl CompactionRun<'_> {
                 break;
             }
             last_user_key.clear();
-            last_user_key.extend_from_slice(user_key);
+            last_user_key.extend_from_slice(&user_key);
 
             current_size += key.len() + match &dbv {
                 DataBlockValue::Pointer(_) => std::mem::size_of::<ValuePointer>(),
@@ -522,8 +522,8 @@ pub fn select_sstables_for_level_compaction(
 
     let target_tables = manifest.find_overlapping_sstables(
         source_level + 1,
-        InternalKey::extract_user_key(&min_key).unwrap_or_default(),
-        InternalKey::extract_user_key(&max_key).unwrap_or_default(),
+        &InternalKey::extract_user_key(&min_key).unwrap_or_default(),
+        &InternalKey::extract_user_key(&max_key).unwrap_or_default(),
     );
 
     (selected, target_tables)
@@ -940,7 +940,7 @@ pub(crate) mod tests {
         let job = CompactionJob::new(vec![], vec![], CompactionConfig::default());
         let out = job.filter_entries(entries)?;
         assert_eq!(out.len(), 1, "expired entry must be dropped");
-        assert_eq!(InternalKey::extract_user_key(&out[0].0), Some(b"key2".as_slice()));
+        assert_eq!(InternalKey::extract_user_key(&out[0].0).as_deref(), Some(b"key2".as_slice()));
         Ok(())
     }
 
@@ -1049,8 +1049,8 @@ pub(crate) mod tests {
             let Some(timestamp) = InternalKey::extract_timestamp(&encoded_key) else {
                 continue;
             };
-            if last_user_key.as_deref() != Some(user_key) {
-                last_user_key = Some(user_key.to_vec());
+            if last_user_key.as_deref() != Some(&*user_key) {
+                last_user_key = Some(user_key.into_owned());
                 group_done = false;
             }
             if group_done {
@@ -1234,11 +1234,11 @@ pub(crate) mod tests {
         tables.iter().map(|t| t.blocks_read.load(std::sync::atomic::Ordering::Relaxed)).sum()
     }
 
-    // 1200 entries of 28 bytes over three tables of two blocks each; files
+    // 1200 entries of 30 bytes over three tables of two blocks each; files
     // are cut at 480 entries.
     fn file_by_file_job() -> (CompactionJob, Vec<Arc<SSTableReader>>) {
         let tables = interleaved_tables(3, 1200);
-        let max_sstable_size = 1200 * 28 * 2 / 5;
+        let max_sstable_size = 1200 * 30 * 2 / 5;
         let config = CompactionConfig { max_sstable_size, ..Default::default() };
         (CompactionJob::new(tables.clone(), vec![], config), tables)
     }
@@ -1298,7 +1298,7 @@ pub(crate) mod tests {
     }
 
     // Each file's filter is sized for its share of the 3 × 400 keys left,
-    // taken from the data bytes left with a margin of three: 594, 594, then
+    // taken from the data bytes left with a margin of three: 618, 618, then
     // the 240 keys left. Together they stay below twice the input keys, each
     // covers the keys of its file, and every key passes its file's filter.
     #[test]
@@ -1315,7 +1315,7 @@ pub(crate) mod tests {
             capacities.push(reader.bloom_capacity());
         }
         assert!(capacities.iter().sum::<usize>() <= 2 * 1200);
-        assert_eq!(capacities, vec![594, 594, 240]);
+        assert_eq!(capacities, vec![618, 618, 240]);
         Ok(())
     }
 

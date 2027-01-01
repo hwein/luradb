@@ -3200,6 +3200,197 @@ mod tests {
         serve_on(every_engine(&other), other.path(), assert_k_is_there);
     }
 
+    /// The data format file of `cfg`.
+    pub(super) fn data_format_file(cfg: &LuraConfig) -> PathBuf {
+        Path::new(&cfg.storage.system_dir).join("data_format")
+    }
+
+    /// Writes the data format file of `cfg` as a later version would.
+    pub(super) fn mark_as_newer(cfg: &LuraConfig) {
+        let number = crate::control::system::DATA_FORMAT + 1;
+        std::fs::write(data_format_file(cfg), format!("LuraDB data format {number}\nset by LuraDB 9.9.9\n")).unwrap();
+    }
+
+    /// Fails unless `cfg`'s data directory is marked with the data format of
+    /// this version.
+    pub(super) fn assert_marked(cfg: &LuraConfig) {
+        let (number, version) = (crate::control::system::DATA_FORMAT, env!("CARGO_PKG_VERSION"));
+        let text = std::fs::read_to_string(data_format_file(cfg)).unwrap();
+        assert_eq!(text, format!("LuraDB data format {number}\nset by LuraDB {version}\n"));
+    }
+
+    /// Everything below `dir`, files with their bytes, but for the lock file.
+    pub(super) fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                found.extend(snapshot(&path));
+                found.push((path, None));
+            } else if path.file_name().unwrap() != "lock" {
+                let bytes = std::fs::read(&path).unwrap();
+                found.push((path, Some(bytes)));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Removes the lock file of `cfg`, for a test that looks for a new one.
+    pub(super) fn remove_lock(cfg: &LuraConfig) -> PathBuf {
+        let lock = Path::new(&cfg.storage.system_dir).join("lock");
+        std::fs::remove_file(&lock).unwrap();
+        lock
+    }
+
+    // A file written anew would be another one: it gets its name by a rename.
+    #[test]
+    fn data_format_a_new_data_directory_is_marked_once() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || test_config(dir.path());
+        let inode = || std::fs::metadata(data_format_file(&config())).unwrap().ino();
+        serve_on(config(), dir.path(), |_| async {});
+        assert_marked(&config());
+        let first = inode();
+        serve_on(config(), dir.path(), |_| async {});
+        assert_marked(&config());
+        assert_eq!(inode(), first);
+    }
+
+    #[test]
+    fn data_format_a_newer_or_unreadable_number_stops_the_start_before_any_change() {
+        use crate::control::resources::{tests::{FakeProbe, GB}, NoRoomToRecover};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || test_config(dir.path());
+        let file = data_format_file(&config());
+        serve_on(config(), dir.path(), store_k);
+        let current = std::fs::read(&file).unwrap();
+        // The start creates both anew.
+        let lock = remove_lock(&config());
+        std::fs::remove_dir(&config().backup.dir).unwrap();
+        let refused = |what: &str| {
+            let before = snapshot(dir.path());
+            for _ in 0..2 {
+                let err = halted_start(config(), dir.path());
+                assert_exit_5_over(&err, &[&format!("unusable data in {}: ", file.display()), what]);
+                assert!(snapshot(dir.path()) == before);
+                assert!(!lock.exists());
+            }
+        };
+        mark_as_newer(&config());
+        refused("set by LuraDB 9.9.9");
+        std::fs::write(&file, "garbage").unwrap();
+        refused("the data format file cannot be read (garbage)");
+
+        let probe = FakeProbe::new();
+        probe.mount(dir.path(), 100 * GB, 15);
+        test_hook::use_probe(&config().storage.system_dir, Arc::clone(&probe));
+        mark_as_newer(&config());
+        refused("set by LuraDB 9.9.9");
+        std::fs::write(&file, current).unwrap();
+        let err = halted_start(config(), dir.path());
+        assert!(err.is::<NoRoomToRecover>(), "{err:#}");
+        assert_eq!(exit_code(&err), 4);
+        probe.set_free(dir.path(), GB);
+        serve_on(config(), dir.path(), assert_k_is_there);
+    }
+
+    // The mark follows the last store, here the relational one; what has
+    // converted before stays so. A store of an engine that is off converts
+    // once the engine is on, whatever the mark says.
+    #[test]
+    fn data_format_the_mark_follows_the_conversion_of_every_enabled_store() {
+        use crate::storage::test_fault;
+        let dir = old_data_directory();
+        let config = || every_engine(&dir);
+        let temporary = layout::shard_dir(Path::new(&config().rel.sstable_dir), 0).join("MANIFEST.tmp");
+        test_fault::fail_writes_of(&temporary);
+        halted_start(config(), dir.path());
+        test_fault::allow_writes_of(&temporary);
+        for store in ["sys/sstables", "sstables/shard_0"] {
+            assert!(std::fs::read(dir.path().join(store).join("MANIFEST")).unwrap().starts_with(b"LURAMAN\x01"), "{store}");
+        }
+        assert_eq!(manifests_with(&dir, b"{"), 1);
+        assert!(!data_format_file(&config()).exists());
+        serve_on(config(), dir.path(), assert_table_has_three_rows);
+        assert_marked(&config());
+
+        let dir = old_data_directory();
+        let config = |rel: bool| {
+            let mut cfg = every_engine(&dir);
+            cfg.rel.enabled = rel;
+            cfg
+        };
+        let manifest = layout::shard_dir(Path::new(&config(false).rel.sstable_dir), 0).join("MANIFEST");
+        serve_on(config(false), dir.path(), |_| async {});
+        assert_marked(&config(false));
+        assert!(std::fs::read(&manifest).unwrap().starts_with(b"{"));
+        serve_on(config(true), dir.path(), assert_table_has_three_rows);
+        assert!(std::fs::read(&manifest).unwrap().starts_with(b"LURAMAN\x01"));
+    }
+
+    #[test]
+    fn data_format_a_failed_mark_is_written_by_the_next_start() {
+        use crate::storage::test_fault;
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || test_config(dir.path());
+        let temporary = Path::new(&config().storage.system_dir).join("data_format.tmp");
+        test_fault::fail_writes_of(&temporary);
+        let err = halted_start(config(), dir.path());
+        test_fault::allow_writes_of(&temporary);
+        assert_eq!(exit_code(&err), 1, "{err:#}");
+        assert!(format!("{err:#}").contains(&temporary.display().to_string()), "{err:#}");
+        assert!(!data_format_file(&config()).exists());
+        serve_on(config(), dir.path(), |_| async {});
+        assert_marked(&config());
+    }
+
+    /// The header of a write-ahead log of the version after this one.
+    pub(super) fn newer_wal_header() -> [u8; 16] {
+        let mut header = crate::core::wal::wal_header(0);
+        header[7] += 1;
+        header
+    }
+
+    // The start would remove the leftovers in the log of the key-value
+    // engine, which opens before the relational one, and create the lock and
+    // the backup directory before either.
+    #[test]
+    fn wal_newer_a_newer_log_stops_the_start_before_any_log_changes() {
+        use crate::core::wal::{segment_path, segments_in, wal_header};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || {
+            let mut cfg = test_config(dir.path());
+            cfg.rel.enabled = true;
+            cfg
+        };
+        serve_on(config(), dir.path(), |_| async {});
+        let kv = PathBuf::from(config().storage.wal_path);
+        let next = segments_in(&kv).unwrap().last().unwrap().0 + 1;
+        std::fs::write(segment_path(&kv, next), wal_header(0)).unwrap();
+        std::fs::write(kv.join(format!("{:08}.wal.tmp", next + 1)), b"").unwrap();
+        let rel = PathBuf::from(config().rel.wal_path);
+        for (n, header) in [(1, wal_header(0)), (2, newer_wal_header()), (3, wal_header(0))] {
+            std::fs::write(segment_path(&rel, n), header).unwrap();
+        }
+        let lock = remove_lock(&config());
+        std::fs::remove_dir(&config().backup.dir).unwrap();
+
+        let before = snapshot(dir.path());
+        let err = halted_start(config(), dir.path());
+        let path = segment_path(&rel, 2).display().to_string();
+        assert_exit_5_over(&err, &[&path, "written by a newer LuraDB version", crate::storage::NEWER_DATA_REMEDY]);
+        assert!(snapshot(dir.path()) == before);
+        assert!(!lock.exists());
+
+        // The start leaves the log of an engine that is off alone.
+        let mut off = config();
+        off.rel.enabled = false;
+        serve_on(off, dir.path(), |_| async {});
+        assert_eq!(std::fs::read(segment_path(&rel, 2)).unwrap(), newer_wal_header());
+    }
+
     /// The relational engine of data shard `shard` on `cfg`'s paths, like
     /// [`open_kv_engine`].
     async fn open_rel_engine(
@@ -3292,7 +3483,7 @@ mod tests {
         assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k", "clé")).await.0, 200);
     }
 
-    async fn assert_table_has_three_rows(addr: SocketAddr) {
+    pub(super) async fn assert_table_has_three_rows(addr: SocketAddr) {
         assert_eq!(run_sql(addr, "SELECT COUNT(*) FROM t").await["rows"], json!([[3]]));
     }
 

@@ -17,7 +17,11 @@ use super::{
 };
 use crate::backup::cron::format_utc_timestamp;
 use crate::config::LuraConfig;
-use crate::control::{system, Engine};
+use crate::control::{
+    resources,
+    system::{self, DATA_FORMAT},
+    Engine,
+};
 use crate::core::{
     engine_runtime,
     storage_thread::{StorageHandle, WalTarget},
@@ -53,7 +57,9 @@ struct Marker {
 /// Changes the shard count of the data directory `config` names to
 /// `shards`, or finishes a change to it that stopped halfway. The server
 /// must be stopped, every write-ahead log empty, and the SSTable directory
-/// of every enabled engine present.
+/// of every enabled engine present. Takes on a data directory of an earlier
+/// version, converting each store it opens, and marks it with the data
+/// format; refuses data of a newer version before it changes anything.
 pub fn migrate_shards(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     anyhow::ensure!(shards > 0, "the shard count must be at least 1");
     let tokio = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
@@ -74,6 +80,10 @@ fn with_migration_remedy(mut error: anyhow::Error) -> anyhow::Error {
 async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     let system_dir = Path::new(&config.storage.system_dir);
     anyhow::ensure!(system_dir.is_dir(), "no data directory at {}", system_dir.display());
+    let current = system::check_data_format(system_dir)? == Some(DATA_FORMAT);
+    let engines = engine_files(config);
+    let [kv, json, rel] = engines.each_ref().map(|(_, files)| files.wal.as_path());
+    wal::refuse_newer_logs(&[&system_dir.join(system::WAL_FILE), kv, json, rel])?;
     let _lock = system::lock_data_dir(system_dir).context("stop the server before changing the shard count")?;
     if ![0, shards].contains(&config.multicore.shards) {
         tracing::warn!(
@@ -81,7 +91,7 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
             config.multicore.shards
         );
     }
-    for (engine, files) in engine_files(config) {
+    for (engine, files) in &engines {
         let enabled = match engine {
             Engine::Kv => true,
             Engine::Json => config.json.enabled,
@@ -113,6 +123,13 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
         );
     }
 
+    #[cfg(not(test))]
+    let probe = &resources::SystemProbe;
+    #[cfg(test)]
+    let probe = &*super::test_hook::probe(&config.storage.system_dir);
+    let base = std::env::current_dir().context("reading the working directory")?;
+    resources::check_room(probe,&resources::stores_to_rewrite(config, &base))?;
+
     let (mut storage_thread, hub) = start_storage_thread(config, Default::default())?;
     let opened = system::open_with_wal(system_dir, WriteAheadLog::with_storage_handle(hub.clone(), WalTarget::Sys)).await;
     let result = match opened {
@@ -124,7 +141,11 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
         Err(e) => Err(e),
     };
     storage_thread.shutdown();
-    result
+    result?;
+    if !current {
+        system::mark_data_format(system_dir)?;
+    }
+    Ok(())
 }
 
 /// Whether the log at `path` holds a record, and the ends a crash cut off of
@@ -492,11 +513,14 @@ fn is_shard_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        append_delete_record, append_torn_frame, damage_log, exchange, get, head_lsn, last_segment, open_kv_engine, request,
-        shard_in, sql_body, test_config, then_shutdown, with_body,
+        append_delete_record, append_torn_frame, assert_marked, assert_table_has_three_rows, damage_log, data_format_file,
+        exchange, get, head_lsn, last_segment, mark_as_newer, newer_wal_header, open_kv_engine, remove_lock, request,
+        shard_in, snapshot, sql_body, test_config, then_shutdown, with_body,
     };
     use super::super::{test_hook, Server};
     use super::*;
+    use crate::control::resources::{tests::{FakeProbe, GB}, NoRoomToRecover};
+    use crate::storage::NEWER_DATA_REMEDY;
     use crate::control::slots::domain_name_for_shard;
     use crate::engines::lsm::domain::fnv64;
     use crate::engines::lsm::hlc::{HLCTimestamp, HybridLogicalClock};
@@ -1073,6 +1097,202 @@ mod tests {
         });
         assert_eq!(shards, ["0", "1"]);
         assert_eq!(documents, [200, 200]);
+    }
+
+    /// A data directory of the previous data format without a mark; [`config`]
+    /// on it has every engine on.
+    fn old_data_directory() -> tempfile::TempDir {
+        crate::engines::lsm::format_upgrade::tests::fixture("data-dir")
+    }
+
+    fn refused_start(config: LuraConfig) -> anyhow::Error {
+        Server::start(Arc::new(config), Path::new("luradb.toml")).err().expect("refused")
+    }
+
+    fn is_converted(manifest: impl AsRef<Path>) -> bool {
+        std::fs::read(manifest).unwrap().starts_with(b"LURAMAN\x01")
+    }
+
+    #[test]
+    fn migrate_format_a_data_directory_of_the_previous_version_is_converted_and_marked() {
+        let dir = old_data_directory();
+        let cfg = || config(dir.path(), 0);
+        migrate_shards(&cfg(), 2).unwrap();
+        assert_marked(&cfg());
+        assert!(is_converted(Path::new(&cfg().storage.system_dir).join("sstables/MANIFEST")));
+        serve(cfg(), assert_table_has_three_rows);
+    }
+
+    // Also with no store of an engine opened: the shard count is the stored
+    // one. The next start converts those.
+    #[test]
+    fn migrate_format_the_shard_count_it_has_already_marks_the_data_directory() {
+        let dir = old_data_directory();
+        let cfg = || config(dir.path(), 0);
+        migrate_shards(&cfg(), 1).unwrap();
+        assert_marked(&cfg());
+        let kv = Path::new(&cfg().storage.sstable_dir).join("shard_0/MANIFEST");
+        assert!(!is_converted(&kv));
+        serve(cfg(), assert_table_has_three_rows);
+        assert!(is_converted(&kv));
+    }
+
+    #[test]
+    fn migrate_format_a_changed_shard_count_after_the_update_is_solved_by_the_tool() {
+        let dir = old_data_directory();
+        let cfg = || config(dir.path(), 2);
+        let err = refused_start(cfg());
+        assert!(format!("{err:#}").contains("shard count changed"), "{err:#}");
+        assert!(!data_format_file(&cfg()).exists());
+        migrate_shards(&cfg(), 2).unwrap();
+        assert_marked(&cfg());
+        serve(cfg(), assert_table_has_three_rows);
+    }
+
+    #[test]
+    fn migrate_format_an_interrupted_migration_of_the_previous_version_is_finished() {
+        let dir = old_data_directory();
+        let cfg = || config(dir.path(), 0);
+        let root = std::fs::canonicalize(&cfg().storage.sstable_dir).unwrap();
+        test_hook::fail_migration_at(&root.to_string_lossy(), "after its swap");
+        let err = migrate_shards(&cfg(), 2).unwrap_err();
+        assert!(format!("{err:#}").contains("injected fault after its swap"), "{err:#}");
+        assert!(!data_format_file(&cfg()).exists());
+        let err = refused_start(cfg());
+        assert!(format!("{err:#}").contains("shard migration incomplete — rerun the migration tool"), "{err:#}");
+        assert!(!data_format_file(&cfg()).exists());
+
+        migrate_shards(&cfg(), 2).unwrap();
+        assert_marked(&cfg());
+        serve(cfg(), assert_table_has_three_rows);
+        let files = snapshot(dir.path());
+        let manifests: Vec<_> = files.iter().filter(|(path, _)| path.ends_with("MANIFEST")).collect();
+        assert_eq!(manifests.len(), 1 + 3 * 2);
+        for (path, bytes) in manifests {
+            assert!(bytes.as_ref().unwrap().starts_with(b"LURAMAN\x01"), "{}", path.display());
+        }
+    }
+
+    /// What a data directory of the previous data format needs free: for its
+    /// write-ahead logs, for the conversion of the system store and of the
+    /// key-value, JSON and relational one, and for the first compaction of
+    /// the system store.
+    fn room(dir: &Path) -> (u64, [u64; 4], u64) {
+        let size = |name: &str| std::fs::metadata(dir.join(name)).unwrap().len();
+        let logs = ["sys/wal", "luradb.wal", "json.wal", "rel.wal"]
+            .iter()
+            .flat_map(|log| std::fs::read_dir(dir.join(log)).unwrap())
+            .map(|file| file.unwrap().metadata().unwrap().len())
+            .sum();
+        let tables = |store: &str| {
+            let bytes = size(&format!("{store}/sstable_000000.sst"));
+            bytes + bytes.div_ceil(4)
+        };
+        let stores = [
+            tables("sys/sstables") + size("sys/vlog"),
+            tables("sstables/shard_0") + size("shard_0/luradb.vlog"),
+            tables("json_sstables/shard_0") + size("shard_0/json.vlog"),
+            tables("rel_sstables/shard_0") + size("shard_0/rel.vlog"),
+        ];
+        (logs, stores, tables("sys/sstables"))
+    }
+
+    // The store of an engine that is off counts like the others: a change of
+    // the shard count converts it, too.
+    #[test]
+    fn migrate_format_the_tool_checks_room_for_the_conversion() {
+        let probe = FakeProbe::new();
+        let refused = |dir: &Path, cfg: &LuraConfig, free: u64| {
+            probe.set_free(dir, free);
+            let before = snapshot(dir);
+            let err = migrate_shards(cfg, 2).unwrap_err();
+            assert!(err.is::<NoRoomToRecover>(), "{err:#}");
+            assert_eq!(crate::server::exit_code(&err), 4);
+            assert!(err.to_string().contains("and the conversion of the largest store to the current data format"), "{err:#}");
+            assert!(snapshot(dir) == before);
+            assert!(!data_format_file(cfg).exists());
+        };
+        let on_probe = |dir: &Path, cfg: &LuraConfig| {
+            probe.mount(dir, 100 * GB, 0);
+            test_hook::use_probe(&cfg.storage.system_dir, Arc::clone(&probe));
+        };
+
+        let dir = old_data_directory();
+        let cfg = config(dir.path(), 0);
+        on_probe(dir.path(), &cfg);
+        let (logs, stores, compaction) = room(dir.path());
+        let conversion = stores.into_iter().max().unwrap() + compaction;
+        assert!(conversion > 0);
+        refused(dir.path(), &cfg, logs + conversion - 1);
+
+        let dir = old_data_directory();
+        let mut cfg = config(dir.path(), 0);
+        cfg.rel.enabled = false;
+        on_probe(dir.path(), &cfg);
+        let vlog = layout::shard_file(Path::new(&cfg.rel.vlog_path), 0);
+        let values = std::fs::read(&vlog).unwrap();
+        std::fs::write(&vlog, [&values[..], &[0; 10_000]].concat()).unwrap();
+        let (logs, [system, kv, json, rel], compaction) = room(dir.path());
+        let needed = logs + rel + compaction;
+        assert!(needed - 1 > logs + system.max(kv).max(json) + compaction);
+        refused(dir.path(), &cfg, needed - 1);
+        probe.set_free(dir.path(), needed);
+        migrate_shards(&cfg, 2).unwrap();
+        assert_marked(&cfg);
+        assert!(is_converted(Path::new(&cfg.rel.sstable_dir).join("shard_0/MANIFEST")));
+    }
+
+    // Before the lock, the look for the data of each engine and the check of
+    // the free space, each of which would fail too.
+    #[test]
+    fn migrate_format_a_newer_number_stops_the_tool_before_anything_else() {
+        let dir = tempfile::TempDir::new().unwrap();
+        serve(config(dir.path(), 1), |addr| async move { fill(addr, &two_domains()).await });
+        let cfg = config(dir.path(), 0);
+        std::fs::rename(&cfg.storage.sstable_dir, dir.path().join("aside")).unwrap();
+        let probe = FakeProbe::new();
+        probe.mount(dir.path(), 100 * GB, 15);
+        test_hook::use_probe(&cfg.storage.system_dir, probe);
+        let lock = remove_lock(&cfg);
+        mark_as_newer(&cfg);
+        let refused = |what: &str| {
+            let before = snapshot(dir.path());
+            let err = migrate_shards(&cfg, 2).unwrap_err();
+            assert_eq!(crate::server::exit_code(&err), 5, "{err:#}");
+            let damaged = err.downcast_ref::<DamagedData>().expect("DamagedData");
+            assert_eq!(damaged.path, data_format_file(&cfg));
+            assert!(damaged.what.contains(what), "{err:#}");
+            assert!(snapshot(dir.path()) == before);
+            assert!(!lock.exists());
+        };
+        refused("set by LuraDB 9.9.9");
+        std::fs::write(data_format_file(&cfg), "garbage").unwrap();
+        refused("cannot be read (garbage)");
+    }
+
+    // Of the system store and of every engine, also one that is off.
+    #[test]
+    fn wal_newer_the_tool_stops_on_a_newer_system_log_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        serve(config(dir.path(), 1), |addr| async move { fill(addr, &two_domains()).await });
+        let mut cfg = config(dir.path(), 0);
+        cfg.rel.enabled = false;
+        let lock = remove_lock(&cfg);
+        let system_log = Path::new(&cfg.storage.system_dir).join(system::WAL_FILE);
+        for log in [&*system_log, Path::new(&cfg.storage.wal_path), Path::new(&cfg.json.wal_path), Path::new(&cfg.rel.wal_path)] {
+            let segment = last_segment(log);
+            let header = std::fs::read(&segment).unwrap();
+            std::fs::write(&segment, newer_wal_header()).unwrap();
+            let before = snapshot(dir.path());
+            let err = migrate_shards(&cfg, 2).unwrap_err();
+            assert_eq!(crate::server::exit_code(&err), 5, "{err:#}");
+            let damaged = err.downcast_ref::<DamagedData>().expect("DamagedData");
+            assert_eq!((&damaged.path, damaged.remedy.as_str()), (&segment, NEWER_DATA_REMEDY));
+            assert!(damaged.what.contains("written by a newer LuraDB version"), "{err:#}");
+            assert!(snapshot(dir.path()) == before);
+            assert!(!lock.exists());
+            std::fs::write(&segment, header).unwrap();
+        }
     }
 
     /// Fills `dir` with a file named `content` holding it.

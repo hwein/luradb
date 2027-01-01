@@ -107,6 +107,22 @@ impl DamagedData {
     }
 }
 
+/// The way out of a write-ahead log a newer version wrote.
+pub const NEWER_DATA_REMEDY: &str = "start the LuraDB version that wrote this data or a later one; this version cannot \
+    open it, but it can restore a backup archive whose format it reads into a new data directory (see \"Data the start \
+    cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of a data directory of a newer data format, `<v>` in place of
+/// the version that set it.
+pub const NEWER_DATA_FORMAT_REMEDY: &str = "start LuraDB <v> or a later version; this version cannot open it, but it can \
+    restore a backup archive whose format it reads into a new data directory (see \"Data the start cannot use\" in \
+    packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of an unreadable data format file.
+pub const DATA_FORMAT_FILE_REMEDY: &str = "if this LuraDB version or an earlier one last ran on this data directory, \
+    delete the file and start again, the start writes it anew; otherwise start the version that last ran on it (see \
+    \"Data the start cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+
 /// The way out of damage to a file of a store.
 pub const STORE_FILE_REMEDY: &str = "put the file back if it was moved or lost in a copy; for a file under the \
     paths of [json] or [rel], [json] enabled = false or [rel] enabled = false starts the server without that engine; \

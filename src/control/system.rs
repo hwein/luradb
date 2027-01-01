@@ -1,6 +1,7 @@
 //! System store: an LSM instance of its own, under `storage.system_dir`, for
 //! the keys that belong to no domain — auth records and the store's markers.
-//! Beside it lies the lock that keeps a second process off the data.
+//! Beside it lie the lock that keeps a second process off the data and the
+//! file that names the data format of the data directory.
 
 use crate::auth::{PREFIX_PERM, PREFIX_USER};
 use crate::core::wal::WriteAheadLog;
@@ -8,7 +9,9 @@ use crate::engines::lsm::engine::{BatchOp, LsmEngineConfig, LsmEngineOptions, Ls
 use crate::engines::lsm::format_upgrade::prepare_store;
 use crate::engines::StorageEngine;
 use crate::storage::vlog::VLog;
-use anyhow::Result;
+use crate::storage::{sync_dir, DamagedData, DATA_FORMAT_FILE_REMEDY, NEWER_DATA_FORMAT_REMEDY};
+use anyhow::{Context, Result};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,6 +33,11 @@ const SHARDED_LAYOUT: &[u8] = b"2";
 const MIGRATION_KEY: &[u8] = b"__sys:meta:migration";
 /// Locked by the one process that uses the data directories.
 const LOCK_FILE: &str = "lock";
+/// Names the data format of the data directory and the version that set it.
+const DATA_FORMAT_FILE: &str = "data_format";
+/// The version of the data format of the data directory; every change to a
+/// stored format raises it by one.
+pub const DATA_FORMAT: u32 = 1;
 
 /// Exclusive use of the data directories, held until it drops: the open
 /// descriptor holds the lock.
@@ -57,6 +65,62 @@ pub fn lock_data_dir(dir: &Path) -> Result<DataLock> {
         anyhow::bail!("lock {}: {e}", path.display());
     }
     Ok(DataLock { _file: file })
+}
+
+/// The data format the data directory with the system store in `dir` is
+/// marked with, `None` for a new one and one of an earlier version. Fails
+/// with [`DamagedData`] for a newer format and an unreadable file; changes
+/// nothing.
+pub fn check_data_format(dir: &Path) -> Result<Option<u32>> {
+    let path = dir.join(DATA_FORMAT_FILE);
+    let content = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        content => content.with_context(|| format!("read {}", path.display()))?,
+    };
+    let (what, remedy) = match parse_data_format(&content) {
+        Some((number, _)) if number <= DATA_FORMAT => return Ok(Some(number)),
+        Some((number, version)) => (
+            format!(
+                "the data directory has data format {number}, set by LuraDB {version}; \
+                 this version reads data format {DATA_FORMAT}"
+            ),
+            NEWER_DATA_FORMAT_REMEDY.replace("<v>", version),
+        ),
+        None => {
+            let start = content[..content.len().min(64)].escape_ascii();
+            (format!("the data format file cannot be read ({start})"), DATA_FORMAT_FILE_REMEDY.to_string())
+        }
+    };
+    Err(DamagedData { path, what, remedy }.into())
+}
+
+/// The number and the version in `content`, `None` unless it is exactly what
+/// [`mark_data_format`] of some version writes.
+fn parse_data_format(content: &[u8]) -> Option<(u32, &str)> {
+    let text = std::str::from_utf8(content).ok()?.strip_prefix("LuraDB data format ")?.strip_suffix('\n')?;
+    let (digits, version) = text.split_once("\nset by LuraDB ")?;
+    let number: u32 = digits.parse().ok()?;
+    let exact = number > 0 && number.to_string() == digits && !version.is_empty() && !version.contains(['\n', '\r']);
+    exact.then_some((number, version))
+}
+
+/// Marks the data directory with the system store in `dir` with
+/// [`DATA_FORMAT`]. A crash leaves the file whole or as it was.
+pub fn mark_data_format(dir: &Path) -> Result<()> {
+    let path = dir.join(DATA_FORMAT_FILE);
+    let temporary = path.with_extension("tmp");
+    let text = format!("LuraDB data format {DATA_FORMAT}\nset by LuraDB {}\n", env!("CARGO_PKG_VERSION"));
+    let write = || {
+        #[cfg(test)]
+        crate::storage::test_fault::check(&temporary)?;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    };
+    write().with_context(|| format!("write {}", temporary.display()))?;
+    std::fs::rename(&temporary, &path)
+        .with_context(|| format!("rename {} to {}", temporary.display(), path.display()))?;
+    sync_dir(dir)
 }
 
 /// The marker of a shard-count migration that has not finished.
@@ -170,6 +234,71 @@ pub async fn migrate_auth(kv: &LsmStorageEngine, sys: &LsmStorageEngine) -> Resu
 mod tests {
     use super::*;
     use crate::core::storage_thread::{TestHub, WalTarget};
+
+/// Fails unless the data format file in `dir` stops the start with
+    /// exactly `what` and `remedy`.
+    fn assert_format_refused(dir: &Path, what: &str, remedy: &str) {
+        let err = check_data_format(dir).expect_err(what);
+        let damaged = err.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage: {err:#}"));
+        assert_eq!((&damaged.path, damaged.what.as_str(), damaged.remedy.as_str()), (&dir.join("data_format"), what, remedy));
+    }
+
+    #[test]
+    fn data_format_file_text_and_checks() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        assert_eq!(check_data_format(&dir.join("missing")).unwrap(), None);
+        assert_eq!(check_data_format(dir).unwrap(), None);
+        mark_data_format(dir).unwrap();
+        let file = dir.join("data_format");
+        let text = format!("LuraDB data format {DATA_FORMAT}\nset by LuraDB {}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no temporary file is left");
+        assert_eq!(check_data_format(dir).unwrap(), Some(DATA_FORMAT));
+
+        for newer in [DATA_FORMAT + 1, u32::MAX] {
+            std::fs::write(&file, format!("LuraDB data format {newer}\nset by LuraDB 9.9.9\n")).unwrap();
+            let what = format!(
+                "the data directory has data format {newer}, set by LuraDB 9.9.9; this version reads data format {DATA_FORMAT}"
+            );
+            assert_format_refused(dir, &what, &NEWER_DATA_FORMAT_REMEDY.replace("<v>", "9.9.9"));
+            let err = check_data_format(dir).unwrap_err().to_string();
+            assert!(err.contains("; start LuraDB 9.9.9 or a later version; "), "{err}");
+            assert!(err.contains("of the LuraDB source repository"), "{err}");
+        }
+
+        let numbered = |number: &str| format!("LuraDB data format {number}\nset by LuraDB 9.9.9\n").into_bytes();
+        let unreadable = [
+            Vec::new(),
+            b"garbage".to_vec(),
+            vec![b'x'; 64],
+            numbered("0"),
+            numbered(&format!("+{DATA_FORMAT}")),
+            numbered(&format!("0{DATA_FORMAT}")),
+            numbered("99999999999999999999"),
+            format!("LuraDB data format {DATA_FORMAT}\n").into_bytes(),
+            format!("LuraDB data format {DATA_FORMAT}\nset by LuraDB \n").into_bytes(),
+            text.trim_end().as_bytes().to_vec(),
+            text.replace('\n', "\r\n").into_bytes(),
+            format!("{text}more\n").into_bytes(),
+            text.replace(&DATA_FORMAT.to_string(), "?").into_bytes().iter().map(|b| if *b == b'?' { 0xFF } else { *b }).collect(),
+        ];
+        for content in unreadable {
+            std::fs::write(&file, &content).unwrap();
+            let shown = content[..content.len().min(64)].escape_ascii();
+            let what = format!("the data format file cannot be read ({shown})");
+            assert_format_refused(dir, &what, DATA_FORMAT_FILE_REMEDY);
+        }
+        std::fs::write(&file, [b'x'; 65]).unwrap();
+        let what = format!("the data format file cannot be read ({})", "x".repeat(64));
+        assert_format_refused(dir, &what, DATA_FORMAT_FILE_REMEDY);
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let err = check_data_format(dir).unwrap_err();
+        assert!(!err.is::<DamagedData>(), "{err:#}");
+        assert!(format!("{err:#}").starts_with(&format!("read {}: ", file.display())), "{err:#}");
+    }
 
     async fn reopen(engine: Arc<LsmStorageEngine>, dir: &Path) -> Arc<LsmStorageEngine> {
         engine.shutdown().await;

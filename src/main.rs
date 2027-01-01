@@ -57,8 +57,8 @@ async fn shutdown_signal() {
 }
 
 /// Exit code 1 for a failed start, 4 when a volume lacks the room to recover,
-/// 5 when data the start needs is missing, unreadable or inconsistent; a failed
-/// sync exits with 3 from where it happens.
+/// 5 for data the start cannot use, data of a newer data format included; a
+/// failed sync exits with 3 from where it happens.
 fn main() -> ExitCode {
     let code = match run() {
         Ok(()) => ExitCode::SUCCESS,

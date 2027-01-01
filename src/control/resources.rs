@@ -1102,6 +1102,12 @@ fn engine_files(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
     all_files(config, base).into_iter().filter(|engine| engine.enabled).collect()
 }
 
+/// Those of them a change of the shard count can rewrite: the system store
+/// and every engine with an SSTable directory, on or off.
+pub fn stores_to_rewrite(config: &LuraConfig, base: &Path) -> Vec<EngineFiles> {
+    all_files(config, base).into_iter().filter(|engine| engine.system || engine.sstables.is_dir()).collect()
+}
+
 /// The bytes of the write-ahead log at `path`: its segments, or the file of
 /// an earlier version, and a log moved aside for its first replay.
 fn wal_bytes(path: &Path) -> u64 {

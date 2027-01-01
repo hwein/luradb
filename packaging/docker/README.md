@@ -133,6 +133,8 @@ stays stopped. LuraDB stops with its own exit code in three cases:
   the same way; the message names the file or record and the way out, see
   "Data the start cannot use" in [INSTALL.md](../INSTALL.md).
   --migrate-shards also stops with exit code 5, see "Data the start cannot use".
+  Data of a newer data format also stops with 5, for example after a
+  switch back to an older image tag.
 
 Docker's restart policies cannot leave out an exit code: with `restart:
 unless-stopped` or `restart: always`, an exit 4 or 5 restarts in a loop.

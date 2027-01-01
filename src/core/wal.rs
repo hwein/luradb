@@ -4,9 +4,10 @@ use crate::core::storage_thread::{
 };
 use crate::core::storage_thread::{StorageHandle, WalMark, WalPermit, WalSegments, WalTarget};
 use crate::storage::write_failures::IoFailures;
-use crate::storage::{DamagedData, WAL_REMEDY};
+use crate::storage::{DamagedData, NEWER_DATA_REMEDY, WAL_REMEDY};
 #[cfg(test)]
 use crate::storage::write_failures::WriteFailures;
+use anyhow::Context;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io::SeekFrom;
@@ -22,7 +23,8 @@ use tokio::sync::{mpsc, oneshot};
 /// The first bytes of every log this version writes, followed by the LSN of
 /// the last record before the log's first one (`u64`, big-endian): the LSNs
 /// go on across restarts. Its records carry checksums, see [`frame_record`].
-/// Earlier versions refuse such a log.
+/// Earlier versions refuse such a log. The last byte is the version of the
+/// log format; a higher one names a newer version, see [`newer_header`].
 pub const WAL_MAGIC: [u8; 8] = *b"LURAWAL\x04";
 pub const WAL_HEADER_LEN: u64 = WAL_MAGIC.len() as u64 + 8;
 /// The header of the previous version: laid out like this one's, before
@@ -193,6 +195,51 @@ pub(crate) fn migrating_log(path: &Path) -> std::io::Result<Option<PathBuf>> {
     name.push(MIGRATING_SUFFIX);
     let migrating = PathBuf::from(name);
     Ok(migrating.try_exists()?.then_some(migrating))
+}
+
+/// The version in `head`, the start of a log file, if a newer version than
+/// this one wrote it.
+pub(crate) fn newer_header(head: &[u8]) -> Option<u8> {
+    let (version, name) = head.get(..WAL_MAGIC.len())?.split_last()?;
+    (WAL_MAGIC.starts_with(name) && *version > WAL_MAGIC[7]).then_some(*version)
+}
+
+/// The error over the log file `path` of the newer log format `version`.
+fn newer_log(path: &Path, version: u8) -> DamagedData {
+    let what = format!(
+        "the write-ahead log was written by a newer LuraDB version (log format {version}, this version writes {})",
+        WAL_MAGIC[7]
+    );
+    DamagedData { path: path.to_path_buf(), what, remedy: NEWER_DATA_REMEDY.to_string() }
+}
+
+/// Fails with [`DamagedData`] if a newer version wrote any file of the logs
+/// at `paths`: a segment, or the single file of an earlier version, also one
+/// moved aside. Changes nothing; a missing file is none.
+pub(crate) fn refuse_newer_logs(paths: &[&Path]) -> anyhow::Result<()> {
+    use std::io::Read;
+    for path in paths {
+        let unreadable = || format!("read the write-ahead log {}", path.display());
+        let location = log_location(path).with_context(unreadable)?;
+        let mut files = Vec::from_iter(migrating_log(path).with_context(unreadable)?);
+        if location.is_dir() {
+            files.extend(segments_in(&location).with_context(unreadable)?.into_iter().map(|(_, segment)| segment));
+        } else {
+            files.push(location);
+        }
+        for file in files {
+            let mut head = Vec::new();
+            let opened = std::fs::File::open(&file);
+            match opened.and_then(|log| log.take(WAL_MAGIC.len() as u64).read_to_end(&mut head)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                read => read.with_context(|| format!("read {}", file.display()))?,
+            };
+            if let Some(version) = newer_header(&head) {
+                return Err(newer_log(&file, version).into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Hard ceiling on any single length-prefixed WAL field (a key or a value)
@@ -439,6 +486,9 @@ impl WalReader {
         (self.at, self.end) = (WAL_HEADER_LEN, file.get_ref().metadata().await?.len());
         let mut head = Vec::new();
         (&mut file).take(WAL_HEADER_LEN).read_to_end(&mut head).await?;
+        if let Some(version) = newer_header(&head) {
+            return Err(WalError::Damaged(newer_log(&self.path, version)));
+        }
         if self.rest.is_empty() && is_unfinished_header(&head, self.end) {
             return Ok(());
         }
@@ -665,7 +715,7 @@ impl WalReader {
 /// [`frame_record`] does, one with the header of either format before that
 /// frames every record with its LSN, `[lsn:u64][type:u8]...`; a log of the
 /// first format has no header, and its records get the LSNs 1 to n in file
-/// order.
+/// order. One with the header of a newer version is [`WalError::Damaged`].
 pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
     let mut reader = WalReader { path: path.as_ref().to_path_buf(), ..WalReader::empty() };
     let mut file = match File::open(path.as_ref()).await {
@@ -675,6 +725,9 @@ pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
     };
 
     let Some(magic) = read_next::<8>(&mut file).await? else { return Ok(reader) };
+    if let Some(version) = newer_header(&magic) {
+        return Err(WalError::Damaged(newer_log(&reader.path, version)));
+    }
     reader.framing = match magic {
         WAL_MAGIC => Framing::Checked,
         UNCHECKED_WAL_MAGIC | PREVIOUS_WAL_MAGIC => Framing::Lsn,
@@ -711,8 +764,9 @@ pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
 /// the end of the segment before. Each error names the segment.
 ///
 /// A missing segment, an LSN above [`MAX_LSN`], a record out of order, an
-/// unreadable record of a confirmed write and a segment of this version that
-/// does not start where the one before ends are [`WalError::Damaged`]. No
+/// unreadable record of a confirmed write, a segment of this version that
+/// does not start where the one before ends and one with the header of a
+/// newer version are [`WalError::Damaged`]. No
 /// crash is: records up to the header's LSN are read as the rest of a cut
 /// back it interrupted, last segments without records behind another, as a
 /// checkpoint prepares them, are left out, and the end it cut off is skipped
@@ -2502,8 +2556,8 @@ mod tests {
             let only = |head: &[u8]| vec![head.to_vec()];
             for segments in [
                 only(&[0; 17]),
-                only(b"LURAWAL\x05"),
-                only(b"LURAWAL\x05\0\0\0\0\0\0\0\0"),
+                only(b"XURAWAL\x05"),
+                only(b"XURAWAL\x05\0\0\0\0\0\0\0\0"),
                 only(&PREVIOUS_WAL_MAGIC),
                 vec![header[..11].to_vec(), records.clone()],
                 vec![vec![], records],
@@ -2514,6 +2568,82 @@ mod tests {
                 assert!(err.to_string().contains("00000001.wal: the segment has no header of this version"), "{err}");
             }
         })
+    }
+
+    /// The header of the version after this one.
+    fn newer_magic() -> [u8; 8] {
+        let mut magic = WAL_MAGIC;
+        magic[7] += 1;
+        magic
+    }
+
+    /// Fails unless `error` says that a newer version wrote the log file
+    /// `path`.
+    fn assert_newer(error: anyhow::Error, path: &Path) {
+        let damaged = error.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage: {error:#}"));
+        let what = format!(
+            "the write-ahead log was written by a newer LuraDB version (log format {}, this version writes {})",
+            newer_magic()[7],
+            WAL_MAGIC[7]
+        );
+        let expected = (path, what.as_str(), crate::storage::NEWER_DATA_REMEDY);
+        assert_eq!((damaged.path.as_path(), damaged.what.as_str(), damaged.remedy.as_str()), expected);
+    }
+
+    #[test]
+    fn wal_newer_a_header_of_a_newer_version_is_named() {
+        for head in [&WAL_MAGIC[..], &UNCHECKED_WAL_MAGIC, &PREVIOUS_WAL_MAGIC, b"LURAWAL\x00", b"XURAWAL\x09", b"", b"LURAWAL"] {
+            assert_eq!(newer_header(head), None, "{}", head.escape_ascii());
+        }
+        assert_eq!(newer_header(&newer_magic()), Some(WAL_MAGIC[7] + 1));
+        assert_eq!(newer_header(b"LURAWAL\xFF and more"), Some(0xFF));
+
+        crate::core::engine_runtime::block_on(async {
+            let newer = [&newer_magic()[..], &[0; 8], b"any bytes"].concat();
+            for bytes in [&newer[..], &newer[..16], &newer[..8]] {
+                let dir = TempDir::new().unwrap();
+                let log = write_log(&dir, bytes);
+                assert_newer(recover_all(&log).await.unwrap_err().into_anyhow(), &log);
+                let log = write_segments(&dir, &[bytes.to_vec()]);
+                assert_newer(recover_all(&log).await.unwrap_err().into_anyhow(), &segment_path(&log, 1));
+            }
+            let dir = TempDir::new().unwrap();
+            let log = write_segments(&dir, &[log_behind(&wal_header(0), &[1]), newer]);
+            assert_newer(recover_all(&log).await.unwrap_err().into_anyhow(), &segment_path(&log, 2));
+        })
+    }
+
+    // Every file of every log counts: a segment, the single file of an
+    // earlier version and one moved aside, beside the target of a symlink.
+    #[test]
+    fn wal_newer_any_file_of_any_log_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let single = write_log(&dir, &wal_header(0));
+        let segments: Vec<Vec<u8>> = [0, 5, 7, 16].map(|len| wal_header(0)[..len].to_vec()).to_vec();
+        let log = write_segments(&dir, &segments);
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        let missing = dir.path().join("missing");
+        let aside = dir.path().join("log.migrating");
+        let refuse = || refuse_newer_logs(&[&missing, &single, &link]);
+        refuse().unwrap();
+
+        for (file, before) in [(&single, Some(wal_header(0))), (&segment_path(&log, 2), Some(wal_header(0))), (&aside, None)] {
+            std::fs::write(file, newer_magic()).unwrap();
+            assert_newer(refuse().unwrap_err(), file);
+            assert_eq!(std::fs::read(file).unwrap(), newer_magic());
+            match before {
+                Some(bytes) => std::fs::write(file, bytes).unwrap(),
+                None => std::fs::remove_file(file).unwrap(),
+            }
+            refuse().unwrap();
+        }
+
+        let unreadable = segment_path(&log, 5);
+        std::fs::create_dir(&unreadable).unwrap();
+        let err = refuse().unwrap_err();
+        assert!(!err.is::<DamagedData>(), "{err:#}");
+        assert!(format!("{err:#}").contains(&unreadable.display().to_string()), "{err:#}");
     }
 
     // Recovery reads the log of an earlier version a migration left beside

@@ -1,4 +1,5 @@
-//! The control-plane thread: starts the storage hub and the system store,
+//! The control-plane thread: refuses data of a newer version, starts the
+//! storage hub and the system store,
 //! moves an old data directory into the shard layout, recovers every
 //! engine's write-ahead log onto the data shards' instances, starts the
 //! shards and releases them once the control plane is attached to all of
@@ -24,12 +25,13 @@ use crate::{
         checkpoint::{Holder, WalCheckpoint, WAL_CHECKPOINT_INTERVAL},
         domains,
         resources::{self, ResourceWatch, Resources, RESOURCE_WATCH_INTERVAL},
-        system, ControlPlane, DomainRules, Engine, Owners, Shard, ShardCommand, ShardOwners,
+        system::{self, DATA_FORMAT},
+        ControlPlane, DomainRules, Engine, Owners, Shard, ShardCommand, ShardOwners,
     },
     core::{
         coop,
         storage_thread::{self, StorageHandle, StorageThread, StorageThreadConfig, WalTarget},
-        wal::WriteAheadLog,
+        wal::{self, WriteAheadLog},
     },
     engines::json::JsonEngine,
     engines::lsm::{
@@ -268,6 +270,11 @@ async fn bootstrap(
     let shard_0 = Lane::new(capacity);
     let wal_limit = config.storage.wal_max_bytes()?;
 
+    // Before anything is created: data of a newer version stays as it is.
+    let system_dir = Path::new(&config.storage.system_dir);
+    let current = system::check_data_format(system_dir)? == Some(DATA_FORMAT);
+    wal::refuse_newer_logs(&log_paths(config).iter().map(|(_, path)| path.as_path()).collect::<Vec<_>>())?;
+
     // Before any data file opens: the data directories, the volumes they lie
     // on, the room to recover there and the memory budget.
     let base = std::env::current_dir().context("reading the working directory")?;
@@ -283,16 +290,16 @@ async fn bootstrap(
 
     // The storage hub before every engine: it writes all their WALs. The
     // system store's directory must exist before the hub opens its WAL there.
-    compio::fs::create_dir_all(&config.storage.system_dir)
+    compio::fs::create_dir_all(system_dir)
         .await
-        .with_context(|| format!("create storage.system_dir {}", config.storage.system_dir))?;
-    let lock = system::lock_data_dir(Path::new(&config.storage.system_dir))?;
+        .with_context(|| format!("create storage.system_dir {}", system_dir.display()))?;
+    let lock = system::lock_data_dir(system_dir)?;
     let (storage_thread, hub) = start_storage_thread(config, watch.resources().io().clone())?;
 
     // The system store before the engines: data laid out for another shard
     // count, or halfway through a change of it, must not be opened at all.
     let system_wal = WriteAheadLog::with_storage_handle(hub.clone(), WalTarget::Sys);
-    let system_store = system::open_with_wal(Path::new(&config.storage.system_dir), system_wal).await?;
+    let system_store = system::open_with_wal(system_dir, system_wal).await?;
     system::refuse_pending_migration(&system_store).await?;
     let shards = layout::shard_count(config, &system_store, auto_shards).await?;
     layout::migrate(config, &system_store, shards).await?;
@@ -353,6 +360,10 @@ async fn bootstrap(
     };
     for (_, wal) in &wals {
         wal.truncate().await?;
+    }
+    if !current {
+        system::mark_data_format(system_dir)?;
+        tracing::info!("Data directory marked with data format {DATA_FORMAT}.");
     }
 
     // Each data shard takes over its instances and reports ready.
@@ -642,6 +653,11 @@ pub(super) fn start_storage_thread(cfg: &LuraConfig, io: IoFailures) -> anyhow::
         segment_bytes: storage_thread::WAL_SEGMENT_BYTES,
         io,
     };
+    StorageThread::new(st_config, log_paths(cfg)).context("the storage thread failed to start")
+}
+
+/// The write-ahead logs of the system store and every enabled engine.
+fn log_paths(cfg: &LuraConfig) -> Vec<(WalTarget, PathBuf)> {
     let mut wals = vec![
         (WalTarget::Kv, PathBuf::from(&cfg.storage.wal_path)),
         (WalTarget::Sys, Path::new(&cfg.storage.system_dir).join(system::WAL_FILE)),
@@ -652,7 +668,7 @@ pub(super) fn start_storage_thread(cfg: &LuraConfig, io: IoFailures) -> anyhow::
     if cfg.rel.enabled {
         wals.push((WalTarget::Rel, PathBuf::from(&cfg.rel.wal_path)));
     }
-    StorageThread::new(st_config, wals).context("the storage thread failed to start")
+    wals
 }
 
 /// The control plane's own loops — the log janitor, and the backup scheduler

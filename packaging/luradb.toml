@@ -68,7 +68,8 @@ sstable_dir = "/var/lib/luradb/sstables"
 # apart from domain data. Its write-ahead log wal is a directory of segment files the
 # server creates, writes and deletes; never change anything in it by hand
 # except as "Data the start cannot use" in INSTALL.md says. wal may be a symlink,
-# the segments then lie at its target.
+# the segments then lie at its target. It also holds the lock of the data directory and
+# the version of its data format (data_format).
 # Default: luradb_sys beside the SSTable directory
 system_dir = "/var/lib/luradb/luradb_sys"
 # Writes waiting for the storage thread, which writes the write-ahead logs of all

@@ -19,6 +19,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** API: `DELETE /store-api/auth/users/{name}` and `POST /store-api/auth/users/{name}/rotate-key` answer 409 Conflict for an admin listed in [[auth.admins]].
 - **BREAKING** The first start converts the SSTables, value logs and manifests of an existing data directory once; earlier versions cannot start on the converted data directory.
 - **BREAKING** The write-ahead log has a new format; the first start replays a log of the previous format, and earlier versions cannot start on the new one.
+- **BREAKING** Every data directory carries the version of its data format, and a start or --migrate-shards stops with exit code 5 on a data directory of a newer data format.
 
 ### Fixed
 
@@ -89,6 +90,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** A start stops with exit code 5 and names the file when a write-ahead log misses a segment, holds records out of order or a key of no domain, or a log or manifest holds an LSN above the highest one a log can reach; --migrate-shards stops the same way on a missing segment or a key of no domain.
 - **BREAKING** Checksums over SSTables, values and manifests report damaged data with its file; a start stops on it with exit code 5.
 - **BREAKING** Write-ahead log records carry a checksum: a start after a crash skips a write the crash cut off, and a damaged record stops the start with exit code 5.
+- **BREAKING** A start stops with exit code 5 on a write-ahead log of a newer version and names it as such, before it changes the log.
 - A crash after a failed save of a manifest no longer loses confirmed writes.
 - The value log cleanup no longer loses stored values when it cannot read an SSTable for a moment, for example with too many files open.
 - With `lsm.vlog_inline_threshold = 0`, keys with an empty value stay readable after a value log cleanup.

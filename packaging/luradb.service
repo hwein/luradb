@@ -27,6 +27,7 @@ LimitMEMLOCK=infinity
 # the free space the recovery needs; no restart until space is freed and the service is
 # started again.
 # Exit code 5: data the start needs is missing, unreadable or inconsistent; no restart, the error names the file or record and the way out.
+# Exit code 5 also covers data of a newer data format.
 Restart=on-failure
 RestartSec=2
 RestartPreventExitStatus=4 5

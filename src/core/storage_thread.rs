@@ -13,8 +13,8 @@
 //! (async backpressure) and await the result over a tokio `oneshot`.
 
 use crate::core::wal::{
-    frame_record, is_unfinished_header, log_location, missing_segment, parse_header, segment_path, segments_in,
-    wal_header, Header, MIGRATING_SUFFIX, WAL_HEADER_LEN,
+    frame_record, is_unfinished_header, log_location, missing_segment, parse_header, refuse_newer_logs, segment_path,
+    segments_in, wal_header, Header, MIGRATING_SUFFIX, WAL_HEADER_LEN,
 };
 #[cfg(test)]
 use crate::storage::test_trace;
@@ -694,6 +694,8 @@ fn open_state(config: &StorageThreadConfig, wals: &[(WalTarget, PathBuf)]) -> Re
         return Err(anyhow!("the storage ring needs a depth of at least 2, not {}", config.ring_depth));
     }
     let (ring, sqpoll_active) = build_ring(config.sqpoll_enabled, config.sqpoll_idle_ms, config.ring_depth)?;
+    // Opening a log changes it, so all of them are checked before the first.
+    refuse_newer_logs(&wals.iter().map(|(_, path)| path.as_path()).collect::<Vec<_>>())?;
     let mut files = Vec::with_capacity(wals.len());
     for (engine, path) in wals {
         move_single_file_aside(path)
@@ -787,7 +789,8 @@ fn create_segment(dir: &Path, n: u64, start_lsn: u64) -> std::io::Result<File> {
 /// segments a checkpoint left half prepared, refuses a gap between segments,
 /// drops a last segment without records that follows another, refuses an
 /// unsafe-end marker beside any segment but the last, applies the last
-/// one's, and opens the last one.
+/// one's, and opens the last one. A log of a newer version must not get here
+/// ([`refuse_newer_logs`]).
 fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> {
     let location = log_location(path)?;
     if create_dir_if_missing(&location)? {
@@ -2319,6 +2322,28 @@ mod tests {
             assert!(format!("{err:#}").contains("00000001.wal has no header of this version"), "{err:#}");
             assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), segment);
         }
+    }
+
+    // Before the first log is touched: its single file would move aside and
+    // the next one's leftovers would go.
+    #[test]
+    fn wal_newer_the_hub_refuses_a_newer_log_before_it_changes_any() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wals = wal_paths(dir.path(), &[WalTarget::Kv, WalTarget::Json, WalTarget::Rel]);
+        std::fs::write(&wals[0].1, delete_record(1, b"first")).unwrap();
+        write_segment(&wals[1].1, &wal_header(0));
+        std::fs::write(in_log(&wals[1].1, "00000002.wal.tmp"), b"").unwrap();
+        let mut newer = wal_header(0);
+        newer[7] += 1;
+        write_segment(&wals[2].1, &newer);
+
+        let Err(err) = open_state(&cfg(false, 64), &wals) else { panic!("the start must fail") };
+        let damaged = err.downcast_ref::<crate::storage::DamagedData>().expect("DamagedData");
+        assert_eq!(damaged.path, segment_1(&wals[2].1));
+        assert_eq!(names_in(dir.path()), ["Json.wal", "Kv.wal", "Rel.wal"]);
+        assert_eq!(std::fs::read(&wals[0].1).unwrap(), delete_record(1, b"first"));
+        assert_eq!(names_in(&wals[1].1), ["00000001.wal", "00000002.wal.tmp"]);
+        assert_eq!(std::fs::read(segment_1(&wals[2].1)).unwrap(), newer);
     }
 
     /// The receivers of append requests, each for the offset and the LSN.

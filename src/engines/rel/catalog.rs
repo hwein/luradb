@@ -136,14 +136,7 @@ pub struct TableSchema {
     /// never cause a later `ADD COLUMN` to reuse a retired id (stale
     /// `ROW:` bytes for a dropped column must never be misread as a
     /// same-numbered new column before the next row rewrite purges them).
-    #[serde(default = "default_next_col_id")]
     pub next_col_id: u16,
-}
-
-/// Backfill for `TableSchema` values serialized before `next_col_id` existed
-/// (none in practice — fresh dev store — but keeps such entries readable).
-fn default_next_col_id() -> u16 {
-    1
 }
 
 impl TableSchema {
@@ -2590,6 +2583,23 @@ mod tests {
             let text = stop_text(&engine, &domains, &dir).await;
             assert!(text.contains("relational catalog entry 't' of domain 'default' (key 'CAT:"), "{text}");
             assert!(text.contains("cannot be read (unknown variant"), "{text}");
+        })
+    }
+
+    // Recovered without the field, the table would hand out the id of its
+    // first column a second time.
+    #[test]
+    fn catalog_next_col_id_a_table_entry_without_it_stops_the_recovery() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, domains, default, dir) = store_with_a_table().await;
+            let key = cat_key(&default.system_prefix, "t");
+            let stored = engine.get(&key).await.unwrap().unwrap();
+            let mut entry: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+            entry.as_object_mut().unwrap().remove("next_col_id").expect("the field");
+            engine.put(&key, &serde_json::to_vec(&entry).unwrap()).await.unwrap();
+            let text = stop_text(&engine, &domains, &dir).await;
+            assert!(text.contains("relational catalog entry 't' of domain 'default'"), "{text}");
+            assert!(text.contains("cannot be read (missing field `next_col_id`"), "{text}");
         })
     }
 

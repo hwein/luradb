@@ -29,6 +29,7 @@ use crate::engines::lsm::janitor::JanitorConfig;
 use crate::engines::lsm::reader::Snapshot;
 use crate::engines::StorageEngine;
 use crate::metrics::{EngineKind, MetricsStore};
+use crate::storage::UnreadableRecord;
 #[cfg(test)]
 use crate::storage::{file_manager::FileManager, manifest::ManifestManager, vlog::VLog};
 use anyhow::Result;
@@ -284,6 +285,11 @@ impl JsonEngine {
     /// Lists all JSON domains including deleting ones (state in the model).
     pub fn list_domains(&self) -> Vec<JsonDomain> {
         self.domains.list_domains()
+    }
+
+    /// The domain records the recovery could not read.
+    pub(crate) fn unreadable_domains(&self) -> &[UnreadableRecord] {
+        self.domains.unreadable()
     }
 
     /// Marks a JSON domain as deleting; the purger cleans up in background.

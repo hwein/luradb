@@ -10,6 +10,7 @@ use super::error::RelStoreError;
 use crate::engines::lsm::domain::{fnv64, now_secs};
 use crate::engines::lsm::engine::LsmStorageEngine;
 use crate::engines::StorageEngine;
+use crate::storage::UnreadableRecord;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -61,28 +62,35 @@ impl RelDomain {
 /// through the control plane, one at a time.
 pub struct RelDomainRegistry {
     domains: RwLock<HashMap<String, RelDomain>>,
+    /// The records the recovery could not read.
+    unreadable: Vec<UnreadableRecord>,
     engine: Arc<LsmStorageEngine>,
 }
 
 impl RelDomainRegistry {
-    /// Loads all persisted domains.
+    /// Loads all persisted domains. A record it cannot read goes into
+    /// [`Self::unreadable`]; the domain reconciliation of the start writes it
+    /// anew or stops.
     pub async fn recover(engine: Arc<LsmStorageEngine>) -> anyhow::Result<Self> {
         let keys = engine.scan_keys(SYS_REL_DOMAIN_PREFIX).await?;
         let mut loaded = HashMap::new();
+        let mut unreadable = Vec::new();
         for key in keys {
             if let Some(bytes) = engine.get(&key).await? {
                 match serde_json::from_slice::<RelDomain>(&bytes) {
                     Ok(domain) => {
                         loaded.insert(domain.name.clone(), domain);
                     }
-                    Err(e) => tracing::warn!(
-                        "[RelDomainRegistry] cannot deserialize domain at key {:?}: {e}",
-                        key
-                    ),
+                    Err(e) => unreadable.push(UnreadableRecord { key, error: e.to_string() }),
                 }
             }
         }
-        Ok(Self { domains: RwLock::new(loaded), engine })
+        Ok(Self { domains: RwLock::new(loaded), unreadable, engine })
+    }
+
+    /// The records the recovery could not read.
+    pub(crate) fn unreadable(&self) -> &[UnreadableRecord] {
+        &self.unreadable
     }
 
     /// Tests only: [`Self::recover`], then the default domain unless it
@@ -375,4 +383,19 @@ mod tests {
         })
     }
 
+    #[test]
+    fn damaged_domain_record_is_kept_aside_by_the_relational_registry() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _, _dir) = make_setup().await;
+            let unknown_state = br#"{"name":"gone","system_prefix":[],"created_at":1,"state":"Purging"}"#;
+            for value in [&b"{"[..], unknown_state] {
+                engine.put(b"__sys:rel_domain:gone", value).await.unwrap();
+                let registry = RelDomainRegistry::recover(Arc::clone(&engine)).await.unwrap();
+                assert!(registry.get_domain_any("gone").is_none());
+                let [record] = registry.unreadable() else { panic!("one record: {:?}", registry.unreadable()) };
+                assert_eq!(record.key, b"__sys:rel_domain:gone");
+                assert!(!record.error.is_empty());
+            }
+        })
+    }
 }

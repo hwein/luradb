@@ -61,6 +61,7 @@ use crate::engines::lsm::engine::{LsmEngineConfig, LsmEngineOptions, LsmStorageE
 use crate::engines::lsm::janitor::JanitorConfig;
 use crate::engines::lsm::rate_limiter::{DomainQuota, RateLimiter};
 use crate::metrics::MetricsStore;
+use crate::storage::UnreadableRecord;
 #[cfg(test)]
 use crate::storage::{file_manager::FileManager, manifest::ManifestManager, vlog::VLog};
 use anyhow::Result;
@@ -310,6 +311,11 @@ impl RelEngine {
     /// `state`); `get_domain`/`require_active` stay active-only.
     pub fn list_domains(&self) -> Vec<RelDomain> {
         self.domains.list_domains()
+    }
+
+    /// The domain records the recovery could not read.
+    pub(crate) fn unreadable_domains(&self) -> &[UnreadableRecord] {
+        self.domains.unreadable()
     }
 
     /// Marks a rel domain as deleting; the purger cleans up later.

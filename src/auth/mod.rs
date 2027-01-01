@@ -15,6 +15,7 @@ pub mod oauth;
 use crate::control::Engine;
 use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::StorageEngine;
+use crate::storage::{rewritten_record, unreadable_record, AUTH_RECORD_REMEDY};
 use anyhow::Result;
 use hex;
 use middleware::{permission_domain, split_permission_domain};
@@ -156,17 +157,34 @@ impl AuthCache {
     /// Rebuilds both maps rather than merging, so a hash the store no longer
     /// holds stops authenticating. Built off-lock, then swapped in — no
     /// empty-cache window.
-    pub async fn load_from_engine(&self) -> Result<()> {
+    ///
+    /// Fails with [`crate::storage::DamagedData`] at a record it cannot read
+    /// and leaves the cache as it was. Only the user records of
+    /// `config_admins`, which [`reconcile_admins`] writes anew, are skipped
+    /// with a warning; returns their keys. OAuth records are read only with
+    /// `oauth_resource` set.
+    pub async fn load_from_engine(&self, config_admins: &[&str]) -> Result<Vec<Vec<u8>>> {
+        let path = self.engine.sstable_dir();
         let user_keys = self
             .engine
             .scan_keys(PREFIX_USER.as_bytes())
             .await?;
 
         let mut new_users = HashMap::new();
-        for k in &user_keys {
-            if let Some(bytes) = self.engine.get(k).await? {
-                if let Ok(record) = serde_json::from_slice::<UserRecord>(&bytes) {
-                    new_users.insert(record.api_key_hash.clone(), record);
+        let mut skipped = Vec::new();
+        for k in user_keys {
+            if let Some(bytes) = self.engine.get(&k).await? {
+                match serde_json::from_slice::<UserRecord>(&bytes) {
+                    Ok(record) => {
+                        new_users.insert(record.api_key_hash.clone(), record);
+                    }
+                    Err(e) => {
+                        let name = std::str::from_utf8(&k[PREFIX_USER.len()..]);
+                        if !name.is_ok_and(|name| config_admins.contains(&name)) {
+                            return Err(unreadable_record(path, "user record", &k, e, AUTH_RECORD_REMEDY));
+                        }
+                        skipped.push((k, e));
+                    }
                 }
             }
         }
@@ -179,9 +197,9 @@ impl AuthCache {
         let mut new_perms = HashMap::new();
         for k in &perm_keys {
             if let Some(bytes) = self.engine.get(k).await? {
-                if let Ok(perm) = serde_json::from_slice::<DomainPermission>(&bytes) {
-                    new_perms.insert((perm.username.clone(), perm.domain.clone()), perm.access);
-                }
+                let perm: DomainPermission = serde_json::from_slice(&bytes)
+                    .map_err(|e| unreadable_record(path, "permission record", k, e, AUTH_RECORD_REMEDY))?;
+                new_perms.insert((perm.username, perm.domain), perm.access);
             }
         }
 
@@ -191,7 +209,10 @@ impl AuthCache {
         *self.permissions.write().await = new_perms;
         *self.oauth.write().await = new_oauth;
 
-        Ok(())
+        for (key, error) in &skipped {
+            tracing::warn!("{}", rewritten_record("user record", key, error, "[[auth.admins]]"));
+        }
+        Ok(skipped.into_iter().map(|(key, _)| key).collect())
     }
 
     /// Returns all stored UserRecords (for listing / reconciliation).
@@ -484,18 +505,95 @@ mod tests {
             let key = user_key(&record.name);
             let value = serde_json::to_vec(&record).unwrap();
             cache.engine.put(&key, &value).await.unwrap();
-            cache.load_from_engine().await.unwrap();
+            cache.load_from_engine(&[]).await.unwrap();
             assert!(cache.get_user_by_key_hash(&hash_a).await.is_some());
 
             // The same record, overwritten by name with a new key hash.
             record.api_key_hash = hash_b.clone();
             let value = serde_json::to_vec(&record).unwrap();
             cache.engine.put(&key, &value).await.unwrap();
-            cache.load_from_engine().await.unwrap();
+            cache.load_from_engine(&[]).await.unwrap();
 
             assert!(cache.get_user_by_key_hash(&hash_a).await.is_none());
             assert!(cache.get_user_by_key_hash(&hash_b).await.is_some());
             assert_eq!(cache.all_users().await.len(), 1);
+        })
+    }
+
+    fn user(name: &str) -> UserRecord {
+        UserRecord {
+            name: name.into(),
+            api_key_hash: hash_api_key(&format!("lura_{name}")),
+            role: UserRole::User,
+            created_at: 0,
+        }
+    }
+
+    async fn store_user(cache: &AuthCache, name: &str) {
+        cache.engine.put(&user_key(name), &serde_json::to_vec(&user(name)).unwrap()).await.unwrap();
+    }
+
+    /// Fails unless the load stops over the record described by `what`, with
+    /// `remedy`.
+    pub(super) async fn assert_load_stops(cache: &AuthCache, config_admins: &[&str], what: &str, remedy: &str) {
+        let error = cache.load_from_engine(config_admins).await.expect_err("the load must stop");
+        let damaged = error.downcast_ref::<crate::storage::DamagedData>().expect("DamagedData");
+        assert_eq!(damaged.path, cache.engine.sstable_dir());
+        let text = error.to_string();
+        assert!(text.contains(what) && text.ends_with(&format!("; {remedy}")), "{text}");
+    }
+
+    #[test]
+    fn damaged_auth_record_user_stops_the_load() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = test_cache().await;
+            store_user(&cache, "alice").await;
+            cache.engine.put(&user_key("bob"), b"{broken").await.unwrap();
+            let what = "user record '__sys:auth:user:bob' cannot be read (";
+            assert_load_stops(&cache, &[], what, AUTH_RECORD_REMEDY).await;
+            assert_load_stops(&cache, &["alice"], what, AUTH_RECORD_REMEDY).await;
+
+            assert_eq!(cache.load_from_engine(&["bob"]).await.unwrap(), [user_key("bob")]);
+            assert!(cache.get_user_by_name("bob").await.is_none());
+            assert!(cache.get_user_by_name("alice").await.is_some());
+
+            store_user(&cache, "bob").await;
+            assert!(cache.load_from_engine(&["bob"]).await.unwrap().is_empty());
+            assert!(cache.get_user_by_name("bob").await.is_some());
+
+            let key = [PREFIX_USER.as_bytes(), b"\xff"].concat();
+            cache.engine.put(&key, b"{").await.unwrap();
+            let what = r"user record '__sys:auth:user:\xff' cannot be read (";
+            assert_load_stops(&cache, &["bob"], what, AUTH_RECORD_REMEDY).await;
+        })
+    }
+
+    #[test]
+    fn damaged_auth_record_permission_stops_the_load() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = test_cache().await;
+            cache.engine.put(&perm_key("alice", "default"), br#"{"username":"alice"}"#).await.unwrap();
+            let what = "permission record '__sys:auth:perm:alice:default' cannot be read (";
+            assert_load_stops(&cache, &["alice"], what, AUTH_RECORD_REMEDY).await;
+        })
+    }
+
+    #[test]
+    fn damaged_auth_record_leaves_the_cache_as_it_was() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = test_cache().await;
+            store_user(&cache, "alice").await;
+            let on = permission_domain(None, "default");
+            let grant_key = perm_key("alice", &on);
+            let grant = DomainPermission { username: "alice".into(), domain: on, access: AccessLevel::Write };
+            cache.engine.put(&grant_key, &serde_json::to_vec(&grant).unwrap()).await.unwrap();
+            cache.load_from_engine(&[]).await.unwrap();
+
+            store_user(&cache, "carol").await;
+            cache.engine.put(&grant_key, b"{").await.unwrap();
+            assert_load_stops(&cache, &[], "permission record '", AUTH_RECORD_REMEDY).await;
+            assert!(cache.get_user_by_name("carol").await.is_none());
+            assert_eq!(cache.effective("alice", "default", None).await, Some(AccessLevel::Write));
         })
     }
 
@@ -559,7 +657,7 @@ mod tests {
             let key = user_key(&old_record.name);
             let value = serde_json::to_vec(&old_record).unwrap();
             cache.engine.put(&key, &value).await.unwrap();
-            cache.load_from_engine().await.unwrap();
+            cache.load_from_engine(&[]).await.unwrap();
             assert!(cache.get_user_by_key_hash(&old_hash).await.is_some());
 
             let admins = vec![crate::config::AdminEntry {
@@ -597,7 +695,7 @@ mod tests {
     /// What a fresh cache over the same store holds: the store matches the cache.
     async fn reloaded(cache: &AuthCache, user: &str, domain: &str) -> Vec<(Option<Engine>, AccessLevel)> {
         let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
-        fresh.load_from_engine().await.unwrap();
+        fresh.load_from_engine(&[]).await.unwrap();
         held(&fresh, user, domain).await
     }
 
@@ -711,7 +809,7 @@ mod tests {
             let (cache, _dir) = test_cache().await;
             let perm = DomainPermission { username: "ana".into(), domain: "shop".into(), access: AccessLevel::Write };
             cache.engine.put(&perm_key("ana", "shop"), &serde_json::to_vec(&perm).unwrap()).await.unwrap();
-            cache.load_from_engine().await.unwrap();
+            cache.load_from_engine(&[]).await.unwrap();
             assert_eq!(cache.effective("ana", "shop", Some(Engine::Kv)).await, Some(AccessLevel::Write));
             assert_eq!(cache.effective("ana", "shop", Some(Engine::Json)).await, None);
             assert_eq!(cache.effective("ana", "shop", Some(Engine::Rel)).await, None);
@@ -765,7 +863,7 @@ mod tests {
             assert!(cache.get_user_by_name("ana").await.is_some());
             assert_eq!(cache.permissions_for_user("ana").await.len(), 3);
             let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
-            fresh.load_from_engine().await.unwrap();
+            fresh.load_from_engine(&[]).await.unwrap();
             assert!(fresh.get_user_by_name("ana").await.is_some());
             assert_eq!(fresh.permissions_for_user("ana").await.len(), 4);
 
@@ -775,7 +873,7 @@ mod tests {
             assert_eq!(cache.engine.last_applied_lsn(), lsn + 1);
             assert!(cache.engine.scan_keys(b"__sys:auth:perm:ana:").await.unwrap().is_empty());
             let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
-            fresh.load_from_engine().await.unwrap();
+            fresh.load_from_engine(&[]).await.unwrap();
             for cache in [&cache, &fresh] {
                 assert!(cache.get_user_by_name("ana").await.is_none());
                 assert!(cache.permissions_for_user("ana").await.is_empty());

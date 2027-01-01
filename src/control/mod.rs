@@ -20,6 +20,7 @@ use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::lsm::reader::{RegistrySnapshot, Snapshot};
 use crate::engines::rel::{RelDomainState, RelEngine};
 use crate::metrics::MetricsSample;
+use crate::storage::UnreadableRecord;
 use anyhow::Context;
 pub use domains::{ConditionalWrites, DomainRules};
 use domains::DomainRecord;
@@ -28,6 +29,7 @@ use futures::FutureExt;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -211,6 +213,15 @@ impl EngineRecord {
     }
 }
 
+/// The key of the record of `name` in the store of `engine`.
+fn record_key(engine: Engine, name: &str) -> Vec<u8> {
+    match engine {
+        Engine::Kv => crate::engines::lsm::domain::sys_key(name),
+        Engine::Json => crate::engines::json::domain::sys_key(name),
+        Engine::Rel => crate::engines::rel::domain::sys_key(name),
+    }
+}
+
 fn lifecycle_kv(state: &DomainState) -> Lifecycle {
     match state {
         DomainState::Active => Lifecycle::Active,
@@ -299,12 +310,18 @@ impl ShardOwners {
     /// engine that is off takes every name.
     pub(crate) fn check_record_key(&self, engine: Engine, name: &str) -> anyhow::Result<()> {
         let Some(instance) = self.instance(engine) else { return Ok(()) };
-        let key = match engine {
-            Engine::Kv => crate::engines::lsm::domain::sys_key(name),
-            Engine::Json => crate::engines::json::domain::sys_key(name),
-            Engine::Rel => crate::engines::rel::domain::sys_key(name),
+        instance.validate_batch_ops(&[BatchOp::Put { key: record_key(engine, name), value: Vec::new() }])
+    }
+
+    /// The domain records `engine` holds but could not read, with the SSTable
+    /// directory of its store; `None` when the engine is disabled.
+    pub(crate) fn unreadable(&self, engine: Engine) -> Option<(&Path, &[UnreadableRecord])> {
+        let records = match engine {
+            Engine::Kv => self.kv.unreadable(),
+            Engine::Json => self.json.as_ref()?.unreadable_domains(),
+            Engine::Rel => self.rel.as_ref()?.unreadable_domains(),
         };
-        instance.validate_batch_ops(&[BatchOp::Put { key, value: Vec::new() }])
+        Some((self.instance(engine)?.sstable_dir(), records))
     }
 
     /// The record of `name` in `engine`, in any state.

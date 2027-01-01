@@ -23,6 +23,7 @@ use super::{hash_api_key, now_secs, AuthCache, UserRecord};
 use crate::control::AuthChange;
 use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::StorageEngine;
+use crate::storage::{unreadable_record, OAUTH_RECORD_REMEDY};
 use axum::extract::{Extension, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -224,23 +225,25 @@ fn new_pair(grant: &TokenRecord, access_hash: String, refresh_hash: String, now:
     ]
 }
 
-/// Reads the OAuth state from the system store; expired codes and tokens
-/// are gone there already.
+/// Reads the OAuth state from the system store; expired codes, tokens and
+/// clients are gone there already. Called only with an OAuth resource set;
+/// fails with [`crate::storage::DamagedData`] at a record it cannot read.
 pub(super) async fn load(engine: &LsmStorageEngine) -> anyhow::Result<OAuthState> {
+    let unreadable = |what, key: &[u8], e| unreadable_record(engine.sstable_dir(), what, key, e, OAUTH_RECORD_REMEDY);
     let mut state = OAuthState::default();
     for key in engine.scan_keys(PREFIX_CLIENT.as_bytes()).await? {
         if let Some(bytes) = engine.get(&key).await? {
-            if let Ok(client) = serde_json::from_slice::<OAuthClient>(&bytes) {
-                state.clients.insert(client.client_id.clone(), client);
-            }
+            let client: OAuthClient =
+                serde_json::from_slice(&bytes).map_err(|e| unreadable("OAuth client record", &key, e))?;
+            state.clients.insert(client.client_id.clone(), client);
         }
     }
     for key in engine.scan_keys(PREFIX_TOKEN.as_bytes()).await? {
         if let Some(bytes) = engine.get(&key).await? {
-            if let Ok(record) = serde_json::from_slice::<TokenRecord>(&bytes) {
-                let hash = String::from_utf8_lossy(&key[PREFIX_TOKEN.len()..]).into_owned();
-                state.tokens.insert(hash, record);
-            }
+            let record: TokenRecord =
+                serde_json::from_slice(&bytes).map_err(|e| unreadable("OAuth token record", &key, e))?;
+            let hash = String::from_utf8_lossy(&key[PREFIX_TOKEN.len()..]).into_owned();
+            state.tokens.insert(hash, record);
         }
     }
     Ok(state)
@@ -815,7 +818,7 @@ mod tests {
             cache.redeem_code(redeem(now, VERIFIER)).await.unwrap();
 
             let reloaded = AuthCache::new(std::sync::Arc::clone(&cache.engine), Some(RESOURCE.into()));
-            reloaded.load_from_engine().await.unwrap();
+            reloaded.load_from_engine(&[]).await.unwrap();
             assert_eq!(reloaded.oauth_client("client", now).await, Some(client));
             assert!(reloaded.resolve_bearer(&bearer("lura_at_1"), true, now_secs()).await.is_some());
         })
@@ -857,7 +860,7 @@ mod tests {
             assert!(cache.oauth_client("idle", expired).await.is_none());
 
             let reloaded = AuthCache::new(std::sync::Arc::clone(&cache.engine), Some(RESOURCE.into()));
-            reloaded.load_from_engine().await.unwrap();
+            reloaded.load_from_engine(&[]).await.unwrap();
             assert!(reloaded.oauth_client("client", expired).await.is_some());
             assert_eq!(reloaded.oauth_client("idle", NOW + 1).await, Some(client_at("idle", NOW)));
             assert!(reloaded.oauth_client("idle", expired).await.is_none());
@@ -872,7 +875,7 @@ mod tests {
     /// A cache on `cache`'s store with `resource`, loaded.
     async fn reloaded(cache: &AuthCache, resource: &str) -> AuthCache {
         let reloaded = AuthCache::new(std::sync::Arc::clone(&cache.engine), Some(resource.into()));
-        reloaded.load_from_engine().await.unwrap();
+        reloaded.load_from_engine(&[]).await.unwrap();
         reloaded
     }
 
@@ -1182,6 +1185,28 @@ mod tests {
     }
 
     #[test]
+    fn damaged_auth_record_oauth_stops_the_load_only_with_oauth_on() {
+        use crate::auth::tests::assert_load_stops;
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = cache().await;
+            let off = AuthCache::new(std::sync::Arc::clone(&cache.engine), None);
+            let client = b"__sys:oauth:client:c1";
+            for value in [&b"{"[..], br#"{"client_id":"c1"}"#] {
+                cache.engine.put(client, value).await.unwrap();
+                let what = "OAuth client record '__sys:oauth:client:c1' cannot be read (";
+                assert_load_stops(&cache, &[], what, OAUTH_RECORD_REMEDY).await;
+                off.load_from_engine(&[]).await.unwrap();
+            }
+            cache.engine.delete(client).await.unwrap();
+
+            cache.engine.put(b"__sys:oauth:token:abc", br#"{"kind":"Nope"}"#).await.unwrap();
+            let what = "OAuth token record '__sys:oauth:token:abc' cannot be read (";
+            assert_load_stops(&cache, &[], what, OAUTH_RECORD_REMEDY).await;
+            off.load_from_engine(&[]).await.unwrap();
+        })
+    }
+
+    #[test]
     fn debug_hides_the_code_verifier() {
         let printed = format!("{:?}", AuthChange::RedeemCode(redeem(NOW, VERIFIER)));
         assert!(!printed.contains(VERIFIER) && printed.contains("http://127.0.0.1:9000/cb"), "{printed}");
@@ -1196,7 +1221,7 @@ mod tests {
             cache.redeem_code(redeem(now, VERIFIER)).await.unwrap();
 
             let off = AuthCache::new(std::sync::Arc::clone(&cache.engine), None);
-            off.load_from_engine().await.unwrap();
+            off.load_from_engine(&[]).await.unwrap();
             assert!(off.resolve_bearer(&bearer("lura_at_1"), true, now_secs()).await.is_none());
             assert!(off.resolve_bearer(&bearer("lura_zoe"), true, now_secs()).await.is_some());
         })

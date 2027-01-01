@@ -3,10 +3,14 @@
 //! the reconciliation at each start that brings the engines in line with the
 //! records.
 
-use super::{slots, Engine, EngineRecord, Lifecycle, ShardOwners};
+use super::{record_key, slots, Engine, EngineRecord, Lifecycle, ShardOwners};
 use crate::engines::lsm::domain::fnv64;
 use crate::engines::lsm::engine::{BatchOp, LsmEngineConfig, LsmStorageEngine};
 use crate::engines::StorageEngine;
+use crate::storage::{
+    rewritten_record, unreadable_record, DamagedData, UnreadableRecord, DOMAIN_RECORD_REMEDY, JSON_ENGINE_REMEDY,
+    REL_ENGINE_REMEDY,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -90,13 +94,17 @@ fn key(name: &str) -> Vec<u8> {
     [PREFIX, name.as_bytes()].concat()
 }
 
-/// Every domain record of the system store, by name.
+/// Every domain record of the system store, by name. Fails with
+/// [`DamagedData`] at a name outside UTF-8 and at a record it cannot read.
 pub(crate) async fn load_all(system: &LsmStorageEngine) -> anyhow::Result<BTreeMap<String, DomainRecord>> {
     let mut records = BTreeMap::new();
     for raw in system.scan_keys(PREFIX).await? {
         let Some(value) = system.get(&raw).await? else { continue };
-        let name = String::from_utf8(raw[PREFIX.len()..].to_vec())?;
-        records.insert(name, serde_json::from_slice(&value)?);
+        let unreadable = |error: &dyn std::fmt::Display| {
+            unreadable_record(system.sstable_dir(), "domain record", &raw, error, DOMAIN_RECORD_REMEDY)
+        };
+        let name = std::str::from_utf8(&raw[PREFIX.len()..]).map_err(|e| unreadable(&e))?;
+        records.insert(name.to_string(), serde_json::from_slice(&value).map_err(|e| unreadable(&e))?);
     }
     Ok(records)
 }
@@ -136,11 +144,13 @@ pub(crate) fn sharing_prefix<'a>(names: impl IntoIterator<Item = &'a str>, name:
 }
 
 /// What one reconciliation changed.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reconciled {
     pub adopted: usize,
     pub created: usize,
     pub resumed: usize,
+    /// The keys of the unreadable engine records written anew.
+    pub rewritten: Vec<Vec<u8>>,
 }
 
 impl Reconciled {
@@ -159,6 +169,12 @@ impl Reconciled {
 /// purge is marked for its purger, a missing engine record is created, and
 /// the default domain is created when it has no record. Fails when another
 /// domain has the internal prefix of the default domain to create.
+///
+/// An engine record that cannot be read counts as missing if the domain
+/// record asks for an active part there, and is written anew from it with a
+/// warning; any other one stops the start before the first write, as does an
+/// unreadable domain record. No domain record is rebuilt from the engines
+/// then: they do not show every pending delete or setting.
 pub(crate) async fn reconcile(
     system: &LsmStorageEngine,
     shards: &[ShardOwners],
@@ -166,6 +182,7 @@ pub(crate) async fn reconcile(
 ) -> anyhow::Result<Reconciled> {
     let mut done = Reconciled::default();
     let mut records = load_all(system).await?;
+    let mut unreadable = rewritable_records(shards, &records)?;
     let count = u16::try_from(shards.len())?;
     let owner = |name: &str| &shards[usize::from(slots::shard_of_domain(name, count))];
 
@@ -210,6 +227,11 @@ pub(crate) async fn reconcile(
                 (false, None) => {
                     owners.create_record(engine, name, record.require_conditional_writes.of(engine)).await?;
                     done.created += 1;
+                    if let Some(UnreadableRecord { key, error }) = unreadable.remove(&(name.clone(), engine)) {
+                        let source = "the domain record of the system store";
+                        tracing::warn!("{}", rewritten_record(record_kind(engine).0, &key, error, source));
+                        done.rewritten.push(key);
+                    }
                 }
                 (false, Some(Lifecycle::Deleting)) => {
                     record.add_purging(engine);
@@ -250,6 +272,50 @@ pub(crate) async fn reconcile(
     Ok(done)
 }
 
+/// The unreadable engine records of `shards`, by domain and engine. Fails
+/// with [`DamagedData`] at one that `records` cannot replace: the domain has
+/// no record there, or its part in the engine is being deleted.
+fn rewritable_records(
+    shards: &[ShardOwners],
+    records: &BTreeMap<String, DomainRecord>,
+) -> anyhow::Result<BTreeMap<(String, Engine), UnreadableRecord>> {
+    let mut rewritable = BTreeMap::new();
+    for shard in shards {
+        for engine in Engine::ALL {
+            let Some((path, unreadable)) = shard.unreadable(engine) else { continue };
+            for found in unreadable {
+                let name = std::str::from_utf8(&found.key[record_key(engine, "").len()..]).unwrap_or_default();
+                let why = match records.get(name).map(|record| record.state_in(engine)) {
+                    Some(Lifecycle::Active) => {
+                        rewritable.insert((name.to_string(), engine), found.clone());
+                        continue;
+                    }
+                    Some(Lifecycle::Deleting) => "the domain or its part in this engine is being deleted",
+                    None => "the system store holds no domain record of it",
+                };
+                let (kind, remedy) = record_kind(engine);
+                let what = format!(
+                    "{kind} '{}' cannot be read ({}) and cannot be rewritten because {why}",
+                    found.key.escape_ascii(),
+                    found.error
+                );
+                return Err(DamagedData { path: path.to_path_buf(), what, remedy: remedy.to_string() }.into());
+            }
+        }
+    }
+    Ok(rewritable)
+}
+
+/// What messages call the domain records of `engine`, and the way out of an
+/// unreadable one.
+fn record_kind(engine: Engine) -> (&'static str, &'static str) {
+    match engine {
+        Engine::Kv => ("key-value domain record", DOMAIN_RECORD_REMEDY),
+        Engine::Json => ("JSON domain record", JSON_ENGINE_REMEDY),
+        Engine::Rel => ("relational domain record", REL_ENGINE_REMEDY),
+    }
+}
+
 /// The domain record of engine records that have none.
 fn adopt(engines: &[(Engine, EngineRecord)]) -> DomainRecord {
     let created_at = engines.iter().map(|(_, r)| r.created_at).min().unwrap_or_default();
@@ -273,6 +339,9 @@ mod tests {
     use super::*;
     use crate::control::{system, testing, ControlPlane, Owners, Shard};
     use crate::core::events::GlobalEventBus;
+    use crate::engines::json::JsonEngine;
+    use crate::engines::lsm::domain::{Domain, DomainConfig, DomainRegistry};
+    use crate::engines::rel::RelEngine;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -365,7 +434,7 @@ mod tests {
             owners.mark_deleting(Engine::Kv, "c").await.unwrap();
 
             let done = run(&system, &owners, &rules).await;
-            assert_eq!(done, Reconciled { adopted: 0, created: 1, resumed: 3 });
+            assert_eq!(done, Reconciled { adopted: 0, created: 1, resumed: 3, rewritten: vec![] });
             assert_eq!(done.line(), "domain reconciliation: 0 domains adopted, 1 engine records created, 3 purges resumed");
             assert_in_line(&system, &owners).await;
             let records = load_all(&system).await.unwrap();
@@ -405,7 +474,7 @@ mod tests {
             }
 
             let done = run(&system, &owners, &rules).await;
-            assert_eq!(done, Reconciled { adopted: 0, created: 1, resumed: 0 });
+            assert_eq!(done, Reconciled { adopted: 0, created: 1, resumed: 0, rewritten: vec![] });
             assert_eq!(parts(&owners, "shop"), [Some(Lifecycle::Active); 3]);
             assert!(load_all(&system).await.unwrap()["shop"].purging.is_empty());
         })
@@ -438,7 +507,7 @@ mod tests {
             let rules = DomainRules::default();
             // The default domain the JSON and relational fixtures hold counts as found.
             let done = run(&system, &owners, &rules).await;
-            assert_eq!(done, Reconciled { adopted: 6, created: 8, resumed: 3 });
+            assert_eq!(done, Reconciled { adopted: 6, created: 8, resumed: 3, rewritten: vec![] });
             let records = load_all(&system).await.unwrap();
             let names: Vec<_> = records.keys().map(String::as_str).collect();
             assert_eq!(names, ["default", "gone", "json-only", "kv-only", "mixed", "rel-only"]);
@@ -621,6 +690,192 @@ mod tests {
             run(&system, &owners, &DomainRules::default()).await;
             assert!(!load_all(&system).await.unwrap().contains_key("shop"));
             assert_eq!(system.scan_keys(PREFIX_PERM.as_bytes()).await.unwrap(), [perm_key("ben", "keep")]);
+        })
+    }
+
+    /// `error` as the stop over a record in the store of `engine` that ends
+    /// with `remedy`; its text.
+    fn stop_text(error: anyhow::Error, engine: &LsmStorageEngine, remedy: &str) -> String {
+        let damaged = error.downcast_ref::<DamagedData>().expect("DamagedData");
+        assert_eq!(damaged.path, engine.sstable_dir());
+        let text = error.to_string();
+        assert!(text.ends_with(&format!("; {remedy}")), "{text}");
+        text
+    }
+
+    #[test]
+    fn damaged_domain_record_of_the_system_store_stops_the_load() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let system = system::open(dir.path()).await.unwrap();
+            system.put(b"__sys:meta:domain:gone", b"{").await.unwrap();
+            let text = stop_text(load_all(&system).await.unwrap_err(), &system, DOMAIN_RECORD_REMEDY);
+            assert!(text.contains(": domain record '__sys:meta:domain:gone' cannot be read ("), "{text}");
+
+            system.delete(b"__sys:meta:domain:gone").await.unwrap();
+            let record = serde_json::to_vec(&DomainRecord::new(1, ConditionalWrites::default())).unwrap();
+            system.put(&[PREFIX, b"\xff"].concat(), &record).await.unwrap();
+            let text = stop_text(load_all(&system).await.unwrap_err(), &system, DOMAIN_RECORD_REMEDY);
+            assert!(text.contains(r": domain record '__sys:meta:domain:\xff' cannot be read ("), "{text}");
+        })
+    }
+
+    /// Recovers the registries of `owners` anew, as a start does.
+    async fn reload(owners: &mut ShardOwners) {
+        let metrics = Arc::clone(owners.kv.metrics());
+        let kv = DomainRegistry::recover(Arc::clone(owners.kv.engine()), DomainConfig::default(), Arc::clone(&metrics));
+        owners.kv = Arc::new(kv.await.unwrap());
+        let json = Arc::clone(owners.json.as_ref().unwrap().engine());
+        owners.json = Some(JsonEngine::open(&Default::default(), json, Arc::clone(&metrics)).await.unwrap());
+        let rel = Arc::clone(owners.rel.as_ref().unwrap().engine());
+        let resolver = crate::engines::rel::CrossEngineResolver::disabled(Arc::clone(&metrics));
+        owners.rel = Some(RelEngine::open(&Default::default(), Default::default(), rel, metrics, resolver).await.unwrap());
+    }
+
+    /// [`start_of`] with the domain `shop`: `record` in the system store, a
+    /// part in every engine, and the one in `engine` unreadable.
+    async fn start_with_an_unreadable_part(
+        dir: &Path,
+        engine: Engine,
+        record: &DomainRecord,
+    ) -> (ShardOwners, Arc<LsmStorageEngine>) {
+        let (mut owners, system) = start_of(dir).await;
+        run(&system, &owners, &DomainRules::default()).await;
+        put(&system, "shop", record).await.unwrap();
+        for part in Engine::ALL {
+            owners.create_record(part, "shop", false).await.unwrap();
+        }
+        owners.instance(engine).unwrap().put(&record_key(engine, "shop"), b"{").await.unwrap();
+        reload(&mut owners).await;
+        (owners, system)
+    }
+
+    /// The text a reconciliation stops with over a record in `engine`, which
+    /// must leave the unreadable value as it is.
+    async fn reconcile_stops(system: &LsmStorageEngine, owners: &ShardOwners, engine: Engine, remedy: &str) -> String {
+        let stopped = reconcile(system, std::slice::from_ref(owners), &DomainRules::default()).await.unwrap_err();
+        let instance = owners.instance(engine).unwrap();
+        assert_eq!(instance.get(&record_key(engine, "shop")).await.unwrap().as_deref(), Some(&b"{"[..]));
+        stop_text(stopped, instance, remedy)
+    }
+
+    const BEING_DELETED: &str = "because the domain or its part in this engine is being deleted";
+    const NO_DIRECTORY_RECORD: &str = "because the system store holds no domain record of it";
+
+    #[test]
+    fn reconcile_unreadable_active_part_is_rewritten_from_the_directory() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let record = DomainRecord::new(1, ConditionalWrites { kv: true, json: false });
+            let (mut owners, system) = start_with_an_unreadable_part(dir.path(), Engine::Kv, &record).await;
+            let rules = DomainRules::default();
+
+            let done = run(&system, &owners, &rules).await;
+            assert_eq!(done, Reconciled { adopted: 0, created: 1, resumed: 0, rewritten: vec![b"__sys:domain:shop".to_vec()] });
+            let value = owners.kv.engine().get(b"__sys:domain:shop").await.unwrap().unwrap();
+            let domain: Domain = serde_json::from_slice(&value).unwrap();
+            assert!(domain.require_conditional_writes);
+            assert_eq!(domain.system_prefix, format!("d:{:016x}:", fnv64(b"shop")).into_bytes());
+
+            reload(&mut owners).await;
+            assert_eq!(run(&system, &owners, &rules).await, Reconciled::default());
+        })
+    }
+
+    #[test]
+    fn reconcile_unreadable_part_being_cleared_stops() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut record = DomainRecord::new(1, ConditionalWrites::default());
+            record.purging = vec![Engine::Kv];
+            let (owners, system) = start_with_an_unreadable_part(dir.path(), Engine::Kv, &record).await;
+            let text = reconcile_stops(&system, &owners, Engine::Kv, DOMAIN_RECORD_REMEDY).await;
+            assert!(text.contains("key-value domain record '__sys:domain:shop' cannot be read ("), "{text}");
+            assert!(text.contains(BEING_DELETED), "{text}");
+            assert_eq!(load_all(&system).await.unwrap()["shop"], record);
+        })
+    }
+
+    #[test]
+    fn reconcile_unreadable_part_of_a_deleting_domain_stops() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut record = DomainRecord::new(1, ConditionalWrites::default());
+            (record.state, record.purging) = (Lifecycle::Deleting, Engine::ALL.to_vec());
+            let (owners, system) = start_with_an_unreadable_part(dir.path(), Engine::Kv, &record).await;
+            let text = reconcile_stops(&system, &owners, Engine::Kv, DOMAIN_RECORD_REMEDY).await;
+            assert!(text.contains("key-value domain record '__sys:domain:shop' cannot be read ("), "{text}");
+            assert!(text.contains(BEING_DELETED), "{text}");
+            assert_eq!(load_all(&system).await.unwrap()["shop"], record);
+            assert_eq!(parts(&owners, "shop"), [None, Some(Lifecycle::Active), Some(Lifecycle::Active)]);
+        })
+    }
+
+    // Without a record in the system store, the readable parts in the other
+    // engines do not bring one back.
+    #[test]
+    fn reconcile_unreadable_part_without_a_directory_record_stops() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let record = DomainRecord::new(1, ConditionalWrites::default());
+            let (owners, system) = start_with_an_unreadable_part(dir.path(), Engine::Kv, &record).await;
+            system.delete(&key("shop")).await.unwrap();
+            let text = reconcile_stops(&system, &owners, Engine::Kv, DOMAIN_RECORD_REMEDY).await;
+            assert!(text.contains(NO_DIRECTORY_RECORD), "{text}");
+            assert!(!load_all(&system).await.unwrap().contains_key("shop"));
+        })
+    }
+
+    #[test]
+    fn reconcile_unreadable_part_with_a_name_outside_utf8_stops() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (mut owners, system) = start_of(dir.path()).await;
+            owners.kv.engine().put(b"__sys:domain:\xff", b"{").await.unwrap();
+            reload(&mut owners).await;
+            let stopped = reconcile(&system, std::slice::from_ref(&owners), &DomainRules::default()).await.unwrap_err();
+            let text = stop_text(stopped, owners.kv.engine(), DOMAIN_RECORD_REMEDY);
+            assert!(text.contains(r"key-value domain record '__sys:domain:\xff' cannot be read ("), "{text}");
+            assert!(text.contains(NO_DIRECTORY_RECORD), "{text}");
+        })
+    }
+
+    #[test]
+    fn reconcile_unreadable_part_of_the_json_and_relational_engines() {
+        crate::core::engine_runtime::block_on(async {
+            for (engine, what, remedy) in [
+                (Engine::Json, "JSON domain record '__sys:json_domain:shop'", JSON_ENGINE_REMEDY),
+                (Engine::Rel, "relational domain record '__sys:rel_domain:shop'", REL_ENGINE_REMEDY),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let mut record = DomainRecord::new(1, ConditionalWrites { kv: false, json: true });
+                record.purging = vec![engine];
+                let (owners, system) = start_with_an_unreadable_part(dir.path(), engine, &record).await;
+                let text = reconcile_stops(&system, &owners, engine, remedy).await;
+                assert!(text.contains(&format!(": {what} cannot be read (")) && text.contains(BEING_DELETED), "{text}");
+
+                record.purging.clear();
+                put(&system, "shop", &record).await.unwrap();
+                assert_eq!(run(&system, &owners, &DomainRules::default()).await.rewritten, [record_key(engine, "shop")]);
+                let part = owners.record(engine, "shop").unwrap();
+                assert_eq!((part.state, part.require_conditional_writes), (Lifecycle::Active, engine == Engine::Json));
+            }
+        })
+    }
+
+    #[test]
+    fn reconcile_unreadable_directory_record_stops() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let (owners, system) = start_of(dir.path()).await;
+            let rules = DomainRules::default();
+            run(&system, &owners, &rules).await;
+            owners.create_record(Engine::Kv, "shop", false).await.unwrap();
+            system.put(&key("shop"), b"{").await.unwrap();
+            let stopped = reconcile(&system, std::slice::from_ref(&owners), &rules).await.unwrap_err();
+            let text = stop_text(stopped, &system, DOMAIN_RECORD_REMEDY);
+            assert!(text.contains(": domain record '__sys:meta:domain:shop' cannot be read ("), "{text}");
+            assert_eq!(system.get(&key("shop")).await.unwrap().as_deref(), Some(&b"{"[..]));
         })
     }
 

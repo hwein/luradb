@@ -10,6 +10,7 @@ use crate::engines::lsm::domain::now_secs;
 use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::lsm::reader::Snapshot;
 use crate::engines::StorageEngine;
+use crate::storage::{unreadable_record, JSON_ENGINE_REMEDY};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -335,7 +336,9 @@ pub struct IndexRegistry {
 }
 
 impl IndexRegistry {
-    /// Loads all persisted index definitions.
+    /// Loads all persisted index definitions. Fails with
+    /// [`crate::storage::DamagedData`] at one it cannot read: left out, the
+    /// index would no longer be maintained.
     pub async fn recover(engine: Arc<LsmStorageEngine>) -> anyhow::Result<Self> {
         let registry = Self {
             domains: RwLock::default(),
@@ -348,16 +351,12 @@ impl IndexRegistry {
         };
         for key in registry.engine.scan_keys(SYS_INDEX_PREFIX).await? {
             if let Some(bytes) = registry.engine.get(&key).await? {
-                match serde_json::from_slice::<IndexDefinition>(&bytes) {
-                    Ok(mut def) => {
-                        def.id = registry.new_id();
-                        registry.indexes_of(&def.domain).state.lock().defs.push(def);
-                    }
-                    Err(e) => tracing::warn!(
-                        "[IndexRegistry] cannot deserialize index at key {:?}: {e}",
-                        key
-                    ),
-                }
+                let mut def: IndexDefinition = serde_json::from_slice(&bytes).map_err(|e| {
+                    let path = registry.engine.sstable_dir();
+                    unreadable_record(path, "JSON index definition", &key, e, JSON_ENGINE_REMEDY)
+                })?;
+                def.id = registry.new_id();
+                registry.indexes_of(&def.domain).state.lock().defs.push(def);
             }
         }
         Ok(registry)
@@ -391,7 +390,7 @@ impl IndexRegistry {
     }
 
     /// The definition of the index on `field` as of `snapshot`; `None` also
-    /// for an unreadable one, as at startup.
+    /// for an unreadable one.
     pub(super) async fn definition_at(
         &self,
         domain: &str,
@@ -555,6 +554,24 @@ mod tests {
             let key = sys_index_key(&"d".repeat(max), "f");
             assert!(key.len() <= min_lsm_key_length(max), "{}", key.len());
         }
+    }
+
+    #[test]
+    fn damaged_index_definition_stops_the_recover() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = crate::control::system::open(dir.path()).await.unwrap();
+            let unknown_type = br#"{"field":"city","field_type":"Date","domain":"default","created_at":1}"#;
+            for value in [&unknown_type[..], b"{"] {
+                engine.put(b"__sys:index:default:city", value).await.unwrap();
+                let error = IndexRegistry::recover(Arc::clone(&engine)).await.err().expect("the recovery must stop");
+                let damaged = error.downcast_ref::<crate::storage::DamagedData>().expect("DamagedData");
+                assert_eq!(damaged.path, engine.sstable_dir());
+                let text = error.to_string();
+                assert!(text.contains("JSON index definition '__sys:index:default:city' cannot be read ("), "{text}");
+                assert!(text.ends_with(&format!("; {JSON_ENGINE_REMEDY}")), "{text}");
+            }
+        })
     }
 
     // 1. extract_field with a top-level field.

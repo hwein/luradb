@@ -3088,13 +3088,34 @@ mod tests {
         cfg: &LuraConfig,
         shard: usize,
     ) -> (Arc<crate::engines::lsm::engine::LsmStorageEngine>, Option<crate::core::storage_thread::TestHub>) {
-        use crate::core::storage_thread::{TestHub, WalTarget};
-        let wal_path = PathBuf::from(&cfg.rel.wal_path);
-        let hub = wal_path.is_dir().then(|| TestHub::start(&[(WalTarget::Rel, &wal_path)]));
-        let vlog_path = layout::shard_file(Path::new(&cfg.rel.vlog_path), shard);
-        let sstable_dir = layout::shard_dir(Path::new(&cfg.rel.sstable_dir), shard);
+        let paths = [&cfg.rel.wal_path, &cfg.rel.vlog_path, &cfg.rel.sstable_dir];
+        open_shard_engine(crate::core::storage_thread::WalTarget::Rel, paths, shard).await
+    }
+
+    /// The JSON engine of data shard `shard` on `cfg`'s paths, like
+    /// [`open_kv_engine`].
+    async fn open_json_engine(
+        cfg: &LuraConfig,
+        shard: usize,
+    ) -> (Arc<crate::engines::lsm::engine::LsmStorageEngine>, Option<crate::core::storage_thread::TestHub>) {
+        let paths = [&cfg.json.wal_path, &cfg.json.vlog_path, &cfg.json.sstable_dir];
+        open_shard_engine(crate::core::storage_thread::WalTarget::Json, paths, shard).await
+    }
+
+    /// The instance of data shard `shard` of the engine whose log, value log
+    /// and SSTable directory are configured as `paths`.
+    async fn open_shard_engine(
+        target: crate::core::storage_thread::WalTarget,
+        [wal_path, vlog_path, sstable_dir]: [&String; 3],
+        shard: usize,
+    ) -> (Arc<crate::engines::lsm::engine::LsmStorageEngine>, Option<crate::core::storage_thread::TestHub>) {
+        use crate::core::storage_thread::TestHub;
+        let wal_path = PathBuf::from(wal_path);
+        let hub = wal_path.is_dir().then(|| TestHub::start(&[(target, &wal_path)]));
+        let vlog_path = layout::shard_file(Path::new(vlog_path), shard);
+        let sstable_dir = layout::shard_dir(Path::new(sstable_dir), shard);
         let wal = Arc::new(match &hub {
-            Some(hub) => hub.wal(WalTarget::Rel),
+            Some(hub) => hub.wal(target),
             None => crate::core::wal::WriteAheadLog::new(&wal_path).await.unwrap(),
         });
         let vlog = Arc::new(crate::storage::vlog::VLog::new(&vlog_path).await.unwrap());
@@ -3190,8 +3211,7 @@ mod tests {
         for part in [
             format!("unusable data in {}: ", instance.display()).as_str(),
             "relational catalog entry 't' of domain 'default'",
-            "; start with [rel] enabled = false to run without the relational engine, or restore backups into a server \
-             with a new data directory (see \"Data the start cannot use\" in INSTALL.md)",
+            format!("; {}", crate::storage::REL_ENGINE_REMEDY).as_str(),
         ] {
             assert!(text.contains(part), "{part} missing in {text}");
         }
@@ -3437,6 +3457,233 @@ mod tests {
         for store in ["rel_sstables", "sstables"] {
             assert!(!dir.path().join(store).join("shard_1").exists(), "{store}");
         }
+    }
+
+    /// Stores `value` under `key` in the opened store, if given, and shuts
+    /// the store down; the value before.
+    async fn swap_record<Hub>(
+        (engine, _hub): (Arc<crate::engines::lsm::engine::LsmStorageEngine>, Hub),
+        key: &str,
+        value: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        use crate::engines::StorageEngine;
+        let before = engine.get(key.as_bytes()).await.unwrap();
+        if let Some(value) = value {
+            engine.put(key.as_bytes(), value).await.unwrap();
+        }
+        engine.shutdown().await;
+        before
+    }
+
+    /// Fails unless the start on `cfg` stops with exit code 5 over the store
+    /// in `store`, for `what`, with `remedy`; the text of the stop.
+    fn assert_stops_over_a_record(cfg: LuraConfig, dir: &Path, store: &Path, what: &str, remedy: &str) -> String {
+        let err = halted_start(cfg, dir);
+        assert_eq!(exit_code(&err), 5, "{err:#}");
+        let text = format!("{err:#}");
+        assert!(text.contains(&format!("unusable data in {}: {what} cannot be read (", store.display())), "{text}");
+        assert!(text.contains(&format!("; {remedy}")), "{text}");
+        text
+    }
+
+    // Two shards: the unreadable record of a domain being deleted stops the
+    // start before it writes anything; once it is readable, the unreadable
+    // records of an active domain are written anew in every engine, and its
+    // data is there.
+    #[test]
+    fn unreadable_record_rewrites_an_active_domain_and_keeps_a_deleting_one() {
+        use crate::control::{domains, slots::shard_of_domain, Engine, Lifecycle};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || {
+            let mut cfg = test_config(dir.path());
+            (cfg.json.enabled, cfg.rel.enabled) = (true, true);
+            cfg.multicore.shards = 2;
+            cfg
+        };
+        let cfg = config();
+        let [shop, gone] = ["shop", "gone"].map(|name| usize::from(shard_of_domain(name, 2)));
+        serve_on(config(), dir.path(), |addr| async move {
+            for name in ["shop", "gone"] {
+                let create = json!({ "name": name }).to_string();
+                assert_eq!(request(addr, &with_body("POST", "/store-api/domains", &create)).await.0, 201);
+            }
+            assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/shop/keys/k", "clé")).await.0, 200);
+            assert_eq!(request(addr, &with_body("PUT", "/store-api/json/shop/documents/d1", "{}")).await.0, 201);
+            for statement in ["CREATE TABLE t (id INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1)"] {
+                let sql = with_body("POST", "/store-api/rel/shop/sql", &sql_body(statement));
+                assert_eq!(request(addr, &sql).await.0, 200, "{statement}");
+            }
+            assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/gone/keys/k", "old")).await.0, 200);
+        });
+
+        let swap_shop = async |value: Option<&[u8]>| {
+            [
+                swap_record(open_kv_engine(&cfg, Some(shop)).await, "__sys:domain:shop", value).await.unwrap(),
+                swap_record(open_json_engine(&cfg, shop).await, "__sys:json_domain:shop", value).await.unwrap(),
+                swap_record(open_rel_engine(&cfg, shop).await, "__sys:rel_domain:shop", value).await.unwrap(),
+            ]
+        };
+        let swap_gone = async |value: Option<&[u8]>| {
+            swap_record(open_kv_engine(&cfg, Some(gone)).await, "__sys:domain:gone", value).await.unwrap()
+        };
+        let prefix_of = |record: &[u8]| serde_json::from_slice::<Value>(record).unwrap()["system_prefix"].clone();
+        let gone_keys = async |record: &[u8]| {
+            let prefix: Vec<u8> = serde_json::from_value(prefix_of(record)).unwrap();
+            let (kv, _hub) = open_kv_engine(&cfg, Some(gone)).await;
+            let keys = kv.scan_keys(&prefix).await.unwrap().len();
+            kv.shutdown().await;
+            keys
+        };
+        let (gone_record, shop_records) = engine_runtime::block_on(async {
+            let (system, _hub) = open_system_store(&cfg).await;
+            let mut record = domains::load_all(&system).await.unwrap().remove("gone").unwrap();
+            (record.state, record.purging) = (Lifecycle::Deleting, vec![Engine::Kv]);
+            domains::put(&system, "gone", &record).await.unwrap();
+            system.shutdown().await;
+
+            let mut deleting: Value = serde_json::from_slice(&swap_gone(Some(b"{")).await).unwrap();
+            deleting["state"] = json!("Deleting");
+            let deleting = serde_json::to_vec(&deleting).unwrap();
+            assert_eq!(gone_keys(&deleting).await, 1);
+            (deleting, swap_shop(Some(b"{")).await)
+        });
+
+        let store = layout::shard_dir(Path::new(&cfg.storage.sstable_dir), gone);
+        let what = "key-value domain record '__sys:domain:gone'";
+        let text = assert_stops_over_a_record(config(), dir.path(), &store, what, crate::storage::DOMAIN_RECORD_REMEDY);
+        assert!(text.contains("because the domain or its part in this engine is being deleted"), "{text}");
+        engine_runtime::block_on(async {
+            let (system, _hub) = open_system_store(&cfg).await;
+            let record = domains::load_all(&system).await.unwrap().remove("gone").unwrap();
+            system.shutdown().await;
+            assert_eq!((record.state, record.purging), (Lifecycle::Deleting, vec![Engine::Kv]));
+            assert_eq!(gone_keys(&gone_record).await, 1);
+            assert_eq!(swap_shop(None).await, [b"{", b"{", b"{"]);
+            assert_eq!(swap_gone(Some(&gone_record)).await, b"{");
+        });
+
+        serve_on(config(), dir.path(), |addr| async move {
+            let key = request(addr, &get("/store-api/kv/shop/keys/k")).await;
+            assert_eq!(key, (200, "clé".as_bytes().to_vec()));
+            assert_eq!(request(addr, &get("/store-api/json/shop/documents/d1")).await.0, 200);
+            let count = with_body("POST", "/store-api/rel/shop/sql", &sql_body("SELECT COUNT(*) FROM t"));
+            let (status, body) = request(addr, &count).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["rows"], json!([[1]]));
+        });
+        let [kv, json, rel] = engine_runtime::block_on(swap_shop(None));
+        serde_json::from_slice::<crate::engines::lsm::domain::Domain>(&kv).unwrap();
+        serde_json::from_slice::<crate::engines::json::JsonDomain>(&json).unwrap();
+        serde_json::from_slice::<crate::engines::rel::RelDomain>(&rel).unwrap();
+        assert_eq!([kv, json, rel].map(|record| prefix_of(&record)), shop_records.map(|record| prefix_of(&record)));
+        serve_on(config(), dir.path(), |_| async {});
+    }
+
+    // The unreadable record of an admin of the config is written anew, that
+    // of another user stops the start.
+    #[test]
+    fn unreadable_record_of_a_user_stops_the_start_but_not_of_an_admin() {
+        use crate::auth::{hash_api_key, UserRecord, UserRole};
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || {
+            let mut cfg = one_shard_config(dir.path(), false);
+            cfg.auth.admins = vec![crate::config::AdminEntry { name: "root".into(), api_key: "lura_root".into() }];
+            cfg
+        };
+        let cfg = config();
+        let swap = |key: &str, value: Option<&[u8]>| {
+            engine_runtime::block_on(async { swap_record(open_system_store(&cfg).await, key, value).await })
+        };
+        serve_on(config(), dir.path(), |_| async {});
+        assert!(swap("__sys:auth:user:root", Some(b"{")).is_some());
+        assert!(swap("__sys:auth:user:zoé", Some(b"{")).is_none());
+
+        let store = Path::new(&cfg.storage.system_dir).join("sstables");
+        let what = r"user record '__sys:auth:user:zo\xc3\xa9'";
+        let text = assert_stops_over_a_record(config(), dir.path(), &store, what, crate::storage::AUTH_RECORD_REMEDY);
+        assert!(!text.contains("__sys:auth:user:root"), "{text}");
+
+        let zoe = UserRecord {
+            name: "zoé".into(),
+            api_key_hash: hash_api_key("lura_zoe"),
+            role: UserRole::User,
+            created_at: 1,
+        };
+        swap("__sys:auth:user:zoé", Some(&serde_json::to_vec(&zoe).unwrap()));
+        serve_on(config(), dir.path(), |addr| async move {
+            let (status, users) = request(addr, &get("/store-api/auth/users")).await;
+            assert_eq!(status, 200);
+            let users: Value = serde_json::from_slice(&users).unwrap();
+            for name in ["zoé", "root"] {
+                assert!(users.as_array().unwrap().iter().any(|user| user["name"] == json!(name)), "{name}: {users}");
+            }
+        });
+        let root: UserRecord = serde_json::from_slice(&swap("__sys:auth:user:root", None).unwrap()).unwrap();
+        assert_eq!(root.api_key_hash, hash_api_key("lura_root"));
+    }
+
+    // Without the JSON engine the server runs; with the definition readable
+    // again, the index is there.
+    #[test]
+    fn unreadable_record_index_definition_starts_with_json_off() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = |json: bool| {
+            let mut cfg = one_shard_config(dir.path(), false);
+            cfg.json.enabled = json;
+            cfg
+        };
+        let swap = |value: &[u8]| {
+            engine_runtime::block_on(async {
+                swap_record(open_json_engine(&config(true), 0).await, "__sys:index:default:city", Some(value)).await
+            })
+        };
+        serve_on(config(true), dir.path(), |addr| async move {
+            let index = with_body("POST", "/store-api/json/default/indexes", r#"{"field":"city","type":"string"}"#);
+            assert_eq!(request(addr, &index).await.0, 201);
+            assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/default/keys/k", "clé")).await.0, 200);
+        });
+        let definition = swap(b"{").expect("the definition");
+
+        let store = layout::shard_dir(Path::new(&config(true).json.sstable_dir), 0);
+        let what = "JSON index definition '__sys:index:default:city'";
+        assert_stops_over_a_record(config(true), dir.path(), &store, what, crate::storage::JSON_ENGINE_REMEDY);
+        serve_on(config(false), dir.path(), |addr| async move {
+            let key = request(addr, &get("/store-api/kv/default/keys/k")).await;
+            assert_eq!(key, (200, "clé".as_bytes().to_vec()));
+            assert_eq!(request(addr, &get("/store-api/json/default/indexes")).await.0, 503);
+        });
+
+        swap(&definition);
+        serve_on(config(true), dir.path(), |addr| async move {
+            let (status, body) = request(addr, &get("/store-api/json/default/indexes")).await;
+            let body = String::from_utf8(body).unwrap();
+            assert!(status == 200 && body.contains(r#""city""#), "{status} {body}");
+        });
+    }
+
+    #[test]
+    fn unreadable_record_of_the_directory_stops_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        let cfg = config();
+        serve_on(config(), dir.path(), |addr| async move {
+            assert_eq!(request(addr, &with_body("POST", "/store-api/domains", r#"{"name":"shop"}"#)).await.0, 201);
+            assert_eq!(request(addr, &with_body("PUT", "/store-api/kv/shop/keys/k", "clé")).await.0, 200);
+        });
+        let swap = |value: Option<&[u8]>| {
+            engine_runtime::block_on(async {
+                swap_record(open_system_store(&cfg).await, "__sys:meta:domain:shop", value).await.unwrap()
+            })
+        };
+        swap(Some(b"{"));
+
+        let store = Path::new(&cfg.storage.system_dir).join("sstables");
+        let what = "domain record '__sys:meta:domain:shop'";
+        assert_stops_over_a_record(config(), dir.path(), &store, what, crate::storage::DOMAIN_RECORD_REMEDY);
+        assert_eq!(swap(None), b"{");
+        let key = format!("d:{:016x}:k", crate::engines::lsm::domain::fnv64(b"shop"));
+        let value = engine_runtime::block_on(async { swap_record(open_kv_engine(&cfg, Some(0)).await, &key, None).await });
+        assert_eq!(value.as_deref(), Some("clé".as_bytes()));
     }
 
     // Shard 1 leaves its pings unanswered: /health answers 503 once the

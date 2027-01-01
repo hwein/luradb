@@ -110,6 +110,57 @@ pub const STORE_FILE_REMEDY: &str = "put the file back if it was moved or lost i
     otherwise restore backups into a server with a new data directory and keep backup.dir (see \"Data the start \
     cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
 
+/// The way out of an unreadable user or permission record.
+pub const AUTH_RECORD_REMEDY: &str = "restore backups from before the damage into a server with a new data directory \
+    and keep backup.dir, with include_auth to bring back users and grants, or without it and create them again by hand \
+    (see \"Data the start cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of an unreadable OAuth client or token record.
+pub const OAUTH_RECORD_REMEDY: &str = "start with [mcp] oauth_enabled = false or [mcp] enabled = false to run without \
+    OAuth sign-in; a token expires within 30 days and a client without a code within 24 hours, after which the start \
+    no longer reads it; or restore backups into a server with a new data directory and keep backup.dir (see \"Data the \
+    start cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of an unreadable domain record of the system store or the
+/// key-value engine.
+pub const DOMAIN_RECORD_REMEDY: &str = "restore backups from before the damage into a server with a new data directory \
+    and keep backup.dir (see \"Data the start cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of an unreadable record of the JSON engine.
+pub const JSON_ENGINE_REMEDY: &str = "start with [json] enabled = false to run without the JSON document engine, or \
+    restore backups into a server with a new data directory and keep backup.dir (see \"Data the start cannot use\" in \
+    packaging/INSTALL.md of the LuraDB source repository)";
+
+/// The way out of an unreadable record of the relational engine.
+pub const REL_ENGINE_REMEDY: &str = "start with [rel] enabled = false to run without the relational engine, or restore \
+    backups into a server with a new data directory and keep backup.dir (see \"Data the start cannot use\" in \
+    packaging/INSTALL.md of the LuraDB source repository)";
+
+/// A stored record that does not parse, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnreadableRecord {
+    pub key: Vec<u8>,
+    pub error: String,
+}
+
+/// [`DamagedData`] over the record `key`, a `what`, of the store whose
+/// SSTables lie in `path`.
+pub fn unreadable_record(
+    path: &Path,
+    what: &str,
+    key: &[u8],
+    error: impl std::fmt::Display,
+    remedy: &str,
+) -> anyhow::Error {
+    let what = format!("{what} '{}' cannot be read ({error})", key.escape_ascii());
+    DamagedData { path: path.to_path_buf(), what, remedy: remedy.to_string() }.into()
+}
+
+/// The log line for an unreadable record the start writes anew from `source`.
+pub fn rewritten_record(what: &str, key: &[u8], error: impl std::fmt::Display, source: &str) -> String {
+    format!("{what} '{}' cannot be read ({error}); rewritten from {source}", key.escape_ascii())
+}
+
 /// Stops the server after a failed sync of a file or directory it would go
 /// on using — a write-ahead log segment, a value log, a data directory, an
 /// unsafe-end marker: the kernel may have dropped the pages it could not
@@ -188,5 +239,25 @@ mod tests {
         let below_a_missing_one = tmp.path().join("missing").join("b");
         assert_eq!(writable_chain(&below_a_missing_one), [below_a_missing_one.as_path()]);
         assert_eq!(writable_chain(Path::new("shard_0")), [Path::new("shard_0"), Path::new("")]);
+    }
+
+    #[test]
+    fn damaged_record_text_names_the_key_and_the_way_out() {
+        let path = Path::new("/data/sys/sstables");
+        let error = unreadable_record(path, "user record", "__sys:auth:user:zoé".as_bytes(), "bad value", "do y");
+        assert_eq!(error.downcast_ref::<DamagedData>().expect("DamagedData").path, path);
+        assert_eq!(
+            error.to_string(),
+            r"unusable data in /data/sys/sstables: user record '__sys:auth:user:zo\xc3\xa9' cannot be read (bad value); do y"
+        );
+    }
+
+    #[test]
+    fn damaged_record_text_of_a_rewrite() {
+        let line = rewritten_record("user record", "__sys:auth:user:zoé".as_bytes(), "bad value", "[[auth.admins]]");
+        assert_eq!(
+            line,
+            r"user record '__sys:auth:user:zo\xc3\xa9' cannot be read (bad value); rewritten from [[auth.admins]]"
+        );
     }
 }

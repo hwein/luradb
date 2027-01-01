@@ -17,7 +17,7 @@ use crate::engines::lsm::engine::{BatchOp, LsmStorageEngine};
 use crate::engines::lsm::reader::Snapshot;
 use crate::engines::StorageEngine;
 use crate::metrics::MetricsStore;
-use crate::storage::DamagedData;
+use crate::storage::{DamagedData, REL_ENGINE_REMEDY};
 use parking_lot::{RwLock, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -1771,9 +1771,7 @@ pub(crate) fn find_writable<'a>(
 
 /// Stops the start over the unusable record `what` of `engine`.
 fn damaged_catalog(engine: &LsmStorageEngine, what: String) -> anyhow::Error {
-    let remedy = "start with [rel] enabled = false to run without the relational engine, or restore backups into a \
-                  server with a new data directory (see \"Data the start cannot use\" in INSTALL.md)";
-    DamagedData { path: engine.sstable_dir().to_path_buf(), what, remedy: remedy.to_string() }.into()
+    DamagedData { path: engine.sstable_dir().to_path_buf(), what, remedy: REL_ENGINE_REMEDY.to_string() }.into()
 }
 
 /// Scans the `CAT:` prefix into `system_prefix → (name → entry)` for
@@ -2574,9 +2572,7 @@ mod tests {
         let damaged = error.downcast_ref::<DamagedData>().expect("DamagedData");
         assert_eq!((damaged.path.as_path(), engine.sstable_dir()), (dir.path(), dir.path()));
         let text = error.to_string();
-        let remedy = "start with [rel] enabled = false to run without the relational engine, or restore backups into \
-                      a server with a new data directory (see \"Data the start cannot use\" in INSTALL.md)";
-        assert!(text.ends_with(&format!("; {remedy}")), "{text}");
+        assert!(text.ends_with(&format!("; {REL_ENGINE_REMEDY}")), "{text}");
         text
     }
 

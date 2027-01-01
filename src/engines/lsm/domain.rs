@@ -20,6 +20,7 @@ use crate::engines::lsm::reader::{GetResult, Snapshot};
 use crate::engines::lsm::watcher::{WalEvent, WatchMessage};
 use crate::metrics::window::MetricsWindow;
 use crate::metrics::MetricsStore;
+use crate::storage::UnreadableRecord;
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -259,6 +260,8 @@ impl DomainRuntime {
 pub struct DomainRegistry {
     /// Persistent domain metadata (name → Domain), cached in memory.
     domains: RwLock<HashMap<String, Domain>>,
+    /// The domain records the recovery could not read.
+    unreadable: Vec<UnreadableRecord>,
     /// Non-serializable runtime state (rate limiter).
     runtimes: RwLock<HashMap<String, Arc<DomainRuntime>>>,
     engine: Arc<LsmStorageEngine>,
@@ -275,8 +278,9 @@ impl DomainRegistry {
         config: DomainConfig,
         metrics: Arc<MetricsStore>,
     ) -> Result<Self> {
-        let registry = Self {
+        let mut registry = Self {
             domains: RwLock::new(HashMap::new()),
+            unreadable: Vec::new(),
             runtimes: RwLock::new(HashMap::new()),
             engine,
             config,
@@ -301,6 +305,11 @@ impl DomainRegistry {
             registry.create_domain(&name).await?;
         }
         Ok(registry)
+    }
+
+    /// The domain records the recovery could not read.
+    pub(crate) fn unreadable(&self) -> &[UnreadableRecord] {
+        &self.unreadable
     }
 
     /// Returns a reference to the underlying storage engine.
@@ -333,7 +342,10 @@ impl DomainRegistry {
         })
     }
 
-    async fn load_from_engine(&self) -> Result<()> {
+    /// Loads all persisted domains. A record it cannot read goes into
+    /// [`Self::unreadable`]; the domain reconciliation of the start writes it
+    /// anew or stops.
+    async fn load_from_engine(&mut self) -> Result<()> {
         let sys_keys = self.engine.scan_keys(SYS_DOMAIN_PREFIX).await?;
         let mut loaded = Vec::new();
         for key in sys_keys {
@@ -341,10 +353,7 @@ impl DomainRegistry {
             if let Some(value) = self.engine.get_with_snapshot(&key, snap.snapshot()).await?.into_option() {
                 match serde_json::from_slice::<Domain>(&value) {
                     Ok(domain) => loaded.push(domain),
-                    Err(e) => eprintln!(
-                        "[DomainRegistry] Cannot deserialize domain at key {:?}: {e}",
-                        key
-                    ),
+                    Err(e) => self.unreadable.push(UnreadableRecord { key, error: e.to_string() }),
                 }
             }
         }
@@ -1275,6 +1284,23 @@ mod tests {
             assert!(registry.list_domains().await.unwrap().is_empty());
             let registry = DomainRegistry::recover(engine, DomainConfig::default(), metrics).await.unwrap();
             assert_eq!(registry.list_domains().await.unwrap().len(), 1, "the setup's default domain");
+        })
+    }
+
+    #[test]
+    fn damaged_domain_record_is_kept_aside_by_the_key_value_registry() {
+        crate::core::engine_runtime::block_on(async {
+            let (engine, _, _dir) = make_setup().await;
+            let unknown_state = br#"{"name":"gone","system_prefix":[],"created_at":1,"state":"Purging"}"#;
+            for value in [&b"{"[..], unknown_state] {
+                engine.put(b"__sys:domain:gone", value).await.unwrap();
+                let metrics = MetricsStore::new(MetricsConfig::default());
+                let registry = DomainRegistry::recover(Arc::clone(&engine), DomainConfig::default(), metrics).await.unwrap();
+                assert!(registry.get_domain_any("gone").is_none());
+                let [record] = registry.unreadable() else { panic!("one record: {:?}", registry.unreadable()) };
+                assert_eq!(record.key, b"__sys:domain:gone");
+                assert!(!record.error.is_empty());
+            }
         })
     }
 

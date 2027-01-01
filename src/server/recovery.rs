@@ -39,9 +39,13 @@ pub(crate) async fn open_sharded(
         instances.push(open_instance(files, shard, Arc::new(wal()), options()).await?);
     }
     let owner_of = |lsn: u64, entry: &WalEntry| {
-        owner(entry.key(), shards).ok_or_else(|| {
-            let what =
-                format!("record {lsn} holds the key '{}', which belongs to no domain", entry.key().escape_ascii());
+        let key = entry.key();
+        owner(key, shards).ok_or_else(|| {
+            let what = format!("record {lsn} holds the key '{}', which belongs to no domain", key.escape_ascii());
+            // No damage: a power loss can fill the end of a log with zeros.
+            if key.is_empty() || key.ends_with(b"\0") {
+                return anyhow::anyhow!(what);
+            }
             DamagedData { path: files.wal.clone(), what, remedy: WAL_REMEDY.to_string() }.into()
         })
     };
@@ -241,6 +245,57 @@ mod tests {
             assert_eq!(damaged.what, r"record 1 holds the key 'hub-probe\xff', which belongs to no domain");
             assert_eq!(damaged.remedy, WAL_REMEDY);
             assert_eq!(crate::server::exit_code(&err), 5);
+        })
+    }
+
+    // The end of a log zeroed by a power loss, from every byte of its last
+    // record on: a single delete, a batch or a put.
+    #[test]
+    fn domainless_key_of_a_zeroed_end_is_no_damage() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let source = files(dir.path());
+            let engine = single(&source).await;
+            let [a, b] = ["a", "b"].map(|key| data_key("default", key));
+            let log_len = || std::fs::metadata(&source.wal).unwrap().len() as usize;
+            engine.put(&a, b"1").await.unwrap();
+            let mut ends = vec![log_len()];
+            engine.delete(&b).await.unwrap();
+            ends.push(log_len());
+            let batch = vec![BatchOp::Put { key: a.clone(), value: b"2".to_vec() }, BatchOp::Delete { key: b.clone() }];
+            engine.write_batch(batch).await.unwrap();
+            ends.push(log_len());
+            engine.put(&b, b"3").await.unwrap();
+            ends.push(log_len());
+            engine.stop_background_tasks().await;
+            let log = std::fs::read(&source.wal).unwrap();
+
+            let mut texts = Vec::new();
+            for record in ends.windows(2) {
+                for zeros in record[0]..record[1] {
+                    let dir = tempfile::TempDir::new().unwrap();
+                    let files = files(dir.path());
+                    let mut segment = log[..record[1]].to_vec();
+                    segment[zeros..].fill(0);
+                    std::fs::create_dir(&files.wal).unwrap();
+                    std::fs::write(crate::core::wal::segment_path(&files.wal, 1), segment).unwrap();
+
+                    let hub = TestHub::start(&[(WalTarget::Kv, &files.wal)]);
+                    let opened = open_sharded(&files, 1, || hub.wal(WalTarget::Kv), LsmEngineOptions::default).await;
+                    if let Err(err) = opened {
+                        assert!(err.downcast_ref::<DamagedData>().is_none(), "zeros from byte {zeros}: {err:#}");
+                        assert_eq!(crate::server::exit_code(&err), 1, "zeros from byte {zeros}: {err:#}");
+                        texts.push(format!("{err:#}"));
+                    }
+                }
+            }
+            for lsn in 2..=4 {
+                for end in ["'', which belongs to no domain", r"\x00', which belongs to no domain"] {
+                    let start = format!("record {lsn} holds the key '");
+                    let found = texts.iter().any(|text| text.contains(&start) && text.ends_with(end));
+                    assert!(found, "{start}…{end}: {texts:#?}");
+                }
+            }
         })
     }
 

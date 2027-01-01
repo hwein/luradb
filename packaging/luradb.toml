@@ -229,9 +229,10 @@ default_write_iops = 500
 enabled = true
 # Write-ahead log; relative paths resolve against the working directory. A directory of
 # segment files the server creates, writes and deletes; never change anything in it by
-# hand. The path may be a symlink, the segments then lie at its target. A log file of an
-# earlier LuraDB version at the path becomes such a directory on the first start; an
-# earlier version does not start on it.
+# hand except as INSTALL.md says under "Data the start cannot use". The path may be a
+# symlink, the segments then lie at its target. A log file of an earlier LuraDB version
+# at the path becomes such a directory on the first start; an earlier version does not
+# start on it.
 wal_path = "luradb_json.wal"
 # Value log for large documents.
 vlog_path = "luradb_json.vlog"
@@ -263,9 +264,10 @@ max_value_size = 524288
 enabled = true
 # Write-ahead log; relative paths resolve against the working directory. A directory of
 # segment files the server creates, writes and deletes; never change anything in it by
-# hand. The path may be a symlink, the segments then lie at its target. A log file of an
-# earlier LuraDB version at the path becomes such a directory on the first start; an
-# earlier version does not start on it.
+# hand except as INSTALL.md says under "Data the start cannot use". The path may be a
+# symlink, the segments then lie at its target. A log file of an earlier LuraDB version
+# at the path becomes such a directory on the first start; an earlier version does not
+# start on it.
 wal_path = "luradb_rel.wal"
 # Value log for large rows.
 vlog_path = "luradb_rel.vlog"

@@ -121,8 +121,9 @@ pub const WAL_REMEDY: &str = "put the segment back if it was moved or lost in a 
 /// [`WAL_REMEDY`] for a change of the shard count, which reads the logs of
 /// disabled engines too.
 pub const MIGRATION_WAL_REMEDY: &str = "the shard count is unchanged; put the segment back if it was moved or lost in \
-    a copy, otherwise start the server without --migrate-shards and follow the way out its start names (see \"Data the \
-    start cannot use\" in packaging/INSTALL.md of the LuraDB source repository)";
+    a copy, otherwise start the server without --migrate-shards and follow the way out its start names, with the engine \
+    of that log switched on, as a start does not read the log of an engine that is off (see \"Data the start cannot \
+    use\" in packaging/INSTALL.md of the LuraDB source repository)";
 
 /// The way out of a key of no domain in the data files while the shard count
 /// changes.

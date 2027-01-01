@@ -3849,23 +3849,41 @@ mod tests {
     }
 
     /// The last segment of the write-ahead log in `log_dir`.
-    fn last_segment(log_dir: &Path) -> PathBuf {
+    pub(super) fn last_segment(log_dir: &Path) -> PathBuf {
         crate::core::wal::segments_in(log_dir).unwrap().pop().expect("a segment").1
     }
 
-    /// Appends the DELETE record `lsn` of `key` to the log in `log_dir`.
-    fn append_delete_record(log_dir: &Path, lsn: u64, key: &[u8]) {
+    /// Appends the DELETE record `lsn` of `key` to the log in `log_dir`, as
+    /// a write of its own; where its key starts in the segment.
+    pub(super) fn append_delete_record(log_dir: &Path, lsn: u64, key: &[u8]) -> usize {
         let mut log = std::fs::read(last_segment(log_dir)).unwrap();
-        log.extend_from_slice(&lsn.to_be_bytes());
-        log.push(2);
-        log.extend_from_slice(&1u64.to_be_bytes());
-        log.extend_from_slice(&(key.len() as u32).to_be_bytes());
-        log.extend_from_slice(key);
+        let record = [&[2][..], &1u64.to_be_bytes(), &(key.len() as u32).to_be_bytes(), key].concat();
+        log.extend(crate::core::wal::one_write(log.len() as u64, &[(lsn, &record)]));
+        // Behind the key comes the end byte of the frame.
+        let key_at = log.len() - 1 - key.len();
+        std::fs::write(last_segment(log_dir), log).unwrap();
+        key_at
+    }
+
+    /// Changes the byte `at` of the last segment in `log_dir`; the segment
+    /// then.
+    pub(super) fn damage_log(log_dir: &Path, at: usize) -> Vec<u8> {
+        let mut log = std::fs::read(last_segment(log_dir)).unwrap();
+        log[at] ^= 1;
+        std::fs::write(last_segment(log_dir), &log).unwrap();
+        log
+    }
+
+    /// Appends the first ten bytes of a record's frame to the log in
+    /// `log_dir`, as a crash can leave them.
+    pub(super) fn append_torn_frame(log_dir: &Path) {
+        let mut log = std::fs::read(last_segment(log_dir)).unwrap();
+        log.extend_from_slice(&crate::core::wal::one_write(log.len() as u64, &[(u64::MAX, b"x")])[..10]);
         std::fs::write(last_segment(log_dir), log).unwrap();
     }
 
     /// The start LSN in the header of the last segment in `log_dir`.
-    fn head_lsn(log_dir: &Path) -> u64 {
+    pub(super) fn head_lsn(log_dir: &Path) -> u64 {
         u64::from_be_bytes(std::fs::read(last_segment(log_dir)).unwrap()[8..16].try_into().unwrap())
     }
 
@@ -3913,6 +3931,50 @@ mod tests {
         assert!(format!("{err:#}").contains("holds writes that are not flushed yet"), "{err:#}");
 
         set_aside(&log);
+        serve_on(config(), dir.path(), assert_k_is_there);
+    }
+
+    // The end a crash cut off is skipped and removed; a damaged record
+    // before an intact write and a damaged last write stop every start,
+    // until the log is out of the way.
+    #[test]
+    fn wal_crash_start_the_server_starts_after_an_unreadable_end_and_stops_on_damage() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = || one_shard_config(dir.path(), false);
+        let log = PathBuf::from(config().storage.wal_path);
+        let key = key_in_default("d", "k");
+        serve_on(config(), dir.path(), store_k);
+
+        let head = head_lsn(&log);
+        append_delete_record(&log, head + 1, &key);
+        append_torn_frame(&log);
+        let segment = last_segment(&log);
+        serve_on(config(), dir.path(), |addr| async move {
+            assert_k_is_there(addr).await;
+            assert_eq!(std::fs::metadata(segment).unwrap().len(), crate::core::wal::WAL_HEADER_LEN);
+        });
+        assert_eq!(head_lsn(&log), head + 1, "the whole record was read, the torn one not");
+
+        let head = head_lsn(&log);
+        let segment = last_segment(&log);
+        let clean = std::fs::read(&segment).unwrap();
+        let first_key = append_delete_record(&log, head + 1, &key);
+        append_delete_record(&log, head + 2, &key);
+        let before_a_write = (damage_log(&log, first_key), "is unreadable, and an intact write starts behind it".to_string());
+        std::fs::write(&segment, clean).unwrap();
+        let only_key = append_delete_record(&log, head + 1, &key);
+        let last_write = (damage_log(&log, only_key), format!("after LSN {head}, is complete but fails its checksum"));
+        for (damaged, what) in [before_a_write, last_write] {
+            std::fs::write(&segment, &damaged).unwrap();
+            for _ in 0..2 {
+                let err = halted_start(config(), dir.path());
+                let path = format!("unusable data in {}: ", segment.display());
+                assert_exit_5_over(&err, &[&path, &what, crate::storage::WAL_REMEDY]);
+                assert_eq!(std::fs::read(&segment).unwrap(), damaged);
+            }
+        }
+
+        std::fs::rename(&log, dir.path().join("luradb.wal.aside")).unwrap();
         serve_on(config(), dir.path(), assert_k_is_there);
     }
 

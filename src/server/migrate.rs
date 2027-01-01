@@ -21,7 +21,7 @@ use crate::control::{system, Engine};
 use crate::core::{
     engine_runtime,
     storage_thread::{StorageHandle, WalTarget},
-    wal::{self, WalError, WriteAheadLog},
+    wal::{self, WalError, WarnedEnd, WriteAheadLog},
 };
 use crate::engines::json::JsonEngine;
 use crate::engines::lsm::{
@@ -100,10 +100,7 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
                 std::env::current_dir()?.join(&files.sstables).display()
             );
         }
-        let mut unflushed = false;
-        for mut log in wal::recover_path(&files.wal).await.map_err(WalError::into_anyhow)? {
-            unflushed |= log.next().await.transpose().map_err(WalError::into_anyhow)?.is_some();
-        }
+        let (unflushed, _) = unflushed_log(&files.wal).await?;
         let way = if enabled {
             "start the server once to flush, then shut it down".to_string()
         } else {
@@ -128,6 +125,18 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     };
     storage_thread.shutdown();
     result
+}
+
+/// Whether the log at `path` holds a record, and the ends a crash cut off of
+/// logs without one, skipped with a warning: such an end was never confirmed
+/// and is no unflushed write.
+async fn unflushed_log(path: &Path) -> anyhow::Result<(bool, Vec<WarnedEnd>)> {
+    let (mut unflushed, mut skipped) = (false, Vec::new());
+    for mut log in wal::recover_path(path).await.map_err(WalError::into_anyhow)? {
+        unflushed |= log.next().await.transpose().map_err(WalError::into_anyhow)?.is_some();
+        skipped.extend(log.skipped_end().map(wal::warn_skipped_end));
+    }
+    Ok((unflushed, skipped))
 }
 
 async fn run(config: &LuraConfig, sys: &LsmStorageEngine, hub: &StorageHandle, shards: u16) -> anyhow::Result<()> {
@@ -483,7 +492,8 @@ fn is_shard_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        exchange, get, open_kv_engine, request, shard_in, sql_body, test_config, then_shutdown, with_body,
+        append_delete_record, append_torn_frame, damage_log, exchange, get, head_lsn, last_segment, open_kv_engine, request,
+        shard_in, sql_body, test_config, then_shutdown, with_body,
     };
     use super::super::{test_hook, Server};
     use super::*;
@@ -868,6 +878,51 @@ mod tests {
         assert!(format!("{err:#}").contains("injected fault during the copy"), "{err:#}");
         assert!(staging_left(&dirs).is_empty(), "{:?}", staging_left(&dirs));
         let after = serve(config(dir.path(), 1), |addr| async move { observe(addr, &two_domains()).await });
+        assert_eq!(after, before);
+    }
+
+    /// Damage in a log stops the tool before it changes anything; the end a
+    /// crash cut off is no unflushed write, and the change goes through.
+    #[test]
+    fn wal_checksum_migrate_shards_reads_the_logs_by_the_same_rule() {
+        let dir = tempfile::TempDir::new().unwrap();
+        serve(config(dir.path(), 1), |addr| async move { fill(addr, &two_domains()).await });
+        let before = serve(config(dir.path(), 1), |addr| async move { observe(addr, &two_domains()).await });
+        let cfg = config(dir.path(), 1);
+        let log = PathBuf::from(&cfg.storage.wal_path);
+        let read_log = || crate::core::engine_runtime::block_on(unflushed_log(&log));
+        let (segment, head) = (last_segment(&log), head_lsn(&log));
+        let clean = std::fs::read(&segment).unwrap();
+        let dirs = [dir.path().to_path_buf(), PathBuf::from(&cfg.storage.sstable_dir), PathBuf::from(&cfg.json.sstable_dir)];
+
+        for (records, what) in [
+            (1, "is complete but fails its checksum"),
+            (2, "is unreadable, and an intact write starts behind it"),
+        ] {
+            let keys: Vec<usize> = (1..=records).map(|i| append_delete_record(&log, head + i, b"key")).collect();
+            let damaged = damage_log(&log, keys[0]);
+            for (err, remedy) in [
+                (read_log().unwrap_err(), WAL_REMEDY),
+                (migrate_shards(&config(dir.path(), 0), 2).unwrap_err(), MIGRATION_WAL_REMEDY),
+            ] {
+                assert_eq!(crate::server::exit_code(&err), 5, "{err:#}");
+                let found = err.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage: {err:#}"));
+                assert_eq!((&found.path, found.remedy.as_str()), (&segment, remedy));
+                assert!(found.what.contains(what), "{err:#}");
+            }
+            assert!(staging_left(&dirs).is_empty(), "{:?}", staging_left(&dirs));
+            assert_eq!(std::fs::read(&segment).unwrap(), damaged);
+            std::fs::write(&segment, &clean).unwrap();
+        }
+
+        append_torn_frame(&log);
+        let (unflushed, skipped) = read_log().unwrap();
+        let end = wal::SkippedEnd { segment, offset: 16, last_lsn: head, bytes: 10 };
+        assert!(!unflushed);
+        assert_eq!(skipped.iter().map(WarnedEnd::end).collect::<Vec<_>>(), [&end]);
+        assert_eq!(skipped[0].message(), wal::skipped_end_message(&end));
+        migrate_shards(&config(dir.path(), 0), 2).unwrap();
+        let after = serve(config(dir.path(), 0), |addr| async move { observe(addr, &two_domains()).await });
         assert_eq!(after, before);
     }
 

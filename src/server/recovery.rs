@@ -6,7 +6,7 @@
 use super::layout;
 use crate::auth::{PREFIX_PERM, PREFIX_USER};
 use crate::control::slots;
-use crate::core::wal::{WalEntry, WriteAheadLog};
+use crate::core::wal::{WalEntry, WalReader, WriteAheadLog};
 use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine, Recovery};
 use crate::engines::lsm::format_upgrade::prepare_store;
 use crate::storage::vlog::VLog;
@@ -37,12 +37,13 @@ pub(crate) async fn open_sharded(
     for shard in 0..usize::from(shards) {
         instances.push(open_instance(files, shard, Arc::new(wal()), options()).await?);
     }
-    let owner_of = |lsn: u64, entry: &WalEntry| {
+    let owner_of = |log: &WalReader, lsn: u64, entry: &WalEntry| {
         let key = entry.key();
         owner(key, shards).ok_or_else(|| {
             let what = format!("record {lsn} holds the key '{}', which belongs to no domain", key.escape_ascii());
-            // No damage: a power loss can fill the end of a log with zeros.
-            if key.is_empty() || key.ends_with(b"\0") {
+            // No damage without a checksum: a power loss can fill the end of
+            // a log with zeros.
+            if !log.has_checksums() && (key.is_empty() || key.ends_with(b"\0")) {
                 return anyhow::anyhow!(what);
             }
             DamagedData { path: files.wal.clone(), what, remedy: WAL_REMEDY.to_string() }.into()
@@ -224,31 +225,48 @@ mod tests {
         })
     }
 
+    // Also a key that ends as zeros would leave it: the record's checksum
+    // matches.
     #[test]
     fn domainless_key_in_the_log_stops_the_recovery() {
         crate::core::engine_runtime::block_on(async {
-            let dir = tempfile::TempDir::new().unwrap();
-            let files = files(dir.path());
-            let engine = single(&files).await;
-            engine.put(b"hub-probe\xff", b"v").await.unwrap();
-            engine.stop_background_tasks().await;
-            drop(engine);
+            for (key, shown) in [(&b"hub-probe\xff"[..], r"hub-probe\xff"), (b"hub-probe\0", r"hub-probe\x00")] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let files = files(dir.path());
+                let engine = single(&files).await;
+                engine.put(key, b"v").await.unwrap();
+                engine.stop_background_tasks().await;
+                drop(engine);
 
-            let hub = TestHub::start(&[(WalTarget::Kv, &files.wal)]);
-            let err = open_sharded(&files, 2, || hub.wal(WalTarget::Kv), LsmEngineOptions::default)
-                .await
-                .err()
-                .expect("the recovery must fail");
-            let damaged = err.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage: {err:#}"));
-            assert_eq!(damaged.path, files.wal);
-            assert_eq!(damaged.what, r"record 1 holds the key 'hub-probe\xff', which belongs to no domain");
-            assert_eq!(damaged.remedy, WAL_REMEDY);
-            assert_eq!(crate::server::exit_code(&err), 5);
+                let hub = TestHub::start(&[(WalTarget::Kv, &files.wal)]);
+                let err = open_sharded(&files, 2, || hub.wal(WalTarget::Kv), LsmEngineOptions::default)
+                    .await
+                    .err()
+                    .expect("the recovery must fail");
+                let damaged = err.downcast_ref::<DamagedData>().unwrap_or_else(|| panic!("no damage: {err:#}"));
+                assert_eq!(damaged.path, files.wal);
+                assert_eq!(damaged.what, format!("record 1 holds the key '{shown}', which belongs to no domain"));
+                assert_eq!(damaged.remedy, WAL_REMEDY);
+                assert_eq!(crate::server::exit_code(&err), 5);
+            }
         })
     }
 
-    // The end of a log zeroed by a power loss, from every byte of its last
-    // record on: a single delete, a batch or a put.
+    /// The log at `path`, of this version, as an earlier one with `header`
+    /// would have written it.
+    fn as_earlier_version(path: &Path, header: &[u8]) -> Vec<u8> {
+        let records = crate::core::wal::records_of(&std::fs::read(path).unwrap());
+        let records: Vec<(u64, &[u8])> = records.iter().map(|(lsn, record)| (*lsn, &record[..])).collect();
+        [header, &crate::core::wal::unchecked_frames(&records)].concat()
+    }
+
+    /// The header of the previous version's first segment.
+    fn previous_header() -> Vec<u8> {
+        [&crate::core::wal::UNCHECKED_WAL_MAGIC[..], &[0; 8]].concat()
+    }
+
+    // The end of a log of the previous version zeroed by a power loss, from
+    // every byte of its last record on: a single delete, a batch or a put.
     #[test]
     fn domainless_key_of_a_zeroed_end_is_no_damage() {
         crate::core::engine_runtime::block_on(async {
@@ -256,7 +274,7 @@ mod tests {
             let source = files(dir.path());
             let engine = single(&source).await;
             let [a, b] = ["a", "b"].map(|key| data_key("default", key));
-            let log_len = || std::fs::metadata(&source.wal).unwrap().len() as usize;
+            let log_len = || as_earlier_version(&source.wal, &previous_header()).len();
             engine.put(&a, b"1").await.unwrap();
             let mut ends = vec![log_len()];
             engine.delete(&b).await.unwrap();
@@ -267,7 +285,7 @@ mod tests {
             engine.put(&b, b"3").await.unwrap();
             ends.push(log_len());
             engine.stop_background_tasks().await;
-            let log = std::fs::read(&source.wal).unwrap();
+            let log = as_earlier_version(&source.wal, &previous_header());
 
             let mut texts = Vec::new();
             for record in ends.windows(2) {
@@ -522,23 +540,25 @@ mod tests {
         })
     }
 
-    // A log of an earlier version, a single file with records, v2 or v3:
+    // A log left as a single file with records, in any format with LSNs:
     // the start replays it from where it moved, and the truncate after it
     // removes it and leaves segment 1 alone, holding a header that starts at
     // the log's last LSN.
     #[test]
     fn a_start_migrates_a_single_file_log_to_segments() {
         crate::core::engine_runtime::block_on(async {
-            for version in [2u8, 3] {
+            for version in [2u8, 3, 4] {
                 let dir = tempfile::TempDir::new().unwrap();
                 let files = files(dir.path());
                 let domains = [domain_name_for_shard(0, 1, 3)];
                 crash_after_writes(&files, &domains).await;
-                let mut log = std::fs::read(&files.wal).unwrap();
-                if version == 2 {
-                    log.splice(..crate::core::wal::WAL_HEADER_LEN as usize, *b"LURAWAL\x02");
-                }
+                let log = match version {
+                    2 => as_earlier_version(&files.wal, b"LURAWAL\x02"),
+                    3 => as_earlier_version(&files.wal, &previous_header()),
+                    _ => std::fs::read(&files.wal).unwrap(),
+                };
                 std::fs::write(&files.wal, &log).unwrap();
+                assert_eq!(log[7], version);
                 let max_lsn = crate::core::wal::recover_all(&files.wal).await.unwrap().max_lsn;
 
                 let hub = TestHub::start(&[(WalTarget::Kv, &files.wal)]);

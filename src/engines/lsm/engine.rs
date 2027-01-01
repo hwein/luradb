@@ -24,7 +24,7 @@ use crate::engines::StorageEngine;
 use crate::core::coop::YieldEvery;
 use crate::core::events::{stream_epoch, Resume, SeqRing};
 use crate::core::io_engine::IoEngine;
-use crate::core::wal::{WalEntry, WalError, WriteAheadLog};
+use crate::core::wal::{warn_skipped_end, WalEntry, WalError, WalReader, WarnedEnd, WriteAheadLog};
 use crate::storage::vlog::{discover_generations, generation_path, VLog, VLogError};
 use crate::storage::sstable::{SSTableBuilder, SSTableReader};
 use crate::storage::format::{ValuePointer, VersionState};
@@ -623,6 +623,9 @@ pub struct LsmStorageEngine {
     /// The watermark of each rotation during the replay, in order.
     #[cfg(test)]
     pub(crate) replay_watermarks: Mutex<Vec<u64>>,
+    /// What the replay returned, kept by the first instance.
+    #[cfg(test)]
+    pub(crate) replay_skipped: Mutex<Vec<WarnedEnd>>,
 
     #[cfg(test)]
     pub(crate) hooks: TestHooks,
@@ -729,6 +732,8 @@ impl LsmStorageEngine {
             #[cfg(test)]
             replay_watermarks: Mutex::new(Vec::new()),
             #[cfg(test)]
+            replay_skipped: Mutex::new(Vec::new()),
+            #[cfg(test)]
             hooks: TestHooks::default(),
         };
 
@@ -741,7 +746,7 @@ impl LsmStorageEngine {
         engine.hlc.seed(manifest_max_ts);
 
         if recovery == Recovery::Internal {
-            Self::replay_wal(&wal_path, std::slice::from_ref(&engine), |_, _| Ok(0)).await?;
+            Self::replay_wal(&wal_path, std::slice::from_ref(&engine), |_, _, _| Ok(0)).await?;
             engine.wal.truncate().await?;
         }
 
@@ -754,12 +759,15 @@ impl LsmStorageEngine {
     /// earlier format goes in whole, ahead of the segments that replaced
     /// it. On return every instance has flushed what it took, its flushed
     /// LSN is the log's last and the next write continues the log's LSNs;
-    /// the caller truncates the log.
+    /// the caller truncates the log. Returns the end a crash cut off of each
+    /// log read, skipped with a warning; `owner` gets the log an entry is
+    /// from, its LSN and the entry.
     pub(crate) async fn replay_wal(
         path: &Path,
         instances: &[Self],
-        owner: impl Fn(u64, &WalEntry) -> Result<usize>,
-    ) -> Result<()> {
+        owner: impl Fn(&WalReader, u64, &WalEntry) -> Result<usize>,
+    ) -> Result<Vec<WarnedEnd>> {
+        let mut skipped = Vec::new();
         let mut replayed = vec![false; instances.len()];
         // `done` is the LSN of the last record read in full: every instance
         // has applied all of its entries up to it.
@@ -772,7 +780,7 @@ impl LsmStorageEngine {
                 if lsn != current {
                     (done, current) = (current, lsn);
                 }
-                let index = owner(lsn, &entry)?;
+                let index = owner(&log, lsn, &entry)?;
                 let instance = &instances[index];
                 if flushed[index].is_some_and(|flushed| lsn <= flushed) {
                     instance.hlc.seed(entry.timestamp());
@@ -782,8 +790,11 @@ impl LsmStorageEngine {
                 replayed[index] = true;
             }
             max_lsn = max_lsn.max(log.max_lsn());
+            skipped.extend(log.skipped_end().map(warn_skipped_end));
         }
         if let Some(first) = instances.first() {
+            #[cfg(test)]
+            first.replay_skipped.lock().clone_from(&skipped);
             // Before the first append: new records continue the LSNs of the
             // log and of the tables, which a log of an earlier format may
             // not reach.
@@ -798,7 +809,7 @@ impl LsmStorageEngine {
             }
             instance.last_applied_lsn.fetch_max(max_lsn, Ordering::Release);
         }
-        Ok(())
+        Ok(skipped)
     }
 
     /// Applies one replayed entry; a MemTable at the size threshold is
@@ -9496,6 +9507,50 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(&wal_path).unwrap(), crate::core::wal::wal_header(50));
             engine.put(b"next", b"v").await.unwrap();
             assert_eq!(engine.last_applied_lsn(), 51);
+        })
+    }
+
+    // A write a crash cut off is gone, the one before it is there, and the
+    // engine goes on; a damaged value of a confirmed write stops the start.
+    #[test]
+    fn wal_crash_start_an_engine_opens_after_a_torn_last_write() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let wal_path = dir.path().join("wal.log");
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"k1", b"v1").await.unwrap();
+            let kept = engine.last_applied_lsn();
+            engine.put(b"k2", b"v2").await.unwrap();
+            drop(engine); // crash
+            let log = std::fs::read(&wal_path).unwrap();
+            std::fs::write(&wal_path, &log[..log.len() - 3]).unwrap();
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            let skipped = engine.replay_skipped.lock().clone();
+            assert_eq!(skipped.iter().map(|warned| warned.end().last_lsn).collect::<Vec<_>>(), [kept]);
+            assert_eq!(engine.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
+            assert_eq!(engine.get(b"k2").await.unwrap(), None);
+            engine.put(b"k3", b"v3").await.unwrap();
+            drop(engine); // crash
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert!(engine.replay_skipped.lock().is_empty());
+            assert_eq!(engine.get(b"k1").await.unwrap(), Some(b"v1".to_vec()));
+            assert_eq!(engine.get(b"k3").await.unwrap(), Some(b"v3".to_vec()));
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let wal_path = dir.path().join("wal.log");
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"k1", &[b'A'; 16]).await.unwrap();
+            engine.put(b"k2", b"v2").await.unwrap();
+            drop(engine); // crash
+            let mut log = std::fs::read(&wal_path).unwrap();
+            let value = log.windows(16).position(|bytes| bytes == [b'A'; 16]).expect("the value");
+            log[value] = b'B';
+            std::fs::write(&wal_path, log).unwrap();
+            let err = engine_split(dir.path()).await.err().expect("the engine must not open");
+            assert!(err.downcast_ref::<DamagedData>().is_some(), "{err:#}");
+            assert_eq!(crate::server::exit_code(&err), 5);
         })
     }
 

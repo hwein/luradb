@@ -13,7 +13,8 @@
 //! (async backpressure) and await the result over a tokio `oneshot`.
 
 use crate::core::wal::{
-    log_location, missing_segment, segment_path, segments_in, wal_header, MIGRATING_SUFFIX, WAL_HEADER_LEN, WAL_MAGIC,
+    frame_record, log_location, missing_segment, parse_header, segment_path, segments_in, wal_header, Header,
+    MIGRATING_SUFFIX, UNCHECKED_WAL_MAGIC, WAL_HEADER_LEN, WAL_MAGIC,
 };
 #[cfg(test)]
 use crate::storage::test_trace;
@@ -74,9 +75,10 @@ pub enum WalTarget {
 
 /// An I/O request from an engine task to the storage thread.
 pub enum IoRequest {
-    /// Frame `data` with the next LSN of `engine`'s WAL, append it and
-    /// fdatasync before responding with its offset and LSN.
-    WalAppend { engine: WalTarget, data: Vec<u8>, response: oneshot::Sender<Result<(u64, u64)>> },
+    /// Frame `data`, whose CRC-32 is `checksum`, with the next LSN of
+    /// `engine`'s WAL, append it and fdatasync before responding with its
+    /// offset and LSN.
+    WalAppend { engine: WalTarget, data: Vec<u8>, checksum: u32, response: oneshot::Sender<Result<(u64, u64)>> },
     /// Cut the segment `engine`'s WAL appends to back to its header; its
     /// LSNs go on where they were.
     WalTruncate { engine: WalTarget, response: oneshot::Sender<Result<()>> },
@@ -162,12 +164,13 @@ pub struct WalPermit<'a> {
 }
 
 impl WalPermit<'_> {
-    /// Queues `data` and waits until it is durable; returns its offset and LSN.
-    pub async fn send(self, data: Vec<u8>) -> Result<(u64, u64)> {
+    /// Queues `data`, whose CRC-32 is `checksum`, and waits until it is
+    /// durable; returns its offset and LSN.
+    pub async fn send(self, data: Vec<u8>, checksum: u32) -> Result<(u64, u64)> {
         let (response, rx) = oneshot::channel();
         #[cfg(test)]
         let rx = crate::core::write_trace::wal_wait(self.engine, rx);
-        self.permit.send(IoRequest::WalAppend { engine: self.engine, data, response });
+        self.permit.send(IoRequest::WalAppend { engine: self.engine, data, checksum, response });
         rx.await.map_err(|_| anyhow!("storage thread dropped response"))?
     }
 }
@@ -181,7 +184,8 @@ impl StorageHandle {
 
     #[cfg(test)]
     pub async fn wal_append(&self, engine: WalTarget, data: Vec<u8>) -> Result<(u64, u64)> {
-        self.reserve_wal(engine).await?.send(data).await
+        let checksum = crc32fast::hash(&data);
+        self.reserve_wal(engine).await?.send(data, checksum).await
     }
 
     /// Cuts `engine`'s WAL back to the header of the segment appended to:
@@ -352,6 +356,8 @@ struct WalFile {
     offset: u64,
     /// LSN of the last record written; the next append gets the one after it.
     lsn: u64,
+    /// Why the segment in `file` takes no append before the next truncate.
+    refuses_appends: Option<&'static str>,
     /// Bytes a failed append left past `offset`, or the unsafe-end marker,
     /// may still be there; the next append cuts first, and the segment
     /// takes the next append before any rotation.
@@ -370,6 +376,11 @@ struct WalFile {
     /// The write on its way to this file; at most one at a time.
     pending: Option<Pending>,
 }
+
+/// Records in different frames must never share a file.
+const PREVIOUS_FORMAT: &str =
+    "is in the format of the previous version until the start has replayed and cut it back";
+const HALF_CUT_BACK: &str = "has lost its header in a cut back that failed; the next cut back or start writes it anew";
 
 /// Totals the thread logs when it stops; appends per fdatasync is the
 /// average group-commit size.
@@ -396,6 +407,12 @@ struct StorageState {
     unreaped: usize,
     #[cfg(test)]
     faults: Faults,
+    /// Writes answered so far, for the checks of the test build.
+    #[cfg(test)]
+    answered: u64,
+    /// Since when the hub turns without an answer, and `answered` then.
+    #[cfg(test)]
+    stuck_since: Option<(Instant, u64)>,
 }
 
 /// Test-only faults, each reported once by the next operation of its kind
@@ -702,6 +719,10 @@ fn open_state(config: &StorageThreadConfig, wals: &[(WalTarget, PathBuf)]) -> Re
         unreaped: 0,
         #[cfg(test)]
         faults: Faults::default(),
+        #[cfg(test)]
+        answered: 0,
+        #[cfg(test)]
+        stuck_since: None,
     };
     Ok((state, sqpoll_active))
 }
@@ -789,7 +810,7 @@ fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> 
     if let Some(damaged) = missing_segment(&dir, &segments) {
         return Err(damaged.into());
     }
-    let (segment, file, start_lsn) = loop {
+    let (segment, file, Header { start_lsn, checked }) = loop {
         let (segment, last) = segments.last().cloned().expect("a segment");
         let behind = segments.len() > 1;
         // An empty last segment behind another one holds nothing; the one
@@ -822,10 +843,10 @@ fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> 
         if behind && file.metadata()?.len() <= WAL_HEADER_LEN {
             continue;
         }
-        let start_lsn = ensure_header(&file)
+        let header = ensure_header(&file)
             .with_context(|| format!("writing the header of {}", last.display()))?
             .with_context(|| format!("the segment {} has no header of this version", last.display()))?;
-        break (segment, file, start_lsn);
+        break (segment, file, header);
     };
     // An older segment ends where the next one starts.
     let mut closed = Vec::with_capacity(segments.len() - 1);
@@ -849,6 +870,7 @@ fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> 
         offset,
         // The recovery sets the counter past the records of the segment.
         lsn: start_lsn,
+        refuses_appends: (!checked).then_some(PREVIOUS_FORMAT),
         unsafe_end: false,
         failed_sync: None,
         write_failures: WriteFailures::new(io),
@@ -862,9 +884,9 @@ fn open_log(engine: WalTarget, path: &Path, io: &IoFailures) -> Result<WalFile> 
 fn start_lsn_of(path: &Path) -> Result<u64> {
     let mut head = [0; WAL_HEADER_LEN as usize];
     File::open(path)?.read_exact_at(&mut head, 0).with_context(|| format!("reading the header of {}", path.display()))?;
-    let (magic, start) = head.split_at(WAL_MAGIC.len());
-    anyhow::ensure!(magic == WAL_MAGIC, "the segment {} has no header of this version", path.display());
-    Ok(u64::from_be_bytes(start.try_into().expect("8 bytes")))
+    let header = parse_header(&head)
+        .with_context(|| format!("the segment {} has no header of this version", path.display()))?;
+    Ok(header.start_lsn)
 }
 
 /// Removes the segment files in `dir` before `segment`, oldest first, and
@@ -934,6 +956,10 @@ fn event_loop(state: &mut StorageState, rx: &mut Receiver<IoRequest>, shutdown: 
                 Some(request) => stop |= accept(state, request),
                 None => return, // all senders dropped
             }
+            #[cfg(test)]
+            {
+                state.stuck_since = None;
+            }
         }
         // Everything queued meanwhile joins the next submit (group commit).
         while let Ok(request) = rx.try_recv() {
@@ -944,6 +970,8 @@ fn event_loop(state: &mut StorageState, rx: &mut Receiver<IoRequest>, shutdown: 
             return;
         }
         turn(state);
+        #[cfg(test)]
+        abort_without_progress(state);
     }
 }
 
@@ -965,8 +993,68 @@ fn process_batch(state: &mut StorageState, batch: Vec<IoRequest>) -> bool {
     for request in batch {
         stop |= accept(state, request);
     }
-    while turn(state) {}
+    #[cfg(test)]
+    {
+        state.stuck_since = None;
+    }
+    while turn(state) {
+        #[cfg(test)]
+        abort_without_progress(state);
+    }
+    #[cfg(test)]
+    abort_over_a_write_left_behind(state);
     stop
+}
+
+/// Ends the test process over a hub that would hang it or confirm a write
+/// it lost: a test waiting for an answer would wait forever.
+#[cfg(test)]
+fn abort_test(what: &str) -> ! {
+    eprintln!("luradb storage hub (test build): {what}");
+    std::process::abort();
+}
+
+/// How long the hub may turn without an answer in a test: far longer than
+/// any sync takes.
+#[cfg(test)]
+const STUCK_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether the hub, which has answered `answered` writes at `now`, has
+/// answered none for [`STUCK_AFTER`]; `since` keeps when the count last rose.
+#[cfg(test)]
+fn is_stuck(since: &mut Option<(Instant, u64)>, answered: u64, now: Instant) -> bool {
+    match *since {
+        Some((start, before)) if before == answered => now.duration_since(start) >= STUCK_AFTER,
+        _ => {
+            *since = Some((now, answered));
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+fn abort_without_progress(state: &mut StorageState) {
+    if state.faults.held.is_none() && is_stuck(&mut state.stuck_since, state.answered, Instant::now()) {
+        abort_test("no write was answered for 20 s");
+    }
+}
+
+#[cfg(test)]
+fn abort_over_a_write_left_behind(state: &StorageState) {
+    if state.faults.held.is_none() && state.wals.iter().any(|wal| wal.pending.is_some()) {
+        abort_test("a write was left behind");
+    }
+}
+
+/// Counts the answer to `p` and checks that a confirmed write moved the
+/// cursor of its file behind itself.
+#[cfg(test)]
+fn note_answer(state: &mut StorageState, p: &Pending, result: &Result<u64>) {
+    state.answered += 1;
+    let Ok(start) = result else { return };
+    if *start != p.start || state.wals[p.index].offset != p.start + p.write.data.len() as u64 {
+        abort_test("a write was confirmed without moving the cursor");
+    }
 }
 
 /// Queues a request behind the earlier ones for its file, or answers it at
@@ -1045,8 +1133,8 @@ fn start_queued(state: &mut StorageState) {
         let mut appended = false;
         loop {
             match state.wals[index].queued.pop_front() {
-                Some(IoRequest::WalAppend { engine, data, response }) => {
-                    run.push((engine, data, response));
+                Some(IoRequest::WalAppend { engine, data, checksum, response }) => {
+                    run.push((Append { engine, data, checksum }, Some(response)));
                     appended = true;
                 }
                 Some(request) if appended => {
@@ -1109,60 +1197,71 @@ fn start_queued(state: &mut StorageState) {
     }
 }
 
-/// One combined write of a batch to one WAL file.
-#[derive(Debug, PartialEq, Eq)]
-struct FileWrite {
+/// A record to append; `checksum` is the CRC-32 of `data`.
+struct Append {
     engine: WalTarget,
-    /// The records for this file, each framed with its LSN, concatenated in
-    /// channel order.
     data: Vec<u8>,
-    /// Per record: its position in the batch, its offset within `data` and
-    /// its LSN.
-    parts: Vec<(usize, u64, u64)>,
+    checksum: u32,
 }
 
-/// Plans a run of appends: one [`FileWrite`] per engine that has any, in the
+/// The records of a batch for one WAL file, in channel order.
+#[derive(Debug, PartialEq, Eq)]
+struct FilePlan {
+    engine: WalTarget,
+    /// Per record, its position in the batch and its LSN.
+    records: Vec<(usize, u64)>,
+}
+
+/// Plans a run of appends: one [`FilePlan`] per engine that has any, in the
 /// order the engines first appear. Each engine's records get the LSNs after
 /// `last_lsn` of that engine, in channel order.
-fn plan_batch<'a>(
-    appends: impl IntoIterator<Item = (WalTarget, &'a [u8])>,
-    last_lsn: impl Fn(WalTarget) -> u64,
-) -> Vec<FileWrite> {
-    let mut writes: Vec<FileWrite> = Vec::new();
-    for (position, (engine, payload)) in appends.into_iter().enumerate() {
-        let index = match writes.iter().position(|write| write.engine == engine) {
+fn plan_batch(appends: impl IntoIterator<Item = WalTarget>, last_lsn: impl Fn(WalTarget) -> u64) -> Vec<FilePlan> {
+    let mut plans: Vec<FilePlan> = Vec::new();
+    for (position, engine) in appends.into_iter().enumerate() {
+        let index = match plans.iter().position(|plan| plan.engine == engine) {
             Some(index) => index,
             None => {
-                writes.push(FileWrite { engine, data: Vec::new(), parts: Vec::new() });
-                writes.len() - 1
+                plans.push(FilePlan { engine, records: Vec::new() });
+                plans.len() - 1
             }
         };
-        let write = &mut writes[index];
-        let lsn = last_lsn(engine) + write.parts.len() as u64 + 1;
-        write.parts.push((position, write.data.len() as u64, lsn));
-        write.data.extend_from_slice(&lsn.to_be_bytes());
-        write.data.extend_from_slice(payload);
+        let records = &mut plans[index].records;
+        records.push((position, last_lsn(engine) + records.len() as u64 + 1));
     }
-    writes
+    plans
+}
+
+/// One combined write of a batch to one WAL file.
+struct FileWrite {
+    engine: WalTarget,
+    /// The records for this file, each in its frame, in channel order.
+    data: Vec<u8>,
+    /// Per record, the offset of its frame within `data` and its LSN.
+    parts: Vec<(u64, u64)>,
 }
 
 type Responder = oneshot::Sender<Result<(u64, u64)>>;
-type Append = (WalTarget, Vec<u8>, Responder);
 
-/// Plans a run of appends, one [`FileWrite`] per WAL file, and puts each on
-/// its way to its file; a file whose end is not safe for an append answers
-/// its requests with the failure at once.
-fn start_writes(state: &mut StorageState, run: Vec<Append>) {
+/// Plans a run of appends, one write per WAL file, and puts each on its way
+/// to its file; a file that takes no append answers its requests with the
+/// failure at once. A record's frame holds where its write starts, which is
+/// known only once the file is ready: it may go on in the next segment.
+fn start_writes(state: &mut StorageState, run: Vec<(Append, Option<Responder>)>) {
     #[cfg(test)]
     let picked = crate::core::write_trace::now();
+    let (appends, mut responses): (Vec<Append>, Vec<Option<Responder>>) = run.into_iter().unzip();
     let last_lsn = |engine: WalTarget| state.wal_index(engine).map_or(0, |index| state.wals[index].lsn);
-    let writes = plan_batch(run.iter().map(|(engine, data, _)| (*engine, data.as_slice())), last_lsn);
-    let mut responses: Vec<_> = run.into_iter().map(|(_, _, response)| Some(response)).collect();
-    for write in writes {
-        let responses = write.parts.iter().map(|part| responses[part.0].take()).collect();
-        match ready_to_append(state, write.engine) {
+    for FilePlan { engine, records } in plan_batch(appends.iter().map(|append| append.engine), last_lsn) {
+        let responses = records.iter().map(|(position, _)| responses[*position].take()).collect();
+        match ready_to_append(state, engine) {
             Ok(index) => {
                 let start = state.wals[index].offset;
+                let mut write = FileWrite { engine, data: Vec::new(), parts: Vec::with_capacity(records.len()) };
+                for (position, lsn) in records {
+                    let Append { data, checksum, .. } = &appends[position];
+                    write.parts.push((write.data.len() as u64, lsn));
+                    frame_record(&mut write.data, lsn, start, *checksum, data);
+                }
                 state.wals[index].pending = Some(Pending {
                     write,
                     responses,
@@ -1178,7 +1277,7 @@ fn start_writes(state: &mut StorageState, run: Vec<Append>) {
                     stamps: Default::default(),
                 });
             }
-            Err(e) => answer(&write, responses, Err(e)),
+            Err(e) => fail(responses, &e),
         }
     }
 }
@@ -1186,13 +1285,20 @@ fn start_writes(state: &mut StorageState, run: Vec<Append>) {
 /// Answers each request of `write` with the offset and the LSN of its
 /// record, given the offset the write starts at, or with the failure.
 fn answer(write: &FileWrite, responses: Vec<Option<Responder>>, result: Result<u64>) {
-    let result = result.map_err(|e| e.to_string());
-    for (&(_, offset, lsn), response) in write.parts.iter().zip(responses) {
+    let start = match result {
+        Ok(start) => start,
+        Err(e) => return fail(responses, &e),
+    };
+    for (&(offset, lsn), response) in write.parts.iter().zip(responses) {
         let Some(response) = response else { continue };
-        let _ = response.send(match &result {
-            Ok(start) => Ok((start + offset, lsn)),
-            Err(msg) => Err(anyhow!("WAL append failed: {msg}")),
-        });
+        let _ = response.send(Ok((start + offset, lsn)));
+    }
+}
+
+/// Answers the append requests behind `responses` with `e`.
+fn fail(responses: Vec<Option<Responder>>, e: &anyhow::Error) {
+    for response in responses.into_iter().flatten() {
+        let _ = response.send(Err(anyhow!("WAL append failed: {e}")));
     }
 }
 
@@ -1321,8 +1427,10 @@ fn take_reaped(state: &mut StorageState) {
             }
             Some(result) => {
                 #[cfg(test)]
+                note_answer(state, &p, &result);
+                #[cfg(test)]
                 if result.is_ok() {
-                    crate::core::write_trace::hub_answered(p.picked, p.write.engine, p.write.parts.iter().map(|part| part.2));
+                    crate::core::write_trace::hub_answered(p.picked, p.write.engine, p.write.parts.iter().map(|part| part.1));
                 }
                 answer(&p.write, p.responses, result);
             }
@@ -1335,9 +1443,13 @@ fn take_reaped(state: &mut StorageState) {
 /// first, never with an unsafe end; a failed rotation leaves the appends in
 /// the current segment. After a failed sync whose append's end was not safe
 /// yet, the cut that makes it safe stops the server, as does the cut whose
-/// failure ends the attempts to secure it.
+/// failure ends the attempts to secure it. A segment that waits for a
+/// truncate takes none.
 fn ready_to_append(state: &mut StorageState, engine: WalTarget) -> Result<usize> {
     let index = state.wal_index(engine)?;
+    if let Some(why) = state.wals[index].refuses_appends {
+        return Err(anyhow!("the {engine:?} write-ahead log {why}"));
+    }
     if state.wals[index].unsafe_end {
         let cut = state.cut_to_cursor(index);
         if let Err(failed) = &cut {
@@ -1363,7 +1475,9 @@ fn ready_to_append(state: &mut StorageState, engine: WalTarget) -> Result<usize>
 /// Goes on in the next segment of WAL `index`: opens the file the checkpoint
 /// prepared, or creates it where none is, writes the header that starts
 /// after the last LSN, which the first append's fdatasync makes durable, and
-/// puts the file in place of the current one. A failure changes nothing.
+/// puts the file in place of the current one. After a crash before that
+/// sync the prepared header may still say 0; recovery then skips the
+/// segment. A failure changes nothing.
 fn rotate(state: &mut StorageState, index: usize) -> std::io::Result<()> {
     let started = Instant::now();
     let wal = &state.wals[index];
@@ -1388,6 +1502,7 @@ fn rotate(state: &mut StorageState, index: usize) -> std::io::Result<()> {
     let wal = &mut state.wals[index];
     wal.closed.push(SegmentInfo { segment: wal.segment, bytes: wal.offset, last_lsn: wal.lsn });
     (wal.segment, wal.offset, wal.opened_at) = (next, WAL_HEADER_LEN, Instant::now());
+    wal.refuses_appends = None;
     wal.marker = unsafe_end_marker(&path);
     tracing::debug!("Moved the {engine:?} write-ahead log to segment {next} in {:?}.", started.elapsed());
     Ok(())
@@ -1514,13 +1629,16 @@ fn log_failed_cut(engine: WalTarget, cursor: u64, error: &std::io::Error) {
     );
 }
 
-/// Cuts the segment appends go to back to a header that starts after its
-/// last LSN. A failed sync stops the server: everything the segment held is
-/// in SSTables, and the next start finds either.
+/// Cuts the segment appends go to back to a header of this version that
+/// starts after its last LSN. The records go before the header is written: a
+/// crash never leaves the new header before records of the previous format.
+/// It leaves the old segment or one [`ensure_header`] completes; everything
+/// the segment held is in SSTables. A failed sync stops the server.
 fn do_wal_truncate(state: &mut StorageState, engine: WalTarget) -> Result<()> {
     let index = state.wal_index(engine)?;
     let wal = &mut state.wals[index];
-    if let Err(e) = wal.file.write_all_at(&wal_header(wal.lsn), 0).and_then(|()| wal.file.set_len(WAL_HEADER_LEN)) {
+    wal.refuses_appends = Some(HALF_CUT_BACK);
+    if let Err(e) = write_header(&wal.file, wal.lsn) {
         let segment = segment_path(&wal.dir, wal.segment);
         if wal.write_failures.stops_for(&segment, &e) {
             return Err(crate::storage::fatal_write_error(&segment, &e));
@@ -1528,7 +1646,7 @@ fn do_wal_truncate(state: &mut StorageState, engine: WalTarget) -> Result<()> {
         return Err(e.into());
     }
     wal.write_failures.succeeded();
-    wal.offset = WAL_HEADER_LEN;
+    (wal.offset, wal.refuses_appends) = (WAL_HEADER_LEN, None);
     if let Err(e) = wal.file.sync_all() {
         return Err(crate::storage::fatal_sync_error(&segment_path(&wal.dir, wal.segment), &e));
     }
@@ -1544,32 +1662,35 @@ fn do_wal_truncate(state: &mut StorageState, engine: WalTarget) -> Result<()> {
     Ok(())
 }
 
-/// Starts an empty log with the header and completes a torn one; returns
-/// the start LSN of the header — `None` for a log of an earlier format,
-/// which stays as it is.
-pub(crate) fn ensure_header(file: &File) -> std::io::Result<Option<u64>> {
-    let len = file.metadata()?.len().min(WAL_HEADER_LEN) as usize;
+/// Starts an empty log with the header of this version and completes one a
+/// crash left: a part of a header of this version or of the previous one, or
+/// zeros in its place. Returns the header of the log, `None` for a log of
+/// any other format, which stays as it is.
+pub(crate) fn ensure_header(file: &File) -> std::io::Result<Option<Header>> {
+    let file_len = file.metadata()?.len();
     let mut head = [0; WAL_HEADER_LEN as usize];
+    let len = file_len.min(WAL_HEADER_LEN) as usize;
     file.read_exact_at(&mut head[..len], 0)?;
-    let (magic, start) = head.split_at(WAL_MAGIC.len());
-    if len == head.len() {
-        return Ok((magic == WAL_MAGIC).then(|| u64::from_be_bytes(start.try_into().expect("8 bytes"))));
+    let magic = &head[..len.min(WAL_MAGIC.len())];
+    let torn = len < head.len() && [WAL_MAGIC, UNCHECKED_WAL_MAGIC].iter().any(|whole| whole.starts_with(magic));
+    let zeros = file_len <= WAL_HEADER_LEN && head == [0; WAL_HEADER_LEN as usize];
+    if !torn && !zeros {
+        return Ok(parse_header(&head));
     }
-    // A part of the header is a torn one; a header goes only into a file
-    // without records, so writing it again loses nothing.
-    let magic_len = len.min(WAL_MAGIC.len());
-    if magic[..magic_len] != WAL_MAGIC[..magic_len] {
-        return Ok(None);
-    }
+    // A header goes only into a file without records, so writing it again
+    // loses nothing.
     write_header(file, 0)?;
     file.sync_all()?;
-    Ok(Some(0))
+    Ok(Some(Header { start_lsn: 0, checked: true }))
 }
 
 /// Replaces the content of `file` with a header that starts after
-/// `start_lsn`; the caller syncs it.
+/// `start_lsn`; the caller syncs it. The content goes first, so a crash
+/// leaves no old record behind the new header.
 fn write_header(file: &File, start_lsn: u64) -> std::io::Result<()> {
     file.set_len(0)?;
+    #[cfg(test)]
+    crate::storage::test_fault::check(&std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?)?;
     file.write_all_at(&wal_header(start_lsn), 0)
 }
 
@@ -1806,7 +1927,7 @@ impl Drop for TestHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::wal::{self, WalEntry, WriteAheadLog};
+    use crate::core::wal::{self, one_write, unchecked_frames, writes_from, WalEntry, WriteAheadLog, RECORD_FRAME_LEN};
     use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine};
     use crate::engines::StorageEngine;
     use crate::storage::file_manager::FileManager;
@@ -1887,9 +2008,10 @@ mod tests {
             .collect()
     }
 
-    /// `records` framed with their LSNs and concatenated.
+    /// `records` as they follow the header of a segment, each a write of its
+    /// own.
     fn framed(records: &[(u64, &[u8])]) -> Vec<u8> {
-        records.iter().flat_map(|(lsn, payload)| lsn.to_be_bytes().into_iter().chain(payload.iter().copied())).collect()
+        writes_from(WAL_HEADER_LEN, records)
     }
 
     // A run of appends for three targets plans one write per target, each
@@ -1897,13 +2019,7 @@ mod tests {
     // LSN; a target without appends gets none.
     #[test]
     fn test_plan_batch_writes_each_target_once_in_channel_order() {
-        let appends: [(WalTarget, &[u8]); 5] = [
-            (WalTarget::Kv, b"k1"),
-            (WalTarget::Json, b"j1"),
-            (WalTarget::Kv, b"k22"),
-            (WalTarget::Sys, b"s1"),
-            (WalTarget::Json, b"j2"),
-        ];
+        let appends = [WalTarget::Kv, WalTarget::Json, WalTarget::Kv, WalTarget::Sys, WalTarget::Json];
         let last_lsn = |engine| match engine {
             WalTarget::Json => 7,
             WalTarget::Sys => 41,
@@ -1912,17 +2028,9 @@ mod tests {
         assert_eq!(
             plan_batch(appends, last_lsn),
             vec![
-                FileWrite {
-                    engine: WalTarget::Kv,
-                    data: framed(&[(1, b"k1"), (2, b"k22")]),
-                    parts: vec![(0, 0, 1), (2, 10, 2)],
-                },
-                FileWrite {
-                    engine: WalTarget::Json,
-                    data: framed(&[(8, b"j1"), (9, b"j2")]),
-                    parts: vec![(1, 0, 8), (4, 10, 9)],
-                },
-                FileWrite { engine: WalTarget::Sys, data: framed(&[(42, b"s1")]), parts: vec![(3, 0, 42)] },
+                FilePlan { engine: WalTarget::Kv, records: vec![(0, 1), (2, 2)] },
+                FilePlan { engine: WalTarget::Json, records: vec![(1, 8), (4, 9)] },
+                FilePlan { engine: WalTarget::Sys, records: vec![(3, 42)] },
             ]
         );
     }
@@ -1937,7 +2045,7 @@ mod tests {
     }
 
     // 2. wal_append -- a new log starts with the header, each record lands
-    // framed with its LSN, offsets correct.
+    // in its frame, offsets correct.
     #[test]
     fn test_wal_append_offsets_and_bytes() {
         crate::core::engine_runtime::block_on(async {
@@ -1946,7 +2054,7 @@ mod tests {
             let o1 = handle.wal_append(WalTarget::Kv, b"hello".to_vec()).await.unwrap();
             let o2 = handle.wal_append(WalTarget::Kv, b"world!".to_vec()).await.unwrap();
             assert_eq!(o1, (16, 1));
-            assert_eq!(o2, (29, 2));
+            assert_eq!(o2, (46, 2));
             st.shutdown();
             let log = [&wal_header(0)[..], &framed(&[(1, b"hello"), (2, b"world!")])].concat();
             assert_eq!(std::fs::read(segment_1(&dir.path().join("wal"))).unwrap(), log);
@@ -1972,10 +2080,10 @@ mod tests {
                         appended.push((target, handle.wal_append(target, record).await.unwrap()));
                     }
                 }
-                // Second offset = header + LSN frame + the first record (13 bytes + the key).
+                // Second offset = header + frame + the first record (13 bytes + the key).
                 let expected = [
                     (WalTarget::Kv, (16, 1)), (WalTarget::Json, (16, 1)), (WalTarget::Rel, (16, 1)), (WalTarget::Sys, (16, 1)),
-                    (WalTarget::Kv, (41, 2)), (WalTarget::Json, (43, 2)), (WalTarget::Rel, (42, 2)), (WalTarget::Sys, (42, 2)),
+                    (WalTarget::Kv, (58, 2)), (WalTarget::Json, (60, 2)), (WalTarget::Rel, (59, 2)), (WalTarget::Sys, (59, 2)),
                 ];
                 assert_eq!(appended, expected);
 
@@ -2059,15 +2167,22 @@ mod tests {
         })
     }
 
+    /// A segment of the previous version with `records` behind a header that
+    /// starts after `start_lsn`.
+    fn previous_segment(start_lsn: u64, records: &[(u64, &[u8])]) -> Vec<u8> {
+        [&UNCHECKED_WAL_MAGIC[..], &start_lsn.to_be_bytes(), &unchecked_frames(records)].concat()
+    }
+
     // A log of an earlier version, a single file, moves aside to
     // `.migrating` with its bytes, where recovery reads it; a directory with
-    // an empty segment 1 takes its place and takes the appends. Of v1, v2 and
-    // v3 logs alike.
+    // an empty segment 1 takes its place and takes the appends. Of logs of
+    // every format alike.
     #[test]
     fn test_a_single_file_log_moves_aside_for_a_segment_directory() {
-        let previous = [&b"LURAWAL\x02"[..], &framed(&[(1, &delete_record(1, b"previous"))])].concat();
+        let second = [&b"LURAWAL\x02"[..], &unchecked_frames(&[(1, &delete_record(1, b"second"))])].concat();
+        let third = previous_segment(4, &[(5, &delete_record(1, b"third"))]);
         let current = [&wal_header(4)[..], &framed(&[(5, &delete_record(1, b"current"))])].concat();
-        for earlier in [delete_record(1, b"earlier"), previous, current] {
+        for earlier in [delete_record(1, b"first"), second, third, current] {
             let dir = tempfile::TempDir::new().unwrap();
             let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
             std::fs::write(&wals[0].1, &earlier).unwrap();
@@ -2192,28 +2307,35 @@ mod tests {
         assert_eq!(append_all(&mut state, WalTarget::Kv, &[b"second"]), [(WAL_HEADER_LEN, 52)]);
     }
 
-    // A segment without this version's header stops the start and is named.
+    // A segment without a header this version reads stops the start, is named
+    // and stays as it is, also one with zeros in place of its header before
+    // a record.
     #[test]
     fn test_start_refuses_a_segment_of_an_earlier_format() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
-        write_segment(&wals[0].1, &[&b"LURAWAL\x02"[..], &framed(&[(1, b"x")])].concat());
-        let Err(err) = open_state(&cfg(false, 64), &wals) else { panic!("the start must fail") };
-        assert!(format!("{err:#}").contains("00000001.wal has no header of this version"), "{err:#}");
+        let second = [&b"LURAWAL\x02"[..], &unchecked_frames(&[(1, b"x")])].concat();
+        for segment in [second, b"LURAWAL\x02".to_vec(), vec![0; 17]] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
+            write_segment(&wals[0].1, &segment);
+            let Err(err) = open_state(&cfg(false, 64), &wals) else { panic!("the start must fail") };
+            assert!(format!("{err:#}").contains("00000001.wal has no header of this version"), "{err:#}");
+            assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), segment);
+        }
     }
 
     /// The receivers of append requests, each for the offset and the LSN.
     type Appended = Vec<oneshot::Receiver<Result<(u64, u64)>>>;
 
+    /// A request to append `data` to `engine`'s WAL, with its receiver.
+    fn append_request(engine: WalTarget, data: Vec<u8>) -> (IoRequest, oneshot::Receiver<Result<(u64, u64)>>) {
+        let (response, rx) = oneshot::channel();
+        let checksum = crc32fast::hash(&data);
+        (IoRequest::WalAppend { engine, data, checksum, response }, rx)
+    }
+
     /// One-byte append requests for `targets`, in order, with their receivers.
     fn appends(targets: &[WalTarget]) -> (Vec<IoRequest>, Appended) {
-        targets
-            .iter()
-            .map(|engine| {
-                let (response, rx) = oneshot::channel();
-                (IoRequest::WalAppend { engine: *engine, data: vec![b'x'], response }, rx)
-            })
-            .unzip()
+        targets.iter().map(|engine| append_request(*engine, vec![b'x'])).unzip()
     }
 
     // Group commit across engines: one batch syncs each file it writes to
@@ -2232,23 +2354,17 @@ mod tests {
         process_batch(&mut state, batch);
         assert_eq!(state.stats, HubStats { appends: 26, batches: 2, fdatasyncs: 4, created_segments: 0 });
 
-        // Each one-byte payload takes 9 bytes behind the 16-byte header; the
+        // Each one-byte payload takes 26 bytes behind the 16-byte header; the
         // LSNs count per file across both batches.
         receivers.extend(more);
         let appended: Vec<(u64, u64)> = receivers.iter_mut().map(|rx| rx.try_recv().unwrap().unwrap()).collect();
-        assert_eq!(&appended[..6], [(16, 1), (16, 1), (25, 2), (16, 1), (25, 2), (34, 3)]);
-        assert_eq!(appended[6..], (3..23).map(|i| (16 + 9 * i, i + 1)).collect::<Vec<_>>());
+        assert_eq!(&appended[..6], [(16, 1), (16, 1), (42, 2), (16, 1), (42, 2), (68, 3)]);
+        assert_eq!(appended[6..], (3..23).map(|i| (16 + 26 * i, i + 1)).collect::<Vec<_>>());
     }
 
     /// Append requests of `records` to `engine`'s WAL, in order, with their receivers.
     fn record_appends(engine: WalTarget, records: Vec<Vec<u8>>) -> (Vec<IoRequest>, Appended) {
-        records
-            .into_iter()
-            .map(|data| {
-                let (response, rx) = oneshot::channel();
-                (IoRequest::WalAppend { engine, data, response }, rx)
-            })
-            .unzip()
+        records.into_iter().map(|data| append_request(engine, data)).unzip()
     }
 
     // A write that fails on one file cuts that file back to its cursor and
@@ -2274,25 +2390,21 @@ mod tests {
         let (batch, mut receivers) = appends(&[Kv, Json, Kv]);
         process_batch(&mut state, batch);
 
-        assert_eq!(std::fs::metadata(segment_1(&wals[0].1)).unwrap().len(), 34);
-        assert_eq!(state.wals[0].offset, 34);
+        assert_eq!(std::fs::metadata(segment_1(&wals[0].1)).unwrap().len(), 68);
+        assert_eq!(state.wals[0].offset, 68);
         assert_eq!(state.wals[0].lsn, 2);
         for i in [0, 2] {
             let err = receivers[i].try_recv().unwrap().unwrap_err();
             assert!(err.to_string().starts_with("WAL append failed"), "{err}");
         }
-        assert_eq!(receivers[1].try_recv().unwrap().unwrap(), (25, 2));
+        assert_eq!(receivers[1].try_recv().unwrap().unwrap(), (42, 2));
     }
 
     /// Two records for each of the four files, file after file, with their receivers.
     fn two_records_per_file() -> (Vec<IoRequest>, Appended) {
         (1..=2u64)
             .flat_map(|round| ALL_TARGETS.map(|target| (target, format!("{target:?}-{round}"), round)))
-            .map(|(engine, key, round)| {
-                let data = delete_record(round, key.as_bytes());
-                let (response, rx) = oneshot::channel();
-                (IoRequest::WalAppend { engine, data, response }, rx)
-            })
+            .map(|(engine, key, round)| append_request(engine, delete_record(round, key.as_bytes())))
             .unzip()
     }
 
@@ -2313,8 +2425,8 @@ mod tests {
                 process_batch(&mut state, batch);
                 assert_eq!(state.stats, HubStats { appends: 8, batches: 1, fdatasyncs: 4, created_segments: 0 });
                 let appended: Vec<(u64, u64)> = receivers.iter_mut().map(|rx| rx.try_recv().unwrap().unwrap()).collect();
-                // Second offset = header + LSN frame + the first record (13 bytes + the key).
-                assert_eq!(appended, [(16, 1), (16, 1), (16, 1), (16, 1), (41, 2), (43, 2), (42, 2), (42, 2)]);
+                // Second offset = header + frame + the first record (13 bytes + the key).
+                assert_eq!(appended, [(16, 1), (16, 1), (16, 1), (16, 1), (58, 2), (60, 2), (59, 2), (59, 2)]);
 
                 for (target, path) in &wals {
                     assert_eq!(recovered_keys(path).await, [format!("{target:?}-1"), format!("{target:?}-2")]);
@@ -2337,9 +2449,9 @@ mod tests {
             let (batch, mut appended) = record_appends(WalTarget::Kv, records);
             process_batch(&mut state, batch);
             assert_eq!(state.stats, HubStats { appends: 2, batches: 1, fdatasyncs: 1, created_segments: 0 });
-            // The first record takes the LSN frame and 18 bytes.
+            // The first record takes its frame and 18 bytes.
             assert_eq!(appended[0].try_recv().unwrap().unwrap(), (16, 1));
-            assert_eq!(appended[1].try_recv().unwrap().unwrap(), (42, 2));
+            assert_eq!(appended[1].try_recv().unwrap().unwrap(), (59, 2));
             assert_eq!(recovered_keys(&wals[0].1).await, ["first", "second"]);
         })
     }
@@ -2429,8 +2541,8 @@ mod tests {
             answer_in_time(json.into_iter().next().unwrap())
         });
         let kv_waited = matches!(kv[0].try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        // The prefill and the key-value record with its LSN frame.
-        reader.read_exact(&mut vec![0; filled + 9]).unwrap();
+        // The prefill and the key-value record in its frame.
+        reader.read_exact(&mut vec![0; filled + 26]).unwrap();
         let kv_answered = answer_in_time(kv.remove(0)).is_some();
         tx.try_send(IoRequest::Shutdown).unwrap();
         hub.join().unwrap();
@@ -2457,7 +2569,7 @@ mod tests {
 
         assert!(must_abort(&state, true));
         assert!(!must_abort(&state, false));
-        reader.read_exact(&mut vec![0; filled + 9]).unwrap();
+        reader.read_exact(&mut vec![0; filled + 26]).unwrap();
         while turn(&mut state) {}
         assert!(!must_abort(&state, true));
     }
@@ -2479,13 +2591,13 @@ mod tests {
             process_batch(&mut state, batch);
             assert!(first[0].try_recv().is_err());
             assert!(second[0].try_recv().is_err());
-            // The header and the first record with its LSN frame.
-            assert_eq!(std::fs::metadata(segment_1(&wals[0].1)).unwrap().len(), 42);
+            // The header and the first record in its frame.
+            assert_eq!(std::fs::metadata(segment_1(&wals[0].1)).unwrap().len(), 59);
 
             state.faults.held = None;
             process_batch(&mut state, Vec::new());
             assert_eq!(first[0].try_recv().unwrap().unwrap(), (16, 1));
-            assert_eq!(second[0].try_recv().unwrap().unwrap(), (42, 2));
+            assert_eq!(second[0].try_recv().unwrap().unwrap(), (59, 2));
             assert_eq!(state.stats, HubStats { appends: 2, batches: 2, fdatasyncs: 2, created_segments: 0 });
             assert_eq!(recovered_keys(&wals[0].1).await, ["first", "second"]);
         })
@@ -2554,7 +2666,7 @@ mod tests {
         let (request, mut truncated) = truncate(Kv);
         process_batch(&mut state, vec![request]);
         assert!(truncated.try_recv().is_err());
-        assert_eq!(std::fs::metadata(segment_1(&wals[0].1)).unwrap().len(), 25);
+        assert_eq!(std::fs::metadata(segment_1(&wals[0].1)).unwrap().len(), 42);
 
         state.faults.held = None;
         process_batch(&mut state, Vec::new());
@@ -2581,7 +2693,7 @@ mod tests {
             process_batch(&mut state, batch);
             assert_eq!(state.stats.fdatasyncs, 3);
             let mut results = receivers.iter_mut().map(|rx| rx.try_recv().unwrap());
-            for expected in [Some((16, 1)), None, Some((16, 1)), Some((16, 1)), Some((41, 2)), None, Some((42, 2)), Some((42, 2))] {
+            for expected in [Some((16, 1)), None, Some((16, 1)), Some((16, 1)), Some((58, 2)), None, Some((59, 2)), Some((59, 2))] {
                 match (results.next().unwrap(), expected) {
                     (Ok(appended), Some(expected)) => assert_eq!(appended, expected),
                     (Err(err), None) => assert!(err.to_string().starts_with("WAL append failed"), "{err}"),
@@ -2922,7 +3034,7 @@ mod tests {
 
         let syncs = state.faults.unmark_syncs.len();
         let record = delete_record(4, b"kept-two");
-        let end = start + 8 + record.len() as u64;
+        let end = start + (RECORD_FRAME_LEN + record.len()) as u64;
         let (batch, mut kept) = record_appends(WalTarget::Kv, vec![record]);
         process_batch(&mut state, batch);
         assert_eq!(kept[0].try_recv().unwrap().unwrap().0, start);
@@ -3027,7 +3139,8 @@ mod tests {
         assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), kept);
         assert_eq!(append_all(&mut state, WalTarget::Kv, &[b"next"])[0].0, kept.len() as u64);
         assert_eq!(state.wals[0].segment, 1);
-        assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), [&kept[..], &framed(&[(1, b"next")])].concat());
+        let next = writes_from(kept.len() as u64, &[(1, b"next")]);
+        assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), [kept, next].concat());
     }
 
     // A gap in the segments stops the start before it removes the empty
@@ -3071,7 +3184,7 @@ mod tests {
         marked.try_recv().unwrap().unwrap()
     }
 
-    /// A log with `records`, each framed with its LSN, behind a header that
+    /// A log with `records`, each a write of its own, behind a header that
     /// starts right before the first of them.
     fn log_of(records: &[(u64, &[u8])]) -> Vec<u8> {
         let start = records.first().map_or(0, |(lsn, _)| lsn - 1);
@@ -3117,17 +3230,17 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
-            let mut state = small_segments(&wals, 64);
+            let mut state = small_segments(&wals, 98);
             let records: Vec<Vec<u8>> = ["one", "two", "three", "four"].map(|key| delete_record(1, key.as_bytes())).into();
             for record in &records {
                 append_all(&mut state, WalTarget::Kv, &[record]);
             }
 
-            // One: 16 + 8 + 16 = 40 bytes; two: 40 + 24 = 64 reaches the size.
+            // One: 16 + 25 + 16 = 57 bytes; two: 57 + 41 = 98 reaches the size.
             assert_eq!(names_in(&wals[0].1), ["00000001.wal", "00000002.wal"]);
             assert_eq!(std::fs::read(segment_path(&wals[0].1, 2)).unwrap()[..16], wal_header(2));
-            assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(1, 64, 2), (2, 67, 4)]);
-            assert_eq!(mark_of(&mut state, WalTarget::Kv), WalMark { offset: 67, lsn: 4 });
+            assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(1, 98, 2), (2, 101, 4)]);
+            assert_eq!(mark_of(&mut state, WalTarget::Kv), WalMark { offset: 101, lsn: 4 });
             assert_eq!(recovered_keys(&wals[0].1).await, ["one", "two", "three", "four"]);
             assert_eq!(wal::recover_all(&wals[0].1).await.unwrap().max_lsn, 4);
         })
@@ -3140,9 +3253,9 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let dir = tempfile::TempDir::new().unwrap();
             let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
-            let mut state = small_segments(&wals, 64);
+            let mut state = small_segments(&wals, 81);
             let large = delete_record(1, &[b'k'; 200]);
-            // 16 + 8 + 40 bytes: the segment is full.
+            // 16 + 25 + 40 bytes: the segment is full.
             append_all(&mut state, WalTarget::Kv, &[&delete_record(1, &[b'f'; 27])]);
             assert_eq!(append_all(&mut state, WalTarget::Kv, &[&large]), [(WAL_HEADER_LEN, 2)]);
             append_all(&mut state, WalTarget::Kv, &[&delete_record(1, b"after")]);
@@ -3278,7 +3391,7 @@ mod tests {
         };
         assert!(drop_before(&mut state, 4).is_err());
         drop_before(&mut state, 3).unwrap();
-        assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(3, 27, 3)]);
+        assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(3, 44, 3)]);
     }
 
     // A truncate removes the segments before the one appended to — on the
@@ -3321,8 +3434,116 @@ mod tests {
         drop(state);
 
         let mut state = small_segments(&wals, 16);
-        assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(1, 27, 1), (2, 27, 2), (3, 27, 2)]);
+        assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(1, 44, 1), (2, 44, 2), (3, 44, 2)]);
         assert_eq!(state.wals[0].segment, 3);
+    }
+
+    // Each record's frame holds where its write starts, in the segment the
+    // write lands in.
+    #[test]
+    fn wal_frame_the_hub_frames_each_write_at_its_offset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
+        let (mut state, _) = open_state(&cfg(false, 64), &wals).unwrap();
+        assert_eq!(append_all(&mut state, WalTarget::Kv, &[b"one", b"second"]), [(16, 1), (16 + 25 + 3, 2)]);
+        assert_eq!(append_all(&mut state, WalTarget::Kv, &[b"next"]), [(75, 3)]);
+        let log = [&wal_header(0)[..], &one_write(16, &[(1, b"one"), (2, b"second")]), &one_write(75, &[(3, b"next")])];
+        assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), log.concat());
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
+        let mut state = small_segments(&wals, 64);
+        let filler = [b'f'; 40];
+        append_all(&mut state, WalTarget::Kv, &[&filler]);
+        assert_eq!(append_all(&mut state, WalTarget::Kv, &[b"rotated"]), [(16, 2)]);
+        let segment = [&wal_header(1)[..], &one_write(16, &[(2, b"rotated")])].concat();
+        assert_eq!(std::fs::read(segment_path(&wals[0].1, 2)).unwrap(), segment);
+    }
+
+    /// Appends `data` to the key-value WAL in a batch of its own.
+    fn append_one(state: &mut StorageState, data: &[u8]) -> Result<(u64, u64)> {
+        let (request, mut appended) = append_request(WalTarget::Kv, data.to_vec());
+        process_batch(state, vec![request]);
+        appended.try_recv().unwrap()
+    }
+
+    #[test]
+    fn wal_frame_nothing_appends_to_a_segment_of_the_previous_version() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
+        let previous = previous_segment(0, &[(1, &delete_record(1, b"k"))]);
+        write_segment(&wals[0].1, &previous);
+        let (mut state, _) = open_state(&cfg(false, 64), &wals).unwrap();
+        let err = append_one(&mut state, b"refused").unwrap_err();
+        let text = "the Kv write-ahead log is in the format of the previous version until the start has replayed and cut it back";
+        assert!(err.to_string().contains(text), "{err}");
+        assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), previous);
+
+        do_wal_truncate(&mut state, WalTarget::Kv).unwrap();
+        assert_eq!(std::fs::read(segment_1(&wals[0].1)).unwrap(), wal_header(0));
+        assert_eq!(append_one(&mut state, b"taken").unwrap(), (16, 1));
+
+        // The next segment is one of this version.
+        write_segment(&wals[0].1, &previous);
+        let (mut state, _) = open_state(&cfg(false, 64), &wals).unwrap();
+        rotate_request(&mut state, WalTarget::Kv).unwrap();
+        assert!(append_one(&mut state, b"taken").is_ok());
+
+        crate::core::engine_runtime::block_on(async {
+            let path = dir.path().join("single");
+            std::fs::write(&path, &previous).unwrap();
+            let wal = WriteAheadLog::new(&path).await.unwrap();
+            assert!(wal.append(b"refused").await.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), previous);
+            wal.truncate().await.unwrap();
+            assert_eq!(wal.append(b"taken").await.unwrap(), (16, 1));
+        })
+    }
+
+    #[test]
+    fn wal_frame_a_crash_while_cutting_back_leaves_no_new_header_before_old_records() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
+            let log = wals[0].1.as_path();
+            let record = delete_record(1, b"k");
+            write_segment(log, &previous_segment(0, &[(1, &record), (2, &record), (3, &record)]));
+            let (mut state, _) = open_state(&cfg(false, 64), &wals).unwrap();
+            let segment = in_log(log, "00000001.wal");
+            crate::storage::test_fault::fail_writes_of(&segment);
+            assert!(do_wal_truncate(&mut state, WalTarget::Kv).is_err());
+            assert_eq!(std::fs::read(&segment).unwrap(), b"");
+            let err = append_one(&mut state, b"refused").unwrap_err();
+            assert!(err.to_string().contains("the Kv write-ahead log has lost its header"), "{err}");
+            assert_eq!(std::fs::read(&segment).unwrap(), b"");
+            crate::storage::test_fault::allow_writes_of(&segment);
+            drop(state);
+
+            drop(open_state(&cfg(false, 64), &wals).unwrap());
+            assert_eq!(std::fs::read(&segment).unwrap(), wal_header(0));
+            assert!(wal::recover_all(log).await.unwrap().entries.is_empty());
+
+            // What else a crash leaves of a header: zeros, or a part of it.
+            for torn in [&[0; 16][..], &[0; 5], &UNCHECKED_WAL_MAGIC, &previous_segment(7, &[])[..11]] {
+                write_segment(log, torn);
+                let (mut state, _) = open_state(&cfg(false, 64), &wals).unwrap();
+                assert_eq!(std::fs::read(&segment).unwrap(), wal_header(0));
+                assert_eq!(append_one(&mut state, b"taken").unwrap(), (16, 1));
+            }
+        })
+    }
+
+    #[test]
+    fn hub_stuck_only_without_an_answer() {
+        let start = Instant::now();
+        let after = |secs| start + std::time::Duration::from_secs(secs);
+        let mut since = None;
+        assert!(!is_stuck(&mut since, 3, start));
+        assert!(!is_stuck(&mut since, 3, after(19)));
+        assert!(is_stuck(&mut since, 3, after(20)));
+        assert!(!is_stuck(&mut since, 4, after(20)));
+        assert!(!is_stuck(&mut since, 4, after(39)));
+        assert!(is_stuck(&mut since, 4, after(40)));
     }
 
     // A ring without room for a write and its fdatasync stops the start.
@@ -3352,10 +3573,10 @@ mod tests {
         offsets.sort_unstable();
         assert_eq!(offsets.len(), 100);
         for (i, off) in offsets.iter().enumerate() {
-            assert_eq!(*off, (WAL_HEADER_LEN + (i as u64) * 18, i as u64 + 1));
+            assert_eq!(*off, (WAL_HEADER_LEN + (i as u64) * 35, i as u64 + 1));
         }
         st.shutdown();
-        assert_eq!(std::fs::read(segment_1(&dir.path().join("wal"))).unwrap().len() as u64, WAL_HEADER_LEN + 1800);
+        assert_eq!(std::fs::read(segment_1(&dir.path().join("wal"))).unwrap().len() as u64, WAL_HEADER_LEN + 3500);
     }
 
     // 5. Backpressure: bounded channel full -> try_send reports Full.
@@ -3400,20 +3621,17 @@ mod tests {
             // in-flight when shutdown is issued.
             let mut receivers = Vec::new();
             for _ in 0..50 {
-                let (tx, rx) = oneshot::channel();
-                handle
-                    .request_tx
-                    .try_send(IoRequest::WalAppend { engine: WalTarget::Kv, data: vec![b'a'; 10], response: tx })
-                    .unwrap();
+                let (request, rx) = append_request(WalTarget::Kv, vec![b'a'; 10]);
+                handle.request_tx.try_send(request).unwrap();
                 receivers.push(rx);
             }
             drop(handle);
             st.shutdown();
             for (i, rx) in receivers.into_iter().enumerate() {
                 let appended = rx.await.unwrap().unwrap();
-                assert_eq!(appended, (WAL_HEADER_LEN + (i as u64) * 18, i as u64 + 1));
+                assert_eq!(appended, (WAL_HEADER_LEN + (i as u64) * 35, i as u64 + 1));
             }
-            assert_eq!(std::fs::read(segment_1(&dir.path().join("wal"))).unwrap().len() as u64, WAL_HEADER_LEN + 900);
+            assert_eq!(std::fs::read(segment_1(&dir.path().join("wal"))).unwrap().len() as u64, WAL_HEADER_LEN + 1750);
         })
     }
 
@@ -3498,6 +3716,72 @@ mod tests {
             assert_eq!(engine.get(b"big").await.unwrap(), Some(big));
 
             st.shutdown();
+        })
+    }
+
+    /// A hub on the log `<dir>/wal` and the key-value engine on it.
+    async fn open_engine(dir: &Path) -> Result<(LsmStorageEngine, StorageThread)> {
+        let (st, handle) = spawn(dir, false, 64);
+        let wal = Arc::new(WriteAheadLog::with_storage_handle(handle, WalTarget::Kv));
+        let vlog_path = dir.join("vlog");
+        let vlog = Arc::new(VLog::new(&vlog_path).await?);
+        let file_manager = Arc::new(FileManager::new(dir).await?);
+        let manifests = Arc::new(ManifestManager::new(dir));
+        let options = LsmEngineOptions::default();
+        let engine = LsmStorageEngine::new(wal, dir.join("wal"), vlog, vlog_path, file_manager, manifests, options).await?;
+        Ok((engine, st))
+    }
+
+    /// A log of five appends the previous version wrote: the records of
+    /// `v1.wal`, which start at [`V1_RECORD_BOUNDS`].
+    const PREVIOUS_LOG: &[u8] = include_bytes!("../../tests/fixtures/wal/v3/00000001.wal");
+    const V1_LOG: &[u8] = include_bytes!("../../tests/fixtures/wal/v1.wal");
+    const V1_RECORD_BOUNDS: [usize; 6] = [0, 33, 65, 83, 101, 148];
+
+    #[test]
+    fn wal_upgrade_the_hub_replays_the_previous_format_and_goes_on_in_the_new_one() {
+        use crate::engines::lsm::reader::GetResult;
+        use crate::storage::manifest::Manifest;
+        crate::core::engine_runtime::block_on(async {
+            let records: Vec<(u64, &[u8])> =
+                (1..).zip(V1_RECORD_BOUNDS.windows(2).map(|bounds| &V1_LOG[bounds[0]..bounds[1]])).collect();
+            assert_eq!(PREVIOUS_LOG, previous_segment(0, &records));
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let segment = segment_1(&dir.path().join("wal"));
+            write_segment(&dir.path().join("wal"), PREVIOUS_LOG);
+            let (engine, st) = open_engine(dir.path()).await.unwrap();
+            assert_eq!(engine.get(b"alpha").await.unwrap(), None);
+            assert_eq!(engine.get("clé".as_bytes()).await.unwrap(), Some("🦀".as_bytes().to_vec()));
+            assert_eq!(engine.get(b"beta").await.unwrap(), None);
+            assert_eq!(engine.get_latest_with_stamp(b"gamma").await.unwrap().0, GetResult::Null);
+            assert_eq!(std::fs::read(&segment).unwrap(), wal_header(5));
+
+            engine.put(b"after", b"x").await.unwrap();
+            drop((engine, st));
+            let (engine, _st) = open_engine(dir.path()).await.unwrap();
+            assert_eq!(engine.get(b"after").await.unwrap(), Some(b"x".to_vec()));
+            assert_eq!(engine.get("clé".as_bytes()).await.unwrap(), Some("🦀".as_bytes().to_vec()));
+
+            // The LSNs count: a record the tables hold already is left out.
+            let dir = tempfile::TempDir::new().unwrap();
+            write_segment(&dir.path().join("wal"), PREVIOUS_LOG);
+            let manifest = Manifest { version: 1, flushed_lsn: 4, ..Manifest::new() };
+            ManifestManager::new(dir.path()).save(&manifest).await.unwrap();
+            let (engine, _st) = open_engine(dir.path()).await.unwrap();
+            assert_eq!(engine.get("clé".as_bytes()).await.unwrap(), Some("🦀".as_bytes().to_vec()));
+            assert_eq!(engine.get_latest_with_stamp(b"gamma").await.unwrap().0, GetResult::Absent);
+
+            let dir = tempfile::TempDir::new().unwrap();
+            write_segment(&dir.path().join("wal"), &PREVIOUS_LOG[..PREVIOUS_LOG.len() - 1]);
+            let err = open_engine(dir.path()).await.err().expect("a torn record stops the start");
+            let torn = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+            assert!(matches!(err.downcast_ref(), Some(wal::WalError::Io(e)) if torn(e)), "{err:#}");
+
+            let dir = tempfile::TempDir::new().unwrap();
+            write_segment(&dir.path().join("wal"), &PREVIOUS_LOG[..11]);
+            let (_engine, _st) = open_engine(dir.path()).await.unwrap();
+            assert_eq!(std::fs::read(segment_1(&dir.path().join("wal"))).unwrap(), wal_header(0));
         })
     }
 

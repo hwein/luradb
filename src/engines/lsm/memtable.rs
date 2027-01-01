@@ -24,8 +24,8 @@ const POINTER_SIZE: usize = std::mem::size_of::<ValuePointer>();
 pub enum Value {
     Inline(Vec<u8>, Option<u64>), // data, expire_at
     /// vLog pointer + TTL. `file_id` is the vLog generation the value was
-    /// appended to.
-    Pointer { file_id: u32, offset: u64, len: usize, expire_at: Option<u64> },
+    /// appended to, `checksum` the CRC-32 of its bytes.
+    Pointer { file_id: u32, offset: u64, len: usize, expire_at: Option<u64>, checksum: u32 },
     /// Key explicitly set to NULL: present, no bytes, no TTL — an
     /// update, not a delete.
     Null,
@@ -327,8 +327,9 @@ mod tests {
         let memtable = MemTable::new();
         assert_eq!(memtable.pointer_bytes(), 0);
 
-        memtable.set(b"a".to_vec(), Timestamp::new(100), Value::Pointer { file_id: 1, offset: 0, len: 700, expire_at: None });
-        memtable.set(b"a".to_vec(), Timestamp::new(200), Value::Pointer { file_id: 1, offset: 700, len: 300, expire_at: Some(9) });
+        let pointer = |offset, len, expire_at| Value::Pointer { file_id: 1, offset, len, expire_at, checksum: 0 };
+        memtable.set(b"a".to_vec(), Timestamp::new(100), pointer(0, 700, None));
+        memtable.set(b"a".to_vec(), Timestamp::new(200), pointer(700, 300, Some(9)));
         memtable.set(b"b".to_vec(), Timestamp::new(100), Value::Inline(vec![b'I'; 50], None));
         memtable.set(b"c".to_vec(), Timestamp::new(100), Value::Null);
         memtable.set(b"d".to_vec(), Timestamp::new(100), Value::Tombstone);

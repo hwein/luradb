@@ -756,6 +756,7 @@ fn cached_value_from_archived(block: &CachedBlock, value: &ArchivedDataBlockValu
                     value_offset,
                     value_len: u32::from(avp.value_len),
                     expire_at: u64::from(avp.expire_at),
+                    checksum: u32::from(avp.checksum),
                 }
             }
         }
@@ -781,6 +782,7 @@ fn archived_to_owned_dbv(archived: &ArchivedDataBlockValue) -> DataBlockValue {
             value_offset: u64::from(avp.value_offset),
             value_len: u32::from(avp.value_len),
             expire_at: u64::from(avp.expire_at),
+            checksum: u32::from(avp.checksum),
         }),
         ArchivedDataBlockValue::Inline { data, expire_at } => DataBlockValue::Inline {
             data: data.to_vec(),
@@ -847,18 +849,12 @@ mod tests {
     fn test_get_with_cache_returns_cached_value_variants() -> anyhow::Result<()> {
         let mut builder = SSTableBuilder::new(4);
         builder.add_inline(b"inline-key".to_vec(), b"hello-inline".to_vec(), 99);
-        builder.add(
-            b"null-key".to_vec(),
-            ValuePointer { file_id: 0, value_offset: NULL_OFFSET, value_len: 0, expire_at: 0 },
-        );
+        builder.add(b"null-key".to_vec(), ValuePointer::NULL);
         builder.add(
             b"pointer-key".to_vec(),
-            ValuePointer { file_id: 3, value_offset: 1234, value_len: 56, expire_at: 7 },
+            ValuePointer { file_id: 3, value_offset: 1234, value_len: 56, expire_at: 7, checksum: 8 },
         );
-        builder.add(
-            b"tombstone-key".to_vec(),
-            ValuePointer { file_id: 0, value_offset: u64::MAX, value_len: 0, expire_at: 0 },
-        );
+        builder.add(b"tombstone-key".to_vec(), ValuePointer::TOMBSTONE);
         let bytes = builder.finish()?;
         let reader = SSTableReader::open(bytes)?;
         let cache = StripedBlockCache::new(1024 * 1024, 0.1, 100);
@@ -873,8 +869,8 @@ mod tests {
         }
 
         match reader.get_with_cache(b"pointer-key", &cache)? {
-            Some(CachedValue::VLogPointer { file_id, value_offset, value_len, expire_at }) => {
-                assert_eq!((file_id, value_offset, value_len, expire_at), (3, 1234, 56, 7));
+            Some(CachedValue::VLogPointer { file_id, value_offset, value_len, expire_at, checksum }) => {
+                assert_eq!((file_id, value_offset, value_len, expire_at, checksum), (3, 1234, 56, 7, 8));
             }
             other => panic!("expected VLogPointer, got {other:?}"),
         }
@@ -936,7 +932,7 @@ mod tests {
         builder.add_inline(b"mkey".to_vec(), b"mval".to_vec(), 0);
         builder.add(
             b"pkey".to_vec(),
-            ValuePointer { file_id: 2, value_offset: 9, value_len: 3, expire_at: 0 },
+            ValuePointer { file_id: 2, value_offset: 9, value_len: 3, expire_at: 0, checksum: 0 },
         );
         let bytes = builder.finish()?;
         let dir = tempfile::TempDir::new()?;
@@ -1080,7 +1076,7 @@ mod tests {
         let mut builder = SSTableBuilder::new(200);
         builder.add(
             b"key1".to_vec(),
-            ValuePointer { file_id: 1, value_offset: 100, value_len: 10, expire_at: 0 },
+            ValuePointer { file_id: 1, value_offset: 100, value_len: 10, expire_at: 0, checksum: 0 },
         );
         for i in 2..200 {
             builder.add(
@@ -1090,12 +1086,13 @@ mod tests {
                     value_offset: 100 + (i as u64 * 10),
                     value_len: 10,
                     expire_at: 0,
+                    checksum: 0,
                 },
             );
         }
         builder.add(
             b"key999".to_vec(),
-            ValuePointer { file_id: 1, value_offset: 9990, value_len: 10, expire_at: 0 },
+            ValuePointer { file_id: 1, value_offset: 9990, value_len: 10, expire_at: 0, checksum: 0 },
         );
 
         let buf = builder.finish()?;
@@ -1149,7 +1146,7 @@ mod tests {
         for i in 1..=100 {
             builder.add(
                 format!("key{:03}", i).into_bytes(),
-                ValuePointer { file_id: 1, value_offset: i * 100, value_len: 50, expire_at: 0 },
+                ValuePointer { file_id: 1, value_offset: i * 100, value_len: 50, expire_at: 0, checksum: 0 },
             );
         }
         let buf = builder.finish()?;
@@ -1207,7 +1204,7 @@ mod tests {
         let mut builder = SSTableBuilder::new(1);
         builder.add(
             b"key1".to_vec(),
-            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0 },
+            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0, checksum: 0 },
         );
         let mut buf = builder.finish()?;
 
@@ -1233,7 +1230,7 @@ mod tests {
         let mut builder = SSTableBuilder::new(1);
         builder.add(
             b"key1".to_vec(),
-            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0 },
+            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0, checksum: 0 },
         );
         let mut buf = builder.finish()?;
 
@@ -1268,7 +1265,7 @@ mod tests {
         let mut builder = SSTableBuilder::new(1);
         builder.add(
             b"key1".to_vec(),
-            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0 },
+            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0, checksum: 0 },
         );
         let valid_bytes = builder.finish()?;
 
@@ -1352,7 +1349,7 @@ mod tests {
         let mut builder = SSTableBuilder::new(1);
         builder.add(
             b"key1".to_vec(),
-            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0 },
+            ValuePointer { file_id: 1, value_offset: 1, value_len: 1, expire_at: 0, checksum: 0 },
         );
         let valid_bytes = builder.finish()?;
 
@@ -1444,10 +1441,7 @@ mod tests {
             if live {
                 builder.add_inline(key, b"v".to_vec(), 0);
             } else {
-                builder.add(
-                    key,
-                    ValuePointer { file_id: 0, value_offset: TOMBSTONE_OFFSET, value_len: 0, expire_at: 0 },
-                );
+                builder.add(key, ValuePointer::TOMBSTONE);
             }
         }
         SSTableReader::open(builder.finish()?)
@@ -2028,11 +2022,9 @@ mod tests {
                 let key = encode(format!("key-{i:05}").as_bytes(), 1 + (i as u64 * 7) % 9);
                 let value = match i % 4 {
                     0 => DataBlockValue::Pointer(ValuePointer {
-                        file_id: 2, value_offset: i as u64 * 100, value_len: 90, expire_at: 0,
+                        file_id: 2, value_offset: i as u64 * 100, value_len: 90, expire_at: 0, checksum: i as u32,
                     }),
-                    1 => DataBlockValue::Pointer(ValuePointer {
-                        file_id: 0, value_offset: TOMBSTONE_OFFSET, value_len: 0, expire_at: 0,
-                    }),
+                    1 => DataBlockValue::Pointer(ValuePointer::TOMBSTONE),
                     2 => DataBlockValue::Inline { data: vec![b'v'; i % 13], expire_at: i as u64 },
                     _ => DataBlockValue::Inline { data: "clé".into(), expire_at: 0 },
                 };

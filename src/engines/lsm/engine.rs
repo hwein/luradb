@@ -27,7 +27,7 @@ use crate::core::io_engine::IoEngine;
 use crate::core::wal::{WalEntry, WalError, WriteAheadLog};
 use crate::storage::vlog::{discover_generations, generation_path, VLog, VLogError};
 use crate::storage::sstable::{SSTableBuilder, SSTableReader};
-use crate::storage::format::VersionState;
+use crate::storage::format::{ValuePointer, VersionState};
 use crate::storage::file_manager::FileManager;
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata};
 use crate::storage::write_failures::{FailedIo, WriteError, WriteFailures};
@@ -203,20 +203,27 @@ async fn scan_memtable_for_prefix(
     }
 }
 
-/// Appends `value` to the active vLog generation, returning `(generation id,
-/// offset)` read from the *same* reference so the pointer can never mix ids.
+/// Appends `value` to the active vLog generation and returns the pointer to
+/// it, its id and offset read from the *same* reference so it can never mix
+/// ids.
 ///
 /// A `Sealed` error means the Janitor swapped the active generation between the
 /// lookup and the append; it publishes the new generation before sealing the
 /// old one, so a single retry converges. A failed write counts in `failures`
 /// and may stop the server.
-async fn append_to_active(versions: &VersionCell, value: &[u8], failures: &WriteFailures) -> Result<(u32, u64)> {
+async fn append_to_active(
+    versions: &VersionCell,
+    value: &[u8],
+    expire_at: Option<u64>,
+    failures: &WriteFailures,
+) -> Result<Value> {
     loop {
         let active = Arc::clone(&versions.get().active_vlog);
         match active.append(value).await {
             Ok(offset) => {
                 failures.succeeded();
-                return Ok((active.id(), offset));
+                let checksum = crc32fast::hash(value);
+                return Ok(Value::Pointer { file_id: active.id(), offset, len: value.len(), expire_at, checksum });
             }
             Err(VLogError::Sealed { id }) => anyhow::ensure!(
                 versions.get().active_vlog.id() != id,
@@ -825,8 +832,7 @@ impl LsmStorageEngine {
             WalEntry::Set { timestamp, key, value, expire_at } => {
                 let expire_at = if expire_at == 0 { None } else { Some(expire_at) };
                 let resolved = if value.len() >= self.engine_config.vlog_inline_threshold {
-                    let (file_id, offset) = append_to_active(&self.version, &value, &self.vlog_failures).await?;
-                    Value::Pointer { file_id, offset, len: value.len(), expire_at }
+                    append_to_active(&self.version, &value, expire_at, &self.vlog_failures).await?
                 } else {
                     Value::Inline(value, expire_at)
                 };
@@ -1620,8 +1626,7 @@ impl LsmStorageEngine {
         let (_, lsn) = permit.send(log_entry).await?;
 
         let resolved = if value.len() >= self.engine_config.vlog_inline_threshold {
-            let (file_id, offset) = append_to_active(&self.version, value, &self.vlog_failures).await?;
-            Value::Pointer { file_id, offset, len: value.len(), expire_at }
+            append_to_active(&self.version, value, expire_at, &self.vlog_failures).await?
         } else {
             Value::Inline(value.to_vec(), expire_at)
         };
@@ -1858,8 +1863,7 @@ impl LsmStorageEngine {
             resolved.push(match op {
                 BatchOp::Put { key, value } | BatchOp::PutWithTtl { key, value, .. } => {
                     if value.len() >= self.engine_config.vlog_inline_threshold {
-                        let (file_id, offset) = append_to_active(&self.version, &value, &self.vlog_failures).await?;
-                        (key, Value::Pointer { file_id, offset, len: value.len(), expire_at })
+                        (key, append_to_active(&self.version, &value, expire_at, &self.vlog_failures).await?)
                     } else {
                         (key, Value::Inline(value, expire_at))
                     }
@@ -2262,39 +2266,20 @@ impl LsmStorageEngine {
                         expire_at.unwrap_or(0),
                     );
                 }
-                Value::Pointer { file_id, offset, len, expire_at } => {
+                Value::Pointer { file_id, offset, len, expire_at, checksum } => {
                     builder.add(
                         encoded_key,
-                        crate::storage::format::ValuePointer {
-                            file_id,
+                        ValuePointer {
                             value_offset: offset,
-                            value_len: len as u32,
                             expire_at: expire_at.unwrap_or(0),
+                            file_id,
+                            value_len: len as u32,
+                            checksum,
                         },
                     );
                 }
-                Value::Null => {
-                    builder.add(
-                        encoded_key,
-                        crate::storage::format::ValuePointer {
-                            file_id: 0,
-                            value_offset: crate::storage::format::NULL_OFFSET,
-                            value_len: 0,
-                            expire_at: 0,
-                        },
-                    );
-                }
-                Value::Tombstone => {
-                    builder.add(
-                        encoded_key,
-                        crate::storage::format::ValuePointer {
-                            file_id: 0,
-                            value_offset: crate::storage::format::TOMBSTONE_OFFSET,
-                            value_len: 0,
-                            expire_at: 0,
-                        },
-                    );
-                }
+                Value::Null => builder.add(encoded_key, ValuePointer::NULL),
+                Value::Tombstone => builder.add(encoded_key, ValuePointer::TOMBSTONE),
             }
         }
 
@@ -3278,7 +3263,7 @@ mod tests {
             engine.put(b"idx", b"old").await.unwrap();
 
             // Writes to /dev/full fail with ENOSPC: the batch's vLog appends fail.
-            let full = Arc::new(VLog::new("/dev/full").await.unwrap());
+            let full = Arc::new(VLog::open_unchecked("/dev/full", 1).await.unwrap());
             engine.install(|v| v.with_active_vlog(full, engine.last_applied_lsn()));
             let big = vec![b'x'; 4096]; // >= vlog_inline_threshold → vLog append
             let res = engine
@@ -4818,8 +4803,8 @@ mod tests {
             let big = vec![b'y'; 4096];
             engine.put(b"big", &big).await.unwrap();
 
-            assert_eq!(gen1.size(), 0, "the sealed generation must not grow");
-            assert_eq!(engine.version().active_vlog.size(), 4096);
+            assert_eq!(gen1.size(), 16, "the sealed generation must not grow");
+            assert_eq!(engine.version().active_vlog.size(), 16 + 4096);
             assert_eq!(engine.get(b"big").await.unwrap(), Some(big.clone()));
 
             freeze_and_flush(&engine).await;
@@ -5259,8 +5244,13 @@ mod tests {
 
             assert_eq!(engine.get(b"before").await.unwrap(), Some(before.clone()));
             assert_eq!(engine.get(b"after").await.unwrap(), Some(after));
-            assert_eq!(gen1.read(0, 4096).unwrap(), before);
+            assert_eq!(gen1.read(16, 4096).unwrap(), before);
         })
+    }
+
+    /// The file of value log generation `id` with the values `content`.
+    fn generation_file(id: u32, content: &[u8]) -> Vec<u8> {
+        [&crate::storage::vlog::header(id)[..], content].concat()
     }
 
     // Startup registers every generation found on disk and
@@ -5277,11 +5267,11 @@ mod tests {
             assert_eq!(engine.version().active_vlog.id(), 1);
             drop(engine);
 
-            std::fs::write(generation_path(&vlog_path, 2), b"generation-2").unwrap();
+            std::fs::write(generation_path(&vlog_path, 2), generation_file(2, b"generation-2")).unwrap();
             let engine = engine_on(&dir).await;
             assert_eq!(engine.version().vlog_ids(), vec![1, 2]);
             assert_eq!(engine.version().active_vlog.id(), 2);
-            assert_eq!(engine.version().vlog[&2].read(0, 12).unwrap(), b"generation-2");
+            assert_eq!(engine.version().vlog[&2].read(16, 12).unwrap(), b"generation-2");
             drop(engine);
 
             std::fs::write(generation_path(&vlog_path, 3), b"").unwrap(); // orphan
@@ -5303,8 +5293,8 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             let wal_path = dir.path().join("wal.log");
             let vlog_path = dir.path().join("vlog.log");
-            std::fs::write(&vlog_path, b"generation-1").unwrap();
-            std::fs::write(generation_path(&vlog_path, 2), b"generation-2").unwrap();
+            std::fs::write(&vlog_path, generation_file(1, b"generation-1")).unwrap();
+            std::fs::write(generation_path(&vlog_path, 2), generation_file(2, b"generation-2")).unwrap();
 
             let hub = TestHub::start(&[(WalTarget::Kv, &wal_path)]);
             let engine = engine_on_hub(&dir, &hub).await;
@@ -5312,15 +5302,16 @@ mod tests {
             let active = Arc::clone(&engine.version().active_vlog);
             assert_eq!(active.id(), 2, "generation 2 is the highest on disk");
             let off = active.append(b"-added").await.unwrap();
-            assert_eq!(off, 12, "cursor seeded from generation 2's on-disk length");
-            assert_eq!(std::fs::read(generation_path(&engine.vlog_path, 2)).unwrap(), b"generation-2-added");
+            assert_eq!(off, 28, "cursor seeded from generation 2's on-disk length");
+            let file = std::fs::read(generation_path(&engine.vlog_path, 2)).unwrap();
+            assert_eq!(file, generation_file(2, b"generation-2-added"));
             assert_eq!(active.read(off, 6).unwrap(), b"-added");
-            assert_eq!(engine.version().vlog[&1].read(0, 12).unwrap(), b"generation-1");
+            assert_eq!(engine.version().vlog[&1].read(16, 12).unwrap(), b"generation-1");
 
             let big = vec![b'g'; 4096];
             engine.put(b"big", &big).await.unwrap();
             assert_eq!(engine.get(b"big").await.unwrap(), Some(big));
-            assert_eq!(std::fs::metadata(generation_path(&engine.vlog_path, 2)).unwrap().len(), 18 + 4096);
+            assert_eq!(std::fs::metadata(generation_path(&engine.vlog_path, 2)).unwrap().len(), 16 + 18 + 4096);
         })
     }
 
@@ -7292,7 +7283,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let (engine, _dir) = make_engine().await;
             let stamp = engine.next_timestamp().await;
-            let dangling = Value::Pointer { file_id: 7, offset: 0, len: 4, expire_at: None };
+            let dangling = Value::Pointer { file_id: 7, offset: 0, len: 4, expire_at: None, checksum: 0 };
             engine.version().memtable.set(b"k".to_vec(), stamp, dangling);
 
             let err = engine.get(b"k").await.unwrap_err();
@@ -9079,7 +9070,7 @@ mod tests {
             for err in failures {
                 let (path, text) = damage(err);
                 assert_eq!(path, vlog_path);
-                let what = "a value of 4096 bytes at offset 0 lies beyond the end of the value log";
+                let what = "a value of 4096 bytes at offset 16 lies beyond the end of the value log";
                 assert!(text.contains(what), "{text}");
             }
 
@@ -9090,13 +9081,13 @@ mod tests {
             test_fault::fail_next_reads(&vlog_path, libc::EIO, 1);
             let (path, text) = damage(engine.get(b"a").await.unwrap_err());
             assert_eq!(path, vlog_path);
-            assert!(text.contains("the value of 4096 bytes at offset 0 cannot be read (Input/output error"), "{text}");
+            assert!(text.contains("the value of 4096 bytes at offset 16 cannot be read (Input/output error"), "{text}");
             test_fault::fail_next_reads(&vlog_path, libc::ENOMEM, 1);
             let err = engine.get(b"a").await.unwrap_err();
             assert!(!err.is::<DamagedData>(), "{err:#}");
             assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
 
-            let dangling = Value::Pointer { file_id: 7, offset: 0, len: 4, expire_at: None };
+            let dangling = Value::Pointer { file_id: 7, offset: 0, len: 4, expire_at: None, checksum: 0 };
             engine.version().memtable.set(b"k".to_vec(), engine.next_timestamp().await, dangling);
             let err = engine.get(b"k").await.unwrap_err();
             assert!(!err.is::<DamagedData>(), "{err:#}");
@@ -9205,6 +9196,171 @@ mod tests {
         })
     }
 
+    // A flipped bit in a value fails every reader, from an SSTable and from
+    // the MemTable. A cleanup that meets it changes no table, and no later
+    // one runs, which would leave another generation behind.
+    #[test]
+    fn value_checksum_a_flipped_value_byte_fails_get_export_and_gc() {
+        crate::core::engine_runtime::block_on(async {
+            let what = "the value of 4096 bytes at offset 16 does not match its checksum";
+            let dir = tempfile::TempDir::new().unwrap();
+            let vlog_path = dir.path().join("vlog").join("vlog.log");
+            let manifest_path = dir.path().join("sst").join("MANIFEST");
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            flip_bit(&vlog_path, 116);
+
+            let manifest = std::fs::read(&manifest_path).unwrap();
+            let snapshot = engine.snapshot().await;
+            let exported = engine.build_reader().export_raw(snapshot.snapshot()).unwrap().next().unwrap();
+            let janitor = engine.build_janitor(gc_always());
+            let log = crate::storage::test_log::LogLines::capture();
+            let failures = [
+                engine.get(b"a").await.map(drop).unwrap_err(),
+                exported.map(drop).unwrap_err(),
+                janitor.run_gc().await.map(drop).unwrap_err(),
+            ];
+            for err in failures {
+                let (path, text) = damage(err);
+                assert_eq!(path, vlog_path);
+                assert!(text.contains(what), "{text}");
+            }
+            assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+            assert_eq!(engine.version().active_vlog.id(), 2);
+
+            assert!(!janitor.run_gc().await.unwrap().ran);
+            assert!(!generation_path(&vlog_path, 3).exists());
+            let lines = log.with("value log cleanup stops until the next start: unusable data in ");
+            assert!(lines.len() == 1 && lines[0].starts_with("ERROR") && lines[0].contains(what), "{lines:?}");
+
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flip_bit(&dir.path().join("vlog").join("vlog.log"), 116);
+            let (_, text) = damage(engine.get(b"a").await.map(drop).unwrap_err());
+            assert!(text.contains(what), "{text}");
+        })
+    }
+
+    // A batch and the replay of the log give their values checksums too.
+    #[test]
+    fn value_checksum_covers_batches_and_replayed_values() {
+        crate::core::engine_runtime::block_on(async {
+            for replayed in [false, true] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let mut engine = engine_split(dir.path()).await.unwrap();
+                let key = b"a".to_vec();
+                let op = BatchOp::PutWithTtl { key, value: vlog_value(b'a'), ttl_secs: 3600 };
+                engine.write_batch(vec![op]).await.unwrap();
+                if replayed {
+                    drop(engine); // crash
+                    engine = engine_split(dir.path()).await.unwrap();
+                }
+                assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+                let end = engine.version().active_vlog.size() as usize;
+                flip_bit(&dir.path().join("vlog").join("vlog.log"), end - 1);
+                let (_, text) = damage(engine.get(b"a").await.map(drop).unwrap_err());
+                assert!(text.contains("does not match its checksum"), "{text}");
+            }
+        })
+    }
+
+    // Compaction and cleanup carry the checksum of a value along.
+    #[test]
+    fn value_checksum_travels_through_compaction_and_gc() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            engine.compact_level(0).await.unwrap();
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+
+            let second = generation_path(&dir.path().join("vlog").join("vlog.log"), 2);
+            flip_bit(&second, 116);
+            let (path, text) = damage(engine.get(b"a").await.map(drop).unwrap_err());
+            assert_eq!(path, second);
+            assert!(text.contains("does not match its checksum"), "{text}");
+        })
+    }
+
+    // A value log that is no value log, one of another generation and one
+    // with a damaged header each stop the open and stay as they are.
+    #[test]
+    fn value_checksum_a_wrong_value_log_header_stops_the_open() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let vlog_path = dir.path().join("vlog").join("vlog.log");
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            drop(engine);
+            let intact = std::fs::read(&vlog_path).unwrap();
+
+            let flipped = |at: usize| {
+                let mut file = intact.clone();
+                file[at] ^= 1;
+                file
+            };
+            let other = generation_file(2, &intact[16..]);
+            for (file, fault) in [
+                (flipped(0), "unknown format"),
+                (flipped(7), "unknown format"),
+                (other, "it is generation 2, expected 1"),
+                (flipped(8), "checksum mismatch in the header"),
+                (flipped(15), "checksum mismatch in the header"),
+            ] {
+                std::fs::write(&vlog_path, &file).unwrap();
+                let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
+                assert_eq!(path, vlog_path);
+                assert!(text.contains(&format!("the value log cannot be read ({fault})")), "{text}");
+                assert!(text.ends_with(crate::storage::STORE_FILE_REMEDY), "{text}");
+                assert_eq!(std::fs::read(&vlog_path).unwrap(), file);
+            }
+            std::fs::write(&vlog_path, &intact).unwrap();
+            assert_eq!(engine_split(dir.path()).await.unwrap().get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+        })
+    }
+
+    // A generation whose creation a crash cut off starts empty, whatever the
+    // crash left behind the zeros; any other content is damage.
+    #[test]
+    fn value_checksum_a_torn_generation_header_starts_empty() {
+        crate::core::engine_runtime::block_on(async {
+            let torn = [vec![0; 7], b"LURAVLG\x01\x02\0\0\0abc".to_vec(), [[0; 16].to_vec(), vec![b'x'; 4096]].concat()];
+            for content in torn {
+                let dir = tempfile::TempDir::new().unwrap();
+                let second = generation_path(&dir.path().join("vlog").join("vlog.log"), 2);
+                let engine = engine_split(dir.path()).await.unwrap();
+                engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+                flush_new_table(&engine).await;
+                drop(engine);
+
+                std::fs::write(&second, &content).unwrap();
+                let log = crate::storage::test_log::LogLines::capture();
+                let engine = engine_split(dir.path()).await.unwrap();
+                assert_eq!(std::fs::read(&second).unwrap(), crate::storage::vlog::header(2));
+                let line = format!(
+                    "the value log {} has an incomplete header from an interrupted start; it starts empty",
+                    second.display()
+                );
+                assert_eq!(log.with(&line).len(), 1);
+                assert_eq!(engine.version().active_vlog.id(), 2);
+                assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+                engine.put(b"b", &vlog_value(b'b')).await.unwrap();
+                assert_eq!(engine.get(b"b").await.unwrap(), Some(vlog_value(b'b')));
+                drop(engine);
+
+                std::fs::write(&second, [b'x'; 16]).unwrap();
+                let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
+                assert_eq!(path, second);
+                assert!(text.contains("unknown format"), "{text}");
+            }
+        })
+    }
+
     /// A SET record of `key` and `value` stamped `timestamp`, without expiry.
     fn set_record(timestamp: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
         let mut record = vec![1u8];
@@ -9300,7 +9456,7 @@ mod tests {
     /// runs: a large value's append fails after its record went into the log.
     async fn with_a_failing_vlog<F: std::future::Future>(engine: &LsmStorageEngine, write: F) -> F::Output {
         let active = Arc::clone(&engine.version().active_vlog);
-        let full = Arc::new(VLog::new("/dev/full").await.unwrap());
+        let full = Arc::new(VLog::open_unchecked("/dev/full", 1).await.unwrap());
         engine.install(|v| v.with_active_vlog(full, engine.last_applied_lsn()));
         let written = write.await;
         engine.install(|v| v.with_active_vlog(active, engine.last_applied_lsn()));

@@ -28,11 +28,22 @@ pub enum VersionState { Live, Expired, Tombstone } // NULL counts as Live
 #[rkyv(attr(repr(C)))] // Force C layout on Archived type
 #[repr(C)]
 pub struct ValuePointer {
-    pub file_id: u32,
     pub value_offset: u64,
-    pub value_len: u32,
     /// Unix timestamp (seconds) after which this entry expires. 0 = no expiry.
     pub expire_at: u64,
+    pub file_id: u32,
+    pub value_len: u32,
+    /// CRC-32 of the value's bytes; 0 in the two sentinels, which name none.
+    pub checksum: u32,
+}
+
+impl ValuePointer {
+    pub const TOMBSTONE: Self = Self::sentinel(TOMBSTONE_OFFSET);
+    pub const NULL: Self = Self::sentinel(NULL_OFFSET);
+
+    const fn sentinel(value_offset: u64) -> Self {
+        Self { value_offset, expire_at: 0, file_id: 0, value_len: 0, checksum: 0 }
+    }
 }
 
 #[derive(Archive, Deserialize, Serialize, Debug, PartialEq, Copy, Clone)]
@@ -183,6 +194,8 @@ pub enum CachedValue {
         value_offset: u64,
         value_len: u32,
         expire_at: u64,
+        /// CRC-32 of the value's bytes.
+        checksum: u32,
     },
     /// Owned bytes (MemTable hits — already in RAM, not rkyv-formatted).
     Owned { data: Vec<u8>, expire_at: u64 },
@@ -252,6 +265,7 @@ impl From<DataBlockValue> for CachedValue {
                 value_offset: vp.value_offset,
                 value_len: vp.value_len,
                 expire_at: vp.expire_at,
+                checksum: vp.checksum,
             },
             DataBlockValue::Inline { data, expire_at } => CachedValue::Owned { data, expire_at },
         }
@@ -298,10 +312,35 @@ mod tests {
             value_offset: 42,
             value_len: 8,
             expire_at: 0,
+            checksum: 0,
         };
         assert_eq!(vp.as_bytes(), None);
         assert_eq!(CachedValue::Tombstone.as_bytes(), None);
         assert_eq!(CachedValue::Tombstone.expire_at(), 0);
+    }
+
+    // The fields follow each other without a gap; what fills the pointer up
+    // to its alignment comes behind them.
+    #[test]
+    fn value_checksum_pointer_has_no_padding_between_fields() {
+        let pointer = ValuePointer {
+            value_offset: 0x0102030405060708,
+            expire_at: 0x1112131415161718,
+            file_id: 0x21222324,
+            value_len: 0x31323334,
+            checksum: 0x41424344,
+        };
+        let expected = [
+            &0x0102030405060708u64.to_le_bytes()[..],
+            &0x1112131415161718u64.to_le_bytes(),
+            &0x21222324u32.to_le_bytes(),
+            &0x31323334u32.to_le_bytes(),
+            &0x41424344u32.to_le_bytes(),
+            &[0; 4],
+        ]
+        .concat();
+        assert_eq!(rkyv::to_bytes::<rancor::Error>(&pointer).unwrap().as_slice(), expected);
+        assert_eq!(std::mem::size_of::<ValuePointer>(), 32);
     }
 
     // 5. Mmap-backed CachedBlock slices the mapped file.

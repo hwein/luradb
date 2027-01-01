@@ -2915,7 +2915,7 @@ mod tests {
             let large = LARGE.repeat(40);
             let engine = &s.engines[0];
             let active = Arc::clone(&engine.version().active_vlog);
-            let full = Arc::new(crate::storage::vlog::VLog::new("/dev/full").await.unwrap());
+            let full = Arc::new(crate::storage::vlog::VLog::open_unchecked("/dev/full", 1).await.unwrap());
             engine.install(|v| v.with_active_vlog(full, engine.last_applied_lsn()));
             assert!(engine.put(&failed, large.as_bytes()).await.is_err());
             engine.install(|v| v.with_active_vlog(active, engine.last_applied_lsn()));

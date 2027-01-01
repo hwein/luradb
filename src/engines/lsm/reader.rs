@@ -10,7 +10,7 @@ use crate::engines::lsm::memtable::Value;
 use crate::engines::lsm::version::Version;
 use crate::storage::format::{self, CachedValue, VersionState};
 use crate::storage::sstable::SSTableReader;
-use crate::storage::vlog::{read_failure, VLogError};
+use crate::storage::vlog::{checked_value, read_failure, VLogError};
 use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicUsize};
@@ -180,14 +180,16 @@ impl<'a> LsmReader<'a> {
 
     /// Resolves a vLog pointer through this reader's own version, never
     /// through a live registry: a generation retired meanwhile stays open for
-    /// as long as the version holds it.
-    async fn read_vlog(&self, file_id: u32, offset: u64, len: usize) -> Result<Vec<u8>> {
+    /// as long as the version holds it. Fails for bytes that do not match
+    /// `checksum`.
+    async fn read_vlog(&self, file_id: u32, offset: u64, len: usize, checksum: u32) -> Result<Vec<u8>> {
         let vlog = self
             .version
             .vlog
             .get(&file_id)
             .ok_or(VLogError::UnknownGeneration { id: file_id })?;
-        vlog.read_async(offset, len).await.map_err(|e| read_failure(vlog, offset, len, e))
+        let value = vlog.read_async(offset, len).await.map_err(|e| read_failure(vlog.path(), offset, len, e))?;
+        checked_value(vlog.path(), offset, value, checksum)
     }
 
     /// Performs a point lookup with MVCC support.
@@ -236,9 +238,9 @@ impl<'a> LsmReader<'a> {
                 if is_expired(expire_at) { return Ok((GetResult::Absent, 0)); }
                 Ok((GetResult::Present(v), expire_at.unwrap_or(0)))
             }
-            Value::Pointer { file_id, offset, len, expire_at } => {
+            Value::Pointer { file_id, offset, len, expire_at, checksum } => {
                 if is_expired(expire_at) { return Ok((GetResult::Absent, 0)); }
-                let v = self.read_vlog(file_id, offset, len).await?;
+                let v = self.read_vlog(file_id, offset, len, checksum).await?;
                 Ok((GetResult::Present(v), expire_at.unwrap_or(0)))
             }
             Value::Null => Ok((GetResult::Null, 0)),
@@ -270,11 +272,11 @@ impl<'a> LsmReader<'a> {
             None => Ok(None),
             Some((CachedValue::Tombstone, ts)) => Ok(Some((GetResult::Absent, 0, ts))),
             Some((CachedValue::Null, ts)) => Ok(Some((GetResult::Null, 0, ts))),
-            Some((CachedValue::VLogPointer { file_id, value_offset, value_len, expire_at }, ts)) => {
+            Some((CachedValue::VLogPointer { file_id, value_offset, value_len, expire_at, checksum }, ts)) => {
                 if format::is_expired(expire_at, now_secs()) {
                     return Ok(Some((GetResult::Absent, 0, ts)));
                 }
-                let value = self.read_vlog(file_id, value_offset, value_len as usize).await?;
+                let value = self.read_vlog(file_id, value_offset, value_len as usize, checksum).await?;
                 Ok(Some((GetResult::Present(value), expire_at, ts)))
             }
             Some((value, ts)) => {
@@ -562,7 +564,7 @@ pub enum RawValue {
 /// A stored version before its value-log bytes are read.
 enum Stored {
     Value(Vec<u8>, u64),
-    Pointer { file_id: u32, offset: u64, len: usize, expire_at: u64 },
+    Pointer { file_id: u32, offset: u64, len: usize, expire_at: u64, checksum: u32 },
     Null,
     Tombstone,
 }
@@ -571,8 +573,8 @@ impl From<Value> for Stored {
     fn from(value: Value) -> Self {
         match value {
             Value::Inline(bytes, expire_at) => Stored::Value(bytes, expire_at.unwrap_or(0)),
-            Value::Pointer { file_id, offset, len, expire_at } => {
-                Stored::Pointer { file_id, offset, len, expire_at: expire_at.unwrap_or(0) }
+            Value::Pointer { file_id, offset, len, expire_at, checksum } => {
+                Stored::Pointer { file_id, offset, len, expire_at: expire_at.unwrap_or(0), checksum }
             }
             Value::Null => Stored::Null,
             Value::Tombstone => Stored::Tombstone,
@@ -585,8 +587,8 @@ impl From<CachedValue> for Stored {
         match value {
             CachedValue::Tombstone => Stored::Tombstone,
             CachedValue::Null => Stored::Null,
-            CachedValue::VLogPointer { file_id, value_offset, value_len, expire_at } => {
-                Stored::Pointer { file_id, offset: value_offset, len: value_len as usize, expire_at }
+            CachedValue::VLogPointer { file_id, value_offset, value_len, expire_at, checksum } => {
+                Stored::Pointer { file_id, offset: value_offset, len: value_len as usize, expire_at, checksum }
             }
             value => Stored::Value(value.to_owned_bytes(), value.expire_at()),
         }
@@ -605,10 +607,10 @@ impl RawScan<'_> {
     fn resolve(&self, head: ScanHead<Stored>) -> Result<RawEntry> {
         let (value, expire_at) = match head.meta {
             Stored::Value(bytes, expire_at) => (RawValue::Bytes(bytes), expire_at),
-            Stored::Pointer { file_id, offset, len, expire_at } => {
+            Stored::Pointer { file_id, offset, len, expire_at, checksum } => {
                 let vlog = self.version.vlog.get(&file_id).ok_or(VLogError::UnknownGeneration { id: file_id })?;
-                let bytes = vlog.read(offset, len).map_err(|e| read_failure(vlog, offset, len, e))?;
-                (RawValue::Bytes(bytes), expire_at)
+                let bytes = vlog.read(offset, len).map_err(|e| read_failure(vlog.path(), offset, len, e))?;
+                (RawValue::Bytes(checked_value(vlog.path(), offset, bytes, checksum)?), expire_at)
             }
             Stored::Null => (RawValue::Null, 0),
             Stored::Tombstone => (RawValue::Tombstone, 0),

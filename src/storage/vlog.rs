@@ -40,6 +40,36 @@ pub enum VLogError {
     Open { path: PathBuf, error: std::io::Error },
 }
 
+/// Bytes of the header each generation starts with; its first value follows.
+pub const HEADER_LEN: usize = 16;
+
+const MAGIC: [u8; 8] = *b"LURAVLG\x01";
+
+/// The header of generation `id`: the magic, the id and the CRC-32 of both.
+pub fn header(id: u32) -> [u8; HEADER_LEN] {
+    let mut header = [0; HEADER_LEN];
+    header[..8].copy_from_slice(&MAGIC);
+    header[8..12].copy_from_slice(&id.to_le_bytes());
+    let checksum = crc32fast::hash(&header[..12]);
+    header[12..].copy_from_slice(&checksum.to_le_bytes());
+    header
+}
+
+/// Why `found` is not the header of generation `id`, if it is not.
+fn header_fault(found: &[u8; HEADER_LEN], id: u32) -> Option<String> {
+    let [.., a, b, c, d, _, _, _, _] = *found;
+    let found_id = u32::from_le_bytes([a, b, c, d]);
+    if !found.starts_with(&MAGIC) {
+        Some("unknown format".to_string())
+    } else if *found != header(found_id) {
+        Some("checksum mismatch in the header".to_string())
+    } else if found_id != id {
+        Some(format!("it is generation {found_id}, expected {id}"))
+    } else {
+        None
+    }
+}
+
 /// Append-only Value Log — one generation.
 pub struct VLog {
     /// Write handle; appends write positionally on the engine ring.
@@ -71,15 +101,61 @@ impl VLog {
     /// Opens or creates the canonical vLog, which is always generation 1. A
     /// start creates it only for a new store or after the Janitor deleted it,
     /// see [`refuse_damaged_store`].
-    pub async fn new(path: impl AsRef<Path>) -> Result<Self, VLogError> {
+    pub async fn new(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         Self::open(path, 1).await
     }
 
-    /// Opens or creates the generation `id` vLog at `path`.
+    /// Opens or creates the generation `id` vLog at `path`; fails with
+    /// [`DamagedData`] if the file is not that generation.
     ///
     /// If the file already exists the cursor is positioned at the end so
     /// subsequent appends do not overwrite existing data.
-    pub async fn open(path: impl AsRef<Path>, id: u32) -> Result<Self, VLogError> {
+    pub async fn open(path: impl AsRef<Path>, id: u32) -> anyhow::Result<Self> {
+        let vlog = Self::open_file(path, id).await?;
+        vlog.ensure_header().await?;
+        Ok(vlog)
+    }
+
+    /// [`Self::open`] without a look at the header or writing one.
+    #[cfg(test)]
+    pub(crate) async fn open_unchecked(path: impl AsRef<Path>, id: u32) -> Result<Self, VLogError> {
+        Self::open_file(path, id).await
+    }
+
+    /// Checks the header, or writes it into an empty file. A file without
+    /// one, too short or with zeros in its place, is a generation whose
+    /// creation a crash cut off: no SSTable names a value in it, since a
+    /// flush syncs the value log first.
+    async fn ensure_header(&self) -> anyhow::Result<()> {
+        let failed = |error| VLogError::Open { path: self.path.clone(), error };
+        let len = self.size();
+        let mut found = [0; HEADER_LEN];
+        if len >= HEADER_LEN as u64 {
+            self.reader.read_exact_at(&mut found, 0).map_err(failed)?;
+        }
+        if found != [0; HEADER_LEN] {
+            return match header_fault(&found, self.id) {
+                Some(fault) => {
+                    let what = format!("the value log cannot be read ({fault})");
+                    Err(DamagedData::store_file(&self.path, what).into())
+                }
+                None => Ok(()),
+            };
+        }
+        if len > 0 {
+            tracing::info!(
+                "the value log {} has an incomplete header from an interrupted start; it starts empty",
+                self.path.display()
+            );
+            self.file.set_len(0).map_err(failed)?;
+        }
+        engine_runtime::write_all_at(&self.file, header(self.id).to_vec(), 0).await.map_err(failed)?;
+        engine_runtime::sync(&self.file, true).await.map_err(failed)?;
+        self.offset.store(HEADER_LEN as u64, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn open_file(path: impl AsRef<Path>, id: u32) -> Result<Self, VLogError> {
         let path = path.as_ref().to_path_buf();
         let opened = async {
             let mut options = compio::fs::OpenOptions::new();
@@ -211,7 +287,7 @@ impl VLog {
 
     /// Returns the current logical size of the vLog in bytes.
     ///
-    /// This equals the total number of payload bytes that have been appended,
+    /// This equals the header plus the payload bytes that have been appended,
     /// which the Janitor uses to estimate the dead-byte ratio.
     pub fn size(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
@@ -283,9 +359,10 @@ pub fn refuse_damaged_store(vlog_path: &Path, manifest: &ManifestManager) -> any
     Err(DamagedData::store_file(vlog_path, "the value log is missing, but the store has a manifest").into())
 }
 
-/// The error of a failed read of `len` bytes at `offset`: [`DamagedData`] if
-/// they lie beyond the end of `vlog` or the device cannot read them.
-pub(crate) fn read_failure(vlog: &VLog, offset: u64, len: usize, error: VLogError) -> anyhow::Error {
+/// The error of a failed read of `len` bytes at `offset` of the value log
+/// `path`: [`DamagedData`] if they lie beyond its end or the device cannot
+/// read them.
+pub(crate) fn read_failure(path: &Path, offset: u64, len: usize, error: VLogError) -> anyhow::Error {
     let what = match &error {
         VLogError::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
             format!("a value of {len} bytes at offset {offset} lies beyond the end of the value log")
@@ -295,7 +372,17 @@ pub(crate) fn read_failure(vlog: &VLog, offset: u64, len: usize, error: VLogErro
         }
         _ => return error.into(),
     };
-    DamagedData::store_file(vlog.path(), what).into()
+    DamagedData::store_file(path, what).into()
+}
+
+/// `value`, read at `offset` of the value log `path`; [`DamagedData`] unless
+/// `checksum`, which its pointer carries, is its CRC-32.
+pub(crate) fn checked_value(path: &Path, offset: u64, value: Vec<u8>, checksum: u32) -> anyhow::Result<Vec<u8>> {
+    if crc32fast::hash(&value) == checksum {
+        return Ok(value);
+    }
+    let what = format!("the value of {} bytes at offset {offset} does not match its checksum", value.len());
+    Err(DamagedData::store_file(path, what).into())
 }
 
 #[cfg(test)]
@@ -318,7 +405,7 @@ mod tests {
                 other => panic!("expected Sealed, got {other:?}"),
             }
             assert_eq!(vlog.read(offset, 7).unwrap(), b"payload");
-            assert_eq!(vlog.size(), 7, "the rejected append must not move the cursor");
+            assert_eq!(vlog.size(), 16 + 7, "the rejected append must not move the cursor");
         })
     }
 
@@ -436,11 +523,11 @@ mod tests {
         let path = dir.path().join("vlog");
         let vlog = engine_runtime::block_on(VLog::new(&path)).unwrap();
         let text = |error: VLogError| {
-            let failure = read_failure(&vlog, 7, 5, error);
+            let failure = read_failure(&path, 7, 5, error);
             let damaged = failure.downcast_ref::<DamagedData>().map(|damaged| damaged.path.clone());
             (damaged, failure.to_string())
         };
-        let (damaged, beyond) = text(vlog.read(7, 5).unwrap_err());
+        let (damaged, beyond) = text(vlog.read(12, 5).unwrap_err());
         assert_eq!(damaged.as_deref(), Some(path.as_path()));
         assert!(beyond.contains("a value of 5 bytes at offset 7 lies beyond the end of the value log"), "{beyond}");
         let os_error = |errno| VLogError::Io(std::io::Error::from_raw_os_error(errno));
@@ -516,7 +603,6 @@ mod tests {
             vlog.append(b"prefix before the value").await.unwrap();
             let value: Vec<u8> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
             let offset = vlog.append(&value).await.unwrap();
-            assert_ne!(offset, 0);
             vlog.append(b"suffix after the value").await.unwrap();
 
             let cached = value.len() / 2;

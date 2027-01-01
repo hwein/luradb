@@ -557,25 +557,16 @@ pub(crate) mod tests {
             value_offset: offset,
             value_len: 10,
             expire_at: 0,
+            checksum: 0,
         })
     }
 
     fn tombstone_vp() -> DataBlockValue {
-        DataBlockValue::Pointer(ValuePointer {
-            file_id: 0,
-            value_offset: u64::MAX,
-            value_len: 0,
-            expire_at: 0,
-        })
+        DataBlockValue::Pointer(ValuePointer::TOMBSTONE)
     }
 
     fn null_vp() -> DataBlockValue {
-        DataBlockValue::Pointer(ValuePointer {
-            file_id: 0,
-            value_offset: crate::storage::format::NULL_OFFSET,
-            value_len: 0,
-            expire_at: 0,
-        })
+        DataBlockValue::Pointer(ValuePointer::NULL)
     }
 
     fn encode(user_key: &[u8], ts: u64) -> Vec<u8> {
@@ -669,7 +660,7 @@ pub(crate) mod tests {
     fn test_expired_version_kept_while_it_shadows_an_older_one() -> Result<()> {
         let cfg = CompactionConfig { low_watermark: Some(Timestamp::new(100)), ..Default::default() };
         let expired = DataBlockValue::Pointer(ValuePointer {
-            file_id: 1, value_offset: 100, value_len: 10, expire_at: unix_now() - 100,
+            file_id: 1, value_offset: 100, value_len: 10, expire_at: unix_now() - 100, checksum: 0,
         });
         let entries = vec![
             (encode(b"key1", 150), expired),
@@ -775,7 +766,7 @@ pub(crate) mod tests {
     fn test_expired_value_kept_when_not_bottommost() -> Result<()> {
         let cfg = CompactionConfig { bottommost: false, ..Default::default() };
         let expired = DataBlockValue::Pointer(ValuePointer {
-            file_id: 1, value_offset: 100, value_len: 10, expire_at: 1,
+            file_id: 1, value_offset: 100, value_len: 10, expire_at: 1, checksum: 0,
         });
         let entries = vec![
             (encode(b"key1", 100), expired),
@@ -928,10 +919,10 @@ pub(crate) mod tests {
     fn test_filter_drops_expired_ttl_keeps_unexpired() -> Result<()> {
         let now = unix_now();
         let expired = DataBlockValue::Pointer(ValuePointer {
-            file_id: 1, value_offset: 100, value_len: 10, expire_at: now - 100,
+            file_id: 1, value_offset: 100, value_len: 10, expire_at: now - 100, checksum: 0,
         });
         let unexpired = DataBlockValue::Pointer(ValuePointer {
-            file_id: 1, value_offset: 200, value_len: 10, expire_at: now + 3600,
+            file_id: 1, value_offset: 200, value_len: 10, expire_at: now + 3600, checksum: 0,
         });
         let entries = vec![
             (encode(b"key1", 100), expired),

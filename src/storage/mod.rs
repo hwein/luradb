@@ -9,6 +9,8 @@ pub mod write_failures;
 #[cfg(test)]
 pub(crate) mod test_fault;
 #[cfg(test)]
+pub(crate) mod test_log;
+#[cfg(test)]
 pub(crate) mod test_trace;
 
 use anyhow::Context;

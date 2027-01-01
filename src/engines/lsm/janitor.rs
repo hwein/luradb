@@ -38,7 +38,8 @@ use crate::storage::file_manager::FileManager;
 use crate::storage::format::DataBlockValue;
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata};
 use crate::storage::sstable::{SSTableBuilder, SSTableReader};
-use crate::storage::vlog::{generation_path, read_failure, VLog};
+use crate::storage::vlog::{checked_value, generation_path, read_failure, VLog};
+use crate::storage::DamagedData;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use std::collections::HashMap;
@@ -108,6 +109,15 @@ impl GcStats {
     }
 }
 
+/// A value an SSTable points to, in the order the copy reads them.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LiveValue {
+    file_id: u32,
+    offset: u64,
+    len: u32,
+    checksum: u32,
+}
+
 /// Background garbage collector for the Value Log.
 pub struct Janitor {
     /// The engine's version: the GC reads the vLog generations from it and
@@ -172,6 +182,9 @@ pub struct Janitor {
     resources: Resources,
     /// Cycles skipped for want of disk space.
     space: SpaceWait,
+    /// A cycle found damage. None runs until the next start: each would fail
+    /// on it again and leave another generation behind.
+    found_damage: AtomicBool,
 
     /// Test-only pause point between opening the rebuilt readers and
     /// installing them.
@@ -228,6 +241,7 @@ impl Janitor {
             retired: Mutex::new(Vec::new()),
             resources,
             space: SpaceWait::default(),
+            found_damage: AtomicBool::new(false),
             #[cfg(test)]
             install_hook: None,
             #[cfg(test)]
@@ -293,10 +307,22 @@ impl Janitor {
     /// is below the threshold, or the value log's volume has less free space
     /// than the live values take, the cycle is a no-op. Every run, a skipped
     /// one included, first deletes the retired generations no version holds
-    /// any more.
+    /// any more. After a cycle that failed on damaged data every later one is
+    /// skipped.
     pub async fn run_gc(&self) -> Result<GcStats> {
         self.delete_retired_generations(false).await;
+        if self.found_damage.load(Ordering::Relaxed) {
+            return Ok(GcStats::skipped());
+        }
+        let collected = self.collect().await;
+        if let Some(damaged) = collected.as_ref().err().and_then(|e| e.downcast_ref::<DamagedData>()) {
+            tracing::error!("value log cleanup stops until the next start: {damaged}");
+            self.found_damage.store(true, Ordering::Relaxed);
+        }
+        collected
+    }
 
+    async fn collect(&self) -> Result<GcStats> {
         let (source_ids, vlog_size, memtable_live) = {
             let version = self.version.get();
             let memtable_live: u64 = version.memtables_newest_first().map(|m| m.pointer_bytes()).sum();
@@ -311,7 +337,7 @@ impl Janitor {
                 .collect_live_pointers(&probe)
                 .await?
                 .iter()
-                .map(|(_, _, len)| *len as u64)
+                .map(|value| u64::from(value.len))
                 .sum::<u64>();
         let dead_bytes = vlog_size.saturating_sub(probe_live);
         let dead_ratio = if vlog_size > 0 {
@@ -385,10 +411,10 @@ impl Janitor {
         let mut live = self.collect_live_pointers(&manifest_snapshot).await?;
         // Pointers already in N+1 (a concurrent flush can have landed them in a
         // snapshot table) stay untouched.
-        live.retain(|(file_id, _, _)| source_ids.contains(file_id));
+        live.retain(|value| source_ids.contains(&value.file_id));
         live.sort_unstable();
         // Deduplicate — the same value can be referenced from several SSTables.
-        live.dedup_by_key(|(file_id, offset, _)| (*file_id, *offset));
+        live.dedup_by_key(|value| (value.file_id, value.offset));
 
         let remap = self.copy_live_values(&live, &new_vlog).await?;
 
@@ -483,12 +509,11 @@ impl Janitor {
         self.version.install(|v| v.with_active_vlog(vlog, watermark));
     }
 
-    /// Collects all live value pointers `(file_id, offset, len)` from every
-    /// SSTable.
+    /// Collects the live values every SSTable points to.
     ///
     /// Unreadable tables are skipped so a single bad file cannot stall GC forever.
-    async fn collect_live_pointers(&self, manifest: &Manifest) -> Result<Vec<(u32, u64, u32)>> {
-        let mut live: Vec<(u32, u64, u32)> = Vec::new();
+    async fn collect_live_pointers(&self, manifest: &Manifest) -> Result<Vec<LiveValue>> {
+        let mut live: Vec<LiveValue> = Vec::new();
 
         for level_idx in 0..manifest.levels.len() {
             for meta in manifest.get_level(level_idx) {
@@ -509,7 +534,7 @@ impl Janitor {
     }
 
     /// Collects the live vLog pointers of one SSTable into `live`.
-    fn collect_table_pointers(reader: &SSTableReader, live: &mut Vec<(u32, u64, u32)>) -> Result<()> {
+    fn collect_table_pointers(reader: &SSTableReader, live: &mut Vec<LiveValue>) -> Result<()> {
         for entry in reader.iter() {
             let (_, dbv) = entry?;
             // Only Pointer entries reference the vLog; Inline entries do not.
@@ -517,35 +542,42 @@ impl Janitor {
                 // Skip the tombstone/NULL sentinels (both file_id == 0)
                 // — neither references vLog bytes.
                 if vp.file_id != 0 && vp.value_offset != u64::MAX && vp.value_len > 0 {
-                    live.push((vp.file_id, vp.value_offset, vp.value_len));
+                    live.push(LiveValue {
+                        file_id: vp.file_id,
+                        offset: vp.value_offset,
+                        len: vp.value_len,
+                        checksum: vp.checksum,
+                    });
                 }
             }
         }
         Ok(())
     }
 
-    /// Copies every live value into `target`, returning the
+    /// Copies every live value that matches its checksum into `target`,
+    /// returning the
     /// `(source generation, old offset) → new offset` remap. Keying on the
     /// generation makes the remap collision-free against pointers that already
     /// live in the target generation.
     async fn copy_live_values(
         &self,
-        live: &[(u32, u64, u32)],
+        live: &[LiveValue],
         target: &Arc<VLog>,
     ) -> Result<HashMap<(u32, u64), u64>> {
         let mut remap: HashMap<(u32, u64), u64> = HashMap::with_capacity(live.len());
         let version = self.version.get();
-        for (file_id, old_offset, len) in live {
-            let source = version.vlog.get(file_id).ok_or_else(|| {
+        for &LiveValue { file_id, offset, len, checksum } in live {
+            let source = version.vlog.get(&file_id).ok_or_else(|| {
                 anyhow::anyhow!("live pointer references unknown vLog generation {file_id}")
             })?;
             // On the blocking pool: the values a GC copies are mostly cold.
-            let (vlog, offset, len) = (Arc::clone(source), *old_offset, *len as usize);
+            let (vlog, len) = (Arc::clone(source), len as usize);
             let value = tokio::task::spawn_blocking(move || vlog.read(offset, len))
                 .await?
-                .map_err(|e| read_failure(source, offset, len, e))?;
+                .map_err(|e| read_failure(source.path(), offset, len, e))?;
+            let value = checked_value(source.path(), offset, value, checksum)?;
             let new_offset = target.append(&value).await?;
-            remap.insert((*file_id, *old_offset), new_offset);
+            remap.insert((file_id, offset), new_offset);
         }
         Ok(remap)
     }
@@ -744,14 +776,14 @@ impl Janitor {
 
 /// Live bytes per source generation, one entry per generation (0 when nothing
 /// of it survived).
-fn live_bytes_per_generation(source_ids: &[u32], live: &[(u32, u64, u32)]) -> Vec<(u32, u64)> {
+fn live_bytes_per_generation(source_ids: &[u32], live: &[LiveValue]) -> Vec<(u32, u64)> {
     source_ids
         .iter()
         .map(|id| {
             let bytes = live
                 .iter()
-                .filter(|(file_id, _, _)| file_id == id)
-                .map(|(_, _, len)| *len as u64)
+                .filter(|value| value.file_id == *id)
+                .map(|value| u64::from(value.len))
                 .sum();
             (*id, bytes)
         })
@@ -790,15 +822,21 @@ mod tests {
         let live_val = vec![b'L'; 100];
         let live_off = vlog.append(&live_val).await.unwrap();
         vlog.append(&vec![b'D'; 900]).await.unwrap();
-        assert_eq!(live_off, 0);
-        assert_eq!(vlog.size(), 1000);
+        assert_eq!(live_off, 16);
+        assert_eq!(vlog.size(), 1016);
 
         let file_manager = Arc::new(FileManager::new(dir).await.unwrap());
         let file_id = file_manager.allocate_file_id();
         let mut builder = SSTableBuilder::new(1);
         builder.add(
             b"live-key".to_vec(),
-            ValuePointer { file_id: 1, value_offset: live_off, value_len: 100, expire_at: 0 },
+            ValuePointer {
+                file_id: 1,
+                value_offset: live_off,
+                value_len: 100,
+                expire_at: 0,
+                checksum: crc32fast::hash(&live_val),
+            },
         );
         let sst = builder.finish().unwrap();
         let sst = file_manager.write_sstable(file_id, sst).await.unwrap();
@@ -831,8 +869,8 @@ mod tests {
     }
 
     // A GC pass rolls the vLog into a fresh generation that takes over the
-    // live values and every later append: the live value moves to offset 0
-    // of generation 2, the next append lands right behind it.
+    // live values and every later append: the live value moves behind the
+    // header of generation 2, the next append lands right behind it.
     #[test]
     fn test_gc_moves_live_values_and_later_appends_into_the_new_generation() {
         crate::core::engine_runtime::block_on(async {
@@ -840,8 +878,8 @@ mod tests {
             let fx = gc_fixture(dir.path()).await;
 
             let stats = fx.janitor.run_gc().await.unwrap();
-            assert!(stats.ran, "900/1000 dead bytes must trigger GC");
-            assert_eq!(stats.reclaimed_bytes, 900);
+            assert!(stats.ran, "916/1016 dead bytes must trigger GC");
+            assert_eq!(stats.reclaimed_bytes, 916);
             assert_eq!(stats.new_generation, 2, "live values were copied into 2");
 
             let version = fx.version.get();
@@ -849,12 +887,12 @@ mod tests {
             assert_eq!(active.id(), 2);
             assert_eq!(active.path(), generation_path(&fx.vlog_path, 2));
             assert_eq!(version.vlog_ids(), vec![2]);
-            assert_eq!(active.read(0, 100).unwrap(), fx.live_val);
+            assert_eq!(active.read(16, 100).unwrap(), fx.live_val);
 
-            assert_eq!(active.append(b"AFTER-GC").await.unwrap(), 100);
-            assert_eq!(active.read(100, 8).unwrap(), b"AFTER-GC");
+            assert_eq!(active.append(b"AFTER-GC").await.unwrap(), 116);
+            assert_eq!(active.read(116, 8).unwrap(), b"AFTER-GC");
             let file = std::fs::read(generation_path(&fx.vlog_path, 2)).unwrap();
-            assert_eq!((&file[..100], &file[100..]), (fx.live_val.as_slice(), &b"AFTER-GC"[..]));
+            assert_eq!(file, [&crate::storage::vlog::header(2)[..], &fx.live_val, b"AFTER-GC"].concat());
         })
     }
 
@@ -870,7 +908,7 @@ mod tests {
 
             assert!(fx.janitor.run_gc().await.unwrap().ran);
             assert!(!fx.version.get().vlog.contains_key(&1), "generation 1 is retired");
-            assert_eq!(held.read(0, 100).unwrap(), fx.live_val, "the active generation is 2 now");
+            assert_eq!(held.read(16, 100).unwrap(), fx.live_val, "the active generation is 2 now");
             assert!(fx.vlog_path.exists(), "a holder keeps the file");
 
             drop(held);
@@ -891,14 +929,14 @@ mod tests {
             assert!(fx.janitor.run_gc().await.unwrap().ran);
 
             assert!(matches!(source.append(b"late").await, Err(VLogError::Sealed { id: 1 })));
-            assert_eq!(std::fs::metadata(source.path()).unwrap().len(), 1000, "the source file does not grow");
+            assert_eq!(std::fs::metadata(source.path()).unwrap().len(), 1016, "the source file does not grow");
 
             let active = Arc::clone(&fx.version.get().active_vlog);
             for i in 0..4u64 {
-                assert_eq!(active.append(&[b'T'; 10]).await.unwrap(), 100 + i * 10);
+                assert_eq!(active.append(&[b'T'; 10]).await.unwrap(), 116 + i * 10);
             }
-            assert_eq!(std::fs::metadata(active.path()).unwrap().len(), 140);
-            assert_eq!(active.read(0, 100).unwrap(), fx.live_val);
+            assert_eq!(std::fs::metadata(active.path()).unwrap().len(), 156);
+            assert_eq!(active.read(16, 100).unwrap(), fx.live_val);
         })
     }
 
@@ -916,7 +954,7 @@ mod tests {
             for i in 0..1000 {
                 builder.add(
                     format!("key-{i:04}").into_bytes(),
-                    ValuePointer { file_id: 1, value_offset: i, value_len: 1, expire_at: 0 },
+                    ValuePointer { file_id: 1, value_offset: i, value_len: 1, expire_at: 0, checksum: 0 },
                 );
             }
             let sst = file_manager.write_sstable(file_id, builder.finish().unwrap()).await.unwrap();
@@ -990,18 +1028,24 @@ mod tests {
         )
     }
 
-    /// Writes an SSTable of vLog pointers; `entries` = (key, value_offset, value_len), sorted.
+    /// Writes an SSTable of vLog pointers; `entries` = (key, value_offset, value), sorted.
     async fn write_pointer_sstable(
         file_manager: &Arc<FileManager>,
-        entries: &[(&[u8], u64, u32)],
+        entries: &[(&[u8], u64, &[u8])],
         level: usize,
     ) -> SSTableMetadata {
         let file_id = file_manager.allocate_file_id();
         let mut builder = SSTableBuilder::new(entries.len());
-        for (key, off, len) in entries {
+        for (key, off, value) in entries {
             builder.add(
                 key.to_vec(),
-                ValuePointer { file_id: 1, value_offset: *off, value_len: *len, expire_at: 0 },
+                ValuePointer {
+                    file_id: 1,
+                    value_offset: *off,
+                    value_len: value.len() as u32,
+                    expire_at: 0,
+                    checksum: crc32fast::hash(value),
+                },
             );
         }
         let sst = builder.finish().unwrap();
@@ -1027,7 +1071,7 @@ mod tests {
             vlog.append(&vec![b'D'; 900]).await.unwrap(); // dead_ratio = 0.9
 
             let file_manager = Arc::new(FileManager::new(dir.path()).await.unwrap());
-            let meta = write_pointer_sstable(&file_manager, &[(b"live-key", live_off, 100)], 0).await;
+            let meta = write_pointer_sstable(&file_manager, &[(b"live-key", live_off, &[b'L'; 100])], 0).await;
             let mut manifest = Manifest::new();
             manifest.add_sstable(meta.clone());
             let manifest = Arc::new(RwLock::new(manifest));
@@ -1076,7 +1120,8 @@ mod tests {
     /// MemTable naming `len` vLog bytes of generation 1 from `offset` on.
     fn pointer_memtable(offset: u64, len: usize) -> Arc<MemTable> {
         let memtable = MemTable::new();
-        memtable.set(b"mem-key".to_vec(), Timestamp::new(1), Value::Pointer { file_id: 1, offset, len, expire_at: None });
+        let pointer = Value::Pointer { file_id: 1, offset, len, expire_at: None, checksum: 0 };
+        memtable.set(b"mem-key".to_vec(), Timestamp::new(1), pointer);
         Arc::new(memtable)
     }
 
@@ -1091,7 +1136,7 @@ mod tests {
         vlog.append(&vec![b'M'; 900]).await.unwrap();
 
         let file_manager = Arc::new(FileManager::new(dir.path()).await.unwrap());
-        let meta = write_pointer_sstable(&file_manager, &[(b"sst-key", sst_off, 100)], 0).await;
+        let meta = write_pointer_sstable(&file_manager, &[(b"sst-key", sst_off, &[b'S'; 100])], 0).await;
         let mut manifest = Manifest::new();
         manifest.add_sstable(meta.clone());
         let reader = LsmStorageEngine::open_sstable_reader(&file_manager, meta.file_id, false).await.unwrap();
@@ -1181,12 +1226,12 @@ mod tests {
             let off_a = vlog.append(&val_a).await.unwrap();
             let off_b = vlog.append(&val_b).await.unwrap();
             vlog.append(&vec![b'D'; 800]).await.unwrap(); // dead
-            assert_eq!(vlog.size(), 1000);
+            assert_eq!(vlog.size(), 1016);
 
             let file_manager = Arc::new(FileManager::new(dir.path()).await.unwrap());
-            let l0 = write_pointer_sstable(&file_manager, &[(b"ka", off_a, 100), (b"kb", off_b, 100)], 0).await;
+            let l0 = write_pointer_sstable(&file_manager, &[(b"ka", off_a, &val_a), (b"kb", off_b, &val_b)], 0).await;
             // L1 references the same off_b → dedup must copy it only once.
-            let l1 = write_pointer_sstable(&file_manager, &[(b"kb", off_b, 100)], 1).await;
+            let l1 = write_pointer_sstable(&file_manager, &[(b"kb", off_b, &val_b)], 1).await;
 
             let mut manifest = Manifest::new();
             manifest.add_sstable(l0.clone());
@@ -1217,18 +1262,18 @@ mod tests {
             assert_eq!(stats.live_bytes_by_generation, vec![(1, 200)]);
             assert_eq!(janitor_runs.load(Ordering::Relaxed), 1, "a ran == true cycle must increment janitor_runs");
 
-            // Deduped copy: A at 0, B at 100, nothing else.
+            // Deduped copy: A at 16, behind the header, B at 116, nothing else.
             let swapped = Arc::clone(&version.get().active_vlog);
-            assert_eq!(swapped.size(), 200);
-            assert_eq!(swapped.read(0, 100).unwrap(), val_a);
-            assert_eq!(swapped.read(100, 100).unwrap(), val_b);
+            assert_eq!(swapped.size(), 216);
+            assert_eq!(swapped.read(16, 100).unwrap(), val_a);
+            assert_eq!(swapped.read(116, 100).unwrap(), val_b);
 
             // Both levels rebuilt with pointers remapped into generation 2; old
             // files deleted.
             let m = manifest.read().clone();
             let expectations = [
-                (0, &l0, vec![(b"ka".to_vec(), 0), (b"kb".to_vec(), 100)]),
-                (1, &l1, vec![(b"kb".to_vec(), 100)]),
+                (0, &l0, vec![(b"ka".to_vec(), 16), (b"kb".to_vec(), 116)]),
+                (1, &l1, vec![(b"kb".to_vec(), 116)]),
             ];
             for (level, old, expected) in expectations {
                 let metas = m.get_level(level);

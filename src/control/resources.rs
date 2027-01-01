@@ -1892,7 +1892,11 @@ pub(crate) mod tests {
         let stores = [store(4000), store(4000), store(4000)];
         assert_eq!(conversion_bytes(&stores, 0, |_| true), 500 + 500 + 5000 + 3 * 5 * BLOCK);
         assert_eq!(conversion_bytes(&stores, 300, |_| true), 300 + 500 + 500 + 5000 + 3 * 5 * BLOCK);
-        assert_eq!(conversion_bytes(&stores, 0, |path| path.ends_with("vlog")), 3 * 2 * BLOCK);
+        for (root, blocks) in [("vlog", 2), ("sstables", 3)] {
+            let (needed, on_root) = (3 * blocks * BLOCK, |path: &Path| path.ends_with(root));
+            let sstables = if root == "sstables" { 500 + 500 + 5000 } else { 0 };
+            assert_eq!(conversion_bytes(&stores, 300, on_root), 300 + sstables + needed, "{root}");
+        }
         assert_eq!(conversion_bytes(&stores, 300, |_| false), 0);
     }
 

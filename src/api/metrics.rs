@@ -621,7 +621,9 @@ pub(crate) mod tests {
             let resp = config_response(state).await;
             assert_eq!(resp.status(), StatusCode::OK);
             let body = body_string(resp).await;
-            assert!(!body.contains("MARKER_SECRET"), "admin api_key leaked into the response body");
+            for secret in ["MARKER_SECRET", &crate::auth::hash_api_key("MARKER_SECRET"), "api_key"] {
+                assert!(!body.contains(secret), "{secret} leaked into the response body");
+            }
             assert!(body.contains("root"), "admin name must stay visible");
         })
     }

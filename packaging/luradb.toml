@@ -47,8 +47,7 @@ trusted_uids = []
 name = "admin"
 # Secret of the admin account, sent as a Bearer token:
 # at least 32 characters, unique.
-# Placeholder — postinst replaces it with a random key on first install;
-# the server refuses to start while it is still here.
+# Placeholder — postinst replaces it with a random key on first install; the server refuses to start while it is still here.
 api_key = "@GENERATED_ON_INSTALL@"
 
 # Files of the key-value engine and the system store. Relative paths resolve

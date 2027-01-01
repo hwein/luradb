@@ -1,5 +1,5 @@
-//! The `luradb` program on data its start cannot use: exit code 5, and the
-//! reason once in the log and once on stderr.
+//! The `luradb` program on a start it must refuse: the exit code, and the
+//! reason on stderr and, once the logger runs, in the log.
 
 mod common;
 
@@ -33,16 +33,12 @@ fn damaged_store(dir: &Path) {
     });
 }
 
-#[test]
-fn halted_start_exits_with_code_5_and_reports_the_entry() {
-    let dir = tempfile::TempDir::new().unwrap();
-    damaged_store(dir.path());
-    let config = "[server]\nport = 0\n[json]\nenabled = false\n[rel]\nenabled = true\n[multicore]\nshards = 1\n";
-    std::fs::write(dir.path().join("luradb.toml"), config).unwrap();
-
+/// Starts `luradb` in `dir` with `config`; its exit code, stdout and stderr.
+fn start(dir: &Path, config: &str) -> (Option<i32>, String, String) {
+    std::fs::write(dir.join("luradb.toml"), config).unwrap();
     let mut server = Command::new(env!("CARGO_BIN_EXE_luradb"))
         .args(["--config", "luradb.toml"])
-        .current_dir(dir.path())
+        .current_dir(dir)
         .env_remove("RUST_LOG")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -55,12 +51,37 @@ fn halted_start_exits_with_code_5_and_reports_the_entry() {
     }
     let _ = server.kill();
     let output = server.wait_with_output().unwrap();
-    let (log, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    (output.status.code(), text(&output.stdout), text(&output.stderr))
+}
 
-    assert_eq!(output.status.code(), Some(5), "{log}{stderr}");
+#[test]
+fn halted_start_exits_with_code_5_and_reports_the_entry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    damaged_store(dir.path());
+    let config = "[server]\nport = 0\n[json]\nenabled = false\n[rel]\nenabled = true\n[multicore]\nshards = 1\n";
+    let (code, log, stderr) = start(dir.path(), config);
+
+    assert_eq!(code, Some(5), "{log}{stderr}");
     let reason = "relational catalog entry 'x' of an unknown domain";
     let errors: Vec<&str> = log.lines().filter(|line| line.contains("ERROR")).collect();
     assert!(matches!(errors[..], [error] if error.contains("unusable data in ") && error.contains(reason)), "{log}");
     assert!(stderr.starts_with("Error: unusable data in "), "{stderr}");
     assert_eq!((log.matches(reason).count(), stderr.matches(reason).count()), (1, 1), "{log}{stderr}");
+}
+
+#[test]
+fn halted_start_on_the_placeholder_key_exits_with_code_1_and_creates_no_data() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = "[server]\nport = 0\n[multicore]\nshards = 1\n\
+                  [[auth.admins]]\nname = \"root\"\napi_key = \"@GENERATED_ON_INSTALL@\"\n";
+    let (code, log, stderr) = start(dir.path(), config);
+
+    assert_eq!(code, Some(1), "{log}{stderr}");
+    let reason = "Error: invalid config in luradb.toml: [[auth.admins]] api_key of \"root\" still holds the install \
+                  placeholder";
+    assert!(stderr.starts_with(reason), "{stderr}");
+    assert_eq!(log, "");
+    let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(files, ["luradb.toml"]);
 }

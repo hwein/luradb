@@ -20,9 +20,11 @@ if grep -q '@GENERATED_ON_INSTALL@' "$CONFIG"; then
         exit 1
     fi
     key="${LURADB_ADMIN_KEY:-lura_$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
-    sed -i "s/@GENERATED_ON_INSTALL@/$key/" "$CONFIG"
+    sed -i -e "s/@GENERATED_ON_INSTALL@/$key/" -e '/^# Placeholder/d' "$CONFIG"
     echo "luradb: generated admin api key: $key"
 fi
+# The server process does not inherit the plaintext key.
+unset LURADB_ADMIN_KEY
 
 install -d -o luradb -g luradb -m 0750 /var/lib/luradb /run/luradb
 

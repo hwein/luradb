@@ -379,11 +379,11 @@ impl AuthCache {
 
 /// Reconciles the admin list from config with what is stored in the engine.
 ///
-/// 1. Fails, before anything is removed or written, if a config name belongs
-///    to a user with the `User` role.
+/// 1. Fails, before anything is removed or written, if the name or else the
+///    key of a config entry belongs to a user with the `User` role.
 /// 2. Removes any admin entries in the engine that are no longer in the config.
-/// 3. Upserts all admins from config; an admin already in the cache keeps its
-///    creation time.
+/// 3. Upserts all admins from config; an admin in the cache before the first
+///    write keeps its creation time.
 /// 4. Logs a warning if no admins remain and auth is enabled.
 pub async fn reconcile_admins(
     cache: &AuthCache,
@@ -391,16 +391,21 @@ pub async fn reconcile_admins(
     auth_enabled: bool,
     config_path: &Path,
 ) -> Result<()> {
-    for entry in admins {
-        let stored = cache.get_user_by_name(&entry.name).await;
+    let at = format!("invalid config in {}: [[auth.admins]]", config_path.display());
+    for crate::config::AdminEntry { name, api_key } in admins {
+        let same_name = cache.get_user_by_name(name).await;
         anyhow::ensure!(
-            stored.is_none_or(|user| user.role != UserRole::User),
-            "invalid config in {}: [[auth.admins]] name {:?} belongs to an existing user with the User role; \
-             rename or remove the entry for now, delete the user (DELETE /store-api/auth/users/{{name}}), \
-             then restore the entry and restart",
-            config_path.display(),
-            entry.name
+            same_name.is_none_or(|user| user.role != UserRole::User),
+            "{at} name {name:?} belongs to an existing user with the User role; rename or remove the entry for now, \
+             delete the user (DELETE /store-api/auth/users/{name}), then restore the entry and restart"
         );
+        let same_key = cache.get_user_by_key_hash(api_key.hash()).await;
+        if let Some(user) = same_key.filter(|user| user.role == UserRole::User) {
+            anyhow::bail!(
+                "{at} api_key of {name:?} is the key of the existing user {:?}; give the admin a key of its own",
+                user.name
+            );
+        }
     }
 
     let config_names: std::collections::HashSet<&str> =
@@ -423,7 +428,7 @@ pub async fn reconcile_admins(
 
     // Upsert current admins
     for entry in admins {
-        let stored = cache.get_user_by_name(&entry.name).await;
+        let stored = existing.iter().find(|admin| admin.name == entry.name);
         let record = UserRecord {
             name: entry.name.clone(),
             api_key_hash: entry.api_key.hash().to_string(),
@@ -715,7 +720,7 @@ mod tests {
                 err.to_string(),
                 "invalid config in /etc/luradb/luradb.toml: [[auth.admins]] name \"alice\" belongs to an existing \
                  user with the User role; rename or remove the entry for now, delete the user \
-                 (DELETE /store-api/auth/users/{name}), then restore the entry and restart"
+                 (DELETE /store-api/auth/users/alice), then restore the entry and restart"
             );
             assert_eq!(crate::server::exit_code(&err), 1);
             let alice = cache.get_user_by_name("alice").await.unwrap();
@@ -738,6 +743,58 @@ mod tests {
             let root = cache.get_user_by_name("root").await.unwrap();
             assert_eq!((root.created_at, root.api_key_hash), (1000, hash_api_key(&key)));
             assert!(cache.get_user_by_name("extra").await.unwrap().created_at > 1000);
+        })
+    }
+
+    #[test]
+    fn admin_reconcile_stops_on_the_key_of_a_user() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = test_cache().await;
+            let key = "a".repeat(32);
+            cache.upsert_user(record("alice", &key, UserRole::User, 1)).await.unwrap();
+            cache.upsert_user(record("old", &"o".repeat(32), UserRole::Admin, 1)).await.unwrap();
+            let path = Path::new("/etc/luradb/luradb.toml");
+
+            let admins = [admin("bob", &"b".repeat(32)), admin("root", &key)];
+            let err = reconcile_admins(&cache, &admins, true, path).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "invalid config in /etc/luradb/luradb.toml: [[auth.admins]] api_key of \"root\" is the key of the \
+                 existing user \"alice\"; give the admin a key of its own"
+            );
+            assert_eq!(crate::server::exit_code(&err), 1);
+            let holder = cache.get_user_by_key_hash(&hash_api_key(&key)).await.unwrap();
+            assert_eq!((holder.name.as_str(), holder.role), ("alice", UserRole::User));
+            for name in ["bob", "root"] {
+                assert!(cache.get_user_by_name(name).await.is_none(), "{name}");
+            }
+            assert!(cache.get_user_by_name("old").await.is_some());
+
+            // The name is checked first.
+            let err = reconcile_admins(&cache, &[admin("alice", &key)], true, path).await.unwrap_err();
+            assert!(err.to_string().contains("name \"alice\" belongs to an existing user"), "{err}");
+        })
+    }
+
+    #[test]
+    fn admin_reconcile_keeps_both_creation_times_when_keys_are_swapped() {
+        crate::core::engine_runtime::block_on(async {
+            let (cache, _dir) = test_cache().await;
+            let (a, b) = ("a".repeat(32), "b".repeat(32));
+            cache.upsert_user(record("root", &a, UserRole::Admin, 1000)).await.unwrap();
+            cache.upsert_user(record("ops", &b, UserRole::Admin, 2000)).await.unwrap();
+
+            let admins = [admin("root", &b), admin("ops", &a)];
+            reconcile_admins(&cache, &admins, true, Path::new("/x/luradb.toml")).await.unwrap();
+
+            let fresh = AuthCache::new(Arc::clone(&cache.engine), None);
+            fresh.load_from_engine(&[]).await.unwrap();
+            for cache in [&cache, &fresh] {
+                for (key, name, created_at) in [(&b, "root", 1000), (&a, "ops", 2000)] {
+                    let holder = cache.get_user_by_key_hash(&hash_api_key(key)).await.unwrap();
+                    assert_eq!((holder.name.as_str(), holder.created_at), (name, created_at));
+                }
+            }
         })
     }
 

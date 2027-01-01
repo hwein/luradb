@@ -173,7 +173,13 @@ impl LuraConfig {
 /// Reason and position only: the parser's own display quotes the line, which
 /// may hold a secret.
 fn parse_error_text(path: &Path, content: &str, e: &toml::de::Error) -> String {
-    let reason = format!("Failed to parse {}: {}", path.display(), e.message());
+    // A string in the wrong place, which the message quotes too.
+    let quoted = e.message().strip_prefix("invalid type: string \"");
+    let message = match quoted.and_then(|rest| rest.rsplit_once("\", expected ")) {
+        Some((_, expected)) => format!("invalid type: string, expected {expected}"),
+        None => e.message().to_string(),
+    };
+    let reason = format!("Failed to parse {}: {message}", path.display());
     match e.span() {
         Some(span) => {
             let (line, column) = line_column(content, span.start);
@@ -3821,6 +3827,22 @@ flag = true
         let error = <toml::de::Error as serde::de::Error>::custom("bad value");
         let text = parse_error_text(Path::new("/x/luradb.toml"), "", &error);
         assert_eq!(text, "Failed to parse /x/luradb.toml: bad value");
+    }
+
+    #[test]
+    fn config_parse_error_does_not_quote_a_misplaced_string() {
+        let list = "expected struct AdminEntry at line 2, column 11";
+        for (admins, expected) in [
+            (r#"["SECRET"]"#, format!("invalid type: string, {list}")),
+            (r#"["SECRET\", expected SECRET\\"]"#, format!("invalid type: string, {list}")),
+            (r#""SECRET""#, "invalid type: string, expected a sequence at line 2, column 10".to_string()),
+            ("[7]", format!("invalid type: integer `7`, {list}")),
+        ] {
+            let content = format!("[auth]\nadmins = {admins}\n");
+            let error = LuraConfig::parse(&content).unwrap_err();
+            let text = parse_error_text(Path::new("/x/luradb.toml"), &content, &error);
+            assert_eq!(text, format!("Failed to parse /x/luradb.toml: {expected}"), "{admins}");
+        }
     }
 
     // The key's line stays without a closing quote and a line end, so every

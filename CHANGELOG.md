@@ -92,7 +92,7 @@ All notable changes to LuraDB are documented in this file.
 - Upgraded url to 2.5.9, resolving RUSTSEC-2026-0592.
 - Upgraded serde_json to 1.0.157, resolving RUSTSEC-2026-0649, RUSTSEC-2026-0650 and RUSTSEC-2026-0659.
 - Upgraded pin-project-lite to 0.2.19, replacing a yanked release.
-- **BREAKING** The server refuses to start when an [[auth.admins]] entry has an invalid or duplicate name, the name of a user with the User role, a key shared with another entry, a key shorter than 32 characters or the install placeholder as its key.
+- **BREAKING** The server refuses to start when an [[auth.admins]] entry has an invalid or duplicate name, the name of a user with the User role, a key shared with another entry or a user, a key shorter than 32 characters or the install placeholder as its key.
 - **BREAKING** The container refuses to start with a LURADB_ADMIN_KEY shorter than 32 characters or with characters other than A-Z a-z 0-9 _ - . ~ +.
 - A parse error in the config file names the line and column without quoting the line.
 

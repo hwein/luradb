@@ -17,7 +17,9 @@
 //! 5. Snapshot the manifest and collect the live `(file_id, offset, len)` set.
 //! 6. Copy those values into `N+1`, recording the remap.
 //! 7. Rebuild every snapshot SSTable with the remapped pointers, then sync
-//!    `N+1` and the vLog and SSTable directories before the manifest changes.
+//!    `N+1` and the vLog and SSTable directories before the manifest changes:
+//!    it names the rebuilt tables and lists `N+1` in place of the old
+//!    generations.
 //! 8. Install a version without the old generations and sync the directory
 //!    of the saved manifest; each file is then deleted once no version holds
 //!    its generation any more, so a reader still on an older version keeps
@@ -443,7 +445,8 @@ impl Janitor {
                 Some(lock) => Some(lock.lock().await),
                 None => None,
             };
-            self.apply_manifest_update(&old_file_ids, &new_level_metas);
+            let named = (!remap.is_empty()).then_some(new_id);
+            self.apply_manifest_update(&old_file_ids, &new_level_metas, &source_ids, named);
             self.reload_level_readers().await?
         };
 
@@ -727,11 +730,14 @@ impl Janitor {
     ///
     /// Every rebuild carries the content of a snapshot table and is therefore
     /// older than anything flushed since; L0 is read newest-last, so they go in
-    /// front of what the level gained meanwhile.
+    /// front of what the level gained meanwhile. No table names a value in
+    /// the generations `source_ids` any more; the rebuilt ones may in `named`.
     fn apply_manifest_update(
         &self,
         old_file_ids: &[(usize, u64)],
         new_level_metas: &[Vec<SSTableMetadata>],
+        source_ids: &[u32],
+        named: Option<u32>,
     ) {
         let mut manifest = self.manifest.write();
         for (level, file_id) in old_file_ids {
@@ -740,6 +746,7 @@ impl Janitor {
         for (level, level_metas) in new_level_metas.iter().enumerate() {
             manifest.prepend_sstables(level, level_metas.clone());
         }
+        manifest.update_generations(source_ids, named);
     }
 
     /// Swaps in readers for every level of the current manifest — the rebuilt

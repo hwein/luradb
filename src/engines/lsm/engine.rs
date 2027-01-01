@@ -2254,6 +2254,7 @@ impl LsmStorageEngine {
         let mut smallest_key: Option<Vec<u8>> = None;
         let mut largest_key: Option<Vec<u8>> = None;
         let mut max_timestamp = 0u64;
+        let mut generations = BTreeSet::new();
 
         for (encoded_key, value) in memtable_to_flush.iter() {
             if smallest_key.is_none() || encoded_key < *smallest_key.as_ref().unwrap() {
@@ -2278,16 +2279,15 @@ impl LsmStorageEngine {
                     );
                 }
                 Value::Pointer { file_id, offset, len, expire_at, checksum } => {
-                    builder.add(
-                        encoded_key,
-                        ValuePointer {
-                            value_offset: offset,
-                            expire_at: expire_at.unwrap_or(0),
-                            file_id,
-                            value_len: len as u32,
-                            checksum,
-                        },
-                    );
+                    let pointer = ValuePointer {
+                        value_offset: offset,
+                        expire_at: expire_at.unwrap_or(0),
+                        file_id,
+                        value_len: len as u32,
+                        checksum,
+                    };
+                    generations.extend(pointer.generation());
+                    builder.add(encoded_key, pointer);
                 }
                 Value::Null => builder.add(encoded_key, ValuePointer::NULL),
                 Value::Tombstone => builder.add(encoded_key, ValuePointer::TOMBSTONE),
@@ -2357,6 +2357,7 @@ impl LsmStorageEngine {
                 file_size,
                 max_timestamp,
             });
+            manifest.update_generations(&[], generations);
             manifest.raise_flushed_lsn(memtable_to_flush.lsn_watermark());
         }
 
@@ -9377,6 +9378,150 @@ pub(crate) mod tests {
                 let exported: Vec<_> = exported.map(|entry| (entry.key, entry.value)).collect();
                 assert_eq!(exported, stored.clone().map(|(key, value)| (key, RawValue::Bytes(value))));
             }
+        })
+    }
+
+    fn without_inline_values() -> LsmEngineOptions {
+        LsmEngineOptions {
+            engine: LsmEngineConfig { vlog_inline_threshold: 0, ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    // After a cleanup the store opens without the generation it deleted,
+    // which an empty value still names, and stops without the one that holds
+    // the values.
+    #[test]
+    fn value_log_generation_a_cleaned_store_stops_without_its_values() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let first = dir.path().join("vlog").join("vlog.log");
+            let (second, third) = (generation_path(&first, 2), generation_path(&first, 3));
+            let engine = Arc::new(engine_split_with(dir.path(), without_inline_values()).await.unwrap());
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            engine.put(b"empty", b"").await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            engine.shutdown().await;
+            drop(engine);
+            assert!(!first.exists() && !second.exists());
+
+            let aside = dir.path().join("aside");
+            std::fs::rename(&third, &aside).unwrap();
+            let (path, text) = damage(engine_split_with(dir.path(), without_inline_values()).await.map(drop).unwrap_err());
+            assert_eq!(path, third);
+            assert!(text.contains("the value log is missing, but the store has a manifest"), "{text}");
+            assert!(!first.exists() && !second.exists() && !third.exists());
+
+            std::fs::rename(&aside, &third).unwrap();
+            let engine = engine_split_with(dir.path(), without_inline_values()).await.unwrap();
+            assert_eq!(engine.get(b"a").await.unwrap(), Some(vlog_value(b'a')));
+            assert_eq!(engine.get(b"empty").await.unwrap(), Some(Vec::new()));
+        })
+    }
+
+    // A process that stops after any step of a flush or a cleanup leaves a
+    // store that opens with every value.
+    #[test]
+    fn value_log_generation_a_crash_after_any_step_of_a_flush_or_cleanup_loses_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let (dir, copies) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+            let engine = Arc::new(engine_split_with(dir.path(), without_inline_values()).await.unwrap());
+            let values = [(b"a", vlog_value(b'a')), (b"b", vlog_value(b'b')), (b"c", vlog_value(b'c')), (b"d", Vec::new())];
+            for (key, value) in &values {
+                engine.put(*key, value).await.unwrap();
+            }
+            test_trace::watch_with_copies(dir.path(), copies.path());
+            flush_new_table(&engine).await;
+            engine.put(b"late", &vlog_value(b'l')).await.unwrap();
+            for cycle in 1..=2 {
+                assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+                engine.put(b"late", &vlog_value(cycle)).await.unwrap();
+                engine.compact_level(0).await.unwrap();
+            }
+            let steps = test_trace::steps(dir.path());
+            test_trace::watch(dir.path());
+            for expected in ["delete vlog/vlog.log", "delete vlog/vlog.log.2"] {
+                let deleted = steps.iter().position(|step| step == expected).unwrap();
+                assert_eq!(steps[..deleted].iter().rev().find(|step| !step.starts_with("delete")).unwrap(), "sync sst");
+            }
+            for (n, step) in (1..).zip(&steps) {
+                let opened = engine_split_with(&copies.path().join(n.to_string()), without_inline_values()).await;
+                let engine = opened.unwrap_or_else(|e| panic!("after step {n}, {step}: {e:#}"));
+                for (key, value) in &values {
+                    assert_eq!(engine.get(*key).await.unwrap().as_ref(), Some(value), "after step {n}, {step}");
+                }
+            }
+        })
+    }
+
+    // A manifest from before the list of generations opens as it did, also
+    // without the generation its tables name. Its next save lists what the new
+    // tables name and no more; after a cleanup the list is whole.
+    #[test]
+    fn value_log_generation_a_manifest_without_the_list_starts_and_gets_it() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let sst = dir.path().join("sst");
+            let first = dir.path().join("vlog").join("vlog.log");
+            let (second, aside) = (generation_path(&first, 2), dir.path().join("aside"));
+            let listed = async || {
+                let manifest = ManifestManager::new(dir.path().join("sst")).load().await.unwrap().unwrap();
+                manifest.generations.into_iter().collect::<Vec<_>>()
+            };
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            engine.shutdown().await;
+            drop(engine);
+            drop(engine_split(dir.path()).await.unwrap());
+            assert_eq!(listed().await, [2]);
+            crate::storage::manifest::tests::drop_the_list_of_generations(&sst).await;
+
+            std::fs::rename(&second, &aside).unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"inline", b"v").await.unwrap();
+            flush_new_table(&engine).await;
+            drop(engine);
+            drop(engine_split(dir.path()).await.unwrap());
+            assert_eq!(listed().await, [0; 0]);
+
+            std::fs::rename(&aside, &second).unwrap();
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"b", &vlog_value(b'b')).await.unwrap();
+            flush_new_table(&engine).await;
+            assert_eq!(listed().await, [2]);
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            assert_eq!(listed().await, [3]);
+            drop(engine);
+            let engine = engine_split(dir.path()).await.unwrap();
+            for (key, value) in [(b"a", b'a'), (b"b", b'b')] {
+                assert_eq!(engine.get(key).await.unwrap(), Some(vlog_value(value)));
+            }
+        })
+    }
+
+    // Once a compaction has dropped every table, a cleanup still records that
+    // none names the generation it deletes.
+    #[test]
+    fn value_log_generation_a_cleanup_of_a_store_without_tables_forgets_the_deleted_one() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            engine.delete(b"a").await.unwrap();
+            flush_new_table(&engine).await;
+            // Drops the tombstone, which it keeps without a snapshot.
+            let snapshot = engine.snapshot().await;
+            engine.compact_level(0).await.unwrap();
+            drop(snapshot);
+            assert_eq!(engine.manifest.read().total_sstables(), 0);
+            assert!(engine.build_janitor(gc_always()).run_gc().await.unwrap().ran);
+            assert!(!dir.path().join("vlog").join("vlog.log").exists());
+            drop(engine); // crash
+
+            assert_eq!(engine_split(dir.path()).await.unwrap().get(b"a").await.unwrap(), None);
         })
     }
 

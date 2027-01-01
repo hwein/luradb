@@ -4,7 +4,7 @@
 //! enabling recovery after crashes.
 //!
 //! The file is a log: the magic, then records of a length, a CRC-32 and a
-//! [`ManifestEdit`]. The first record is a snapshot, the change from an empty
+//! [`Record`]. The first record is a snapshot, the change from an empty
 //! manifest; each later one is the change a save made.
 
 use crate::core::engine_runtime::{self, spawn_io};
@@ -14,7 +14,7 @@ use crate::storage::file_manager::parse_sstable_id;
 use crate::storage::{legacy, DamagedData};
 use rkyv::util::AlignedVec;
 use rkyv::{rancor, Archive, Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -152,11 +152,59 @@ impl ManifestEdit {
     }
 }
 
-/// `edit` as a record of the file.
-pub(crate) fn encode_record(edit: &ManifestEdit) -> Result<Vec<u8>> {
-    let payload = rkyv::to_bytes::<rancor::Error>(edit).context("Failed to serialize manifest")?;
+/// What one record holds.
+#[derive(Archive, Serialize, Deserialize)]
+struct Record {
+    edit: ManifestEdit,
+    /// [`Manifest::generations`] once the change is made.
+    generations: Vec<u32>,
+}
+
+/// The size of the archive of a [`ManifestEdit`] or a [`Record`] is a
+/// multiple of this.
+const ARCHIVE_ALIGN: usize = align_of::<rkyv::Archived<ManifestEdit>>();
+
+/// Ends the payload of a [`Record`]. A payload without this byte, whose
+/// length is a multiple of [`ARCHIVE_ALIGN`], is a [`ManifestEdit`] alone:
+/// it was written before the manifest listed the generations.
+const LISTS_GENERATIONS: u8 = 1;
+
+impl Record {
+    fn new(edit: ManifestEdit, manifest: &Manifest) -> Self {
+        Self { edit, generations: manifest.generations.iter().copied().collect() }
+    }
+
+    fn encode(&self) -> Result<Vec<u8>> {
+        let mut payload = rkyv::to_bytes::<rancor::Error>(self).context("Failed to serialize manifest")?;
+        payload.push(LISTS_GENERATIONS);
+        framed(&payload)
+    }
+
+    fn decode(payload: &[u8]) -> std::result::Result<Self, rancor::Error> {
+        let aligned = |archive: &[u8]| {
+            let mut aligned: AlignedVec = AlignedVec::with_capacity(archive.len());
+            aligned.extend_from_slice(archive);
+            aligned
+        };
+        let (archive, end) = payload.split_at(payload.len() - payload.len() % ARCHIVE_ALIGN);
+        if end == [LISTS_GENERATIONS] {
+            return rkyv::from_bytes(&aligned(archive));
+        }
+        Ok(Self { edit: rkyv::from_bytes(&aligned(payload))?, generations: Vec::new() })
+    }
+
+    /// [`ManifestEdit::apply`], and lists the generations.
+    fn apply(self, manifest: &mut Manifest) -> std::result::Result<(), String> {
+        self.edit.apply(manifest)?;
+        manifest.generations = self.generations.into_iter().collect();
+        Ok(())
+    }
+}
+
+/// `payload` behind the header of a record.
+fn framed(payload: &[u8]) -> Result<Vec<u8>> {
     let len = u32::try_from(payload.len()).context("Failed to serialize manifest")?;
-    Ok([&len.to_le_bytes()[..], &crc32fast::hash(&payload).to_le_bytes(), &payload].concat())
+    Ok([&len.to_le_bytes()[..], &crc32fast::hash(payload).to_le_bytes(), payload].concat())
 }
 
 /// A manifest file as [`read_log`] finds it.
@@ -198,11 +246,8 @@ fn read_log(bytes: &[u8]) -> std::result::Result<Log, String> {
         if crc32fast::hash(payload) != checksum {
             return Err(mismatch());
         }
-        let mut aligned: AlignedVec = AlignedVec::with_capacity(len);
-        aligned.extend_from_slice(payload);
-        let edit =
-            rkyv::from_bytes::<ManifestEdit, rancor::Error>(&aligned).map_err(|_| fault("cannot be decoded"))?;
-        edit.apply(&mut log.manifest).map_err(|contradiction| fault(&contradiction))?;
+        let record = Record::decode(payload).map_err(|_| fault("cannot be decoded"))?;
+        record.apply(&mut log.manifest).map_err(|contradiction| fault(&contradiction))?;
         log.end += RECORD_HEADER_LEN + len;
         if n == 1 {
             log.snapshot_len = log.end - MAGIC.len();
@@ -273,12 +318,29 @@ pub struct Manifest {
 
     /// Set while files of the store's previous data format may be left.
     pub upgrade: Option<UpgradeMarks>,
+
+    /// The value log generations that hold values of the tables listed here:
+    /// a start stops if the file of one is gone. Those of tables written
+    /// before the manifest listed any are missing until a cleanup of the
+    /// value log has rewritten these tables.
+    pub generations: BTreeSet<u32>,
 }
 
 impl Manifest {
     /// Creates a new empty manifest.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Takes `gone` off the listed generations and adds `named`, whose files
+    /// and names must be durable. A file of `gone` may go once this is saved.
+    pub fn update_generations(&mut self, gone: &[u32], named: impl IntoIterator<Item = u32>) {
+        let before = self.generations.clone();
+        self.generations.retain(|id| !gone.contains(id));
+        self.generations.extend(named);
+        if self.generations != before {
+            self.version += 1;
+        }
     }
 
     /// The levels without the empty ones at the end.
@@ -425,13 +487,13 @@ impl Durable {
     /// The record that turns the file into `manifest`, and what it then
     /// holds; `None` if it has to be written anew.
     fn append(mut self, manifest: &Manifest) -> Result<Option<(Vec<u8>, Self)>> {
-        let edit = ManifestEdit::between(&self.manifest, manifest);
-        let record = encode_record(&edit)?;
-        self.len += record.len() as u64;
-        let same = edit.apply(&mut self.manifest).is_ok()
+        let record = Record::new(ManifestEdit::between(&self.manifest, manifest), manifest);
+        let encoded = record.encode()?;
+        self.len += encoded.len() as u64;
+        let same = record.apply(&mut self.manifest).is_ok()
             && self.manifest.filled_levels() == manifest.filled_levels()
             && self.manifest.upgrade == manifest.upgrade;
-        Ok((same && !outgrown(self.len, self.snapshot_len)).then_some((record, self)))
+        Ok((same && !outgrown(self.len, self.snapshot_len)).then_some((encoded, self)))
     }
 }
 
@@ -524,11 +586,9 @@ impl ManifestManager {
         Ok(log)
     }
 
-    /// The manifest in `bytes`, the content of its file, if it marks an
-    /// unfinished conversion.
-    pub(crate) fn marked(&self, bytes: &[u8]) -> Result<Option<(Manifest, UpgradeMarks)>> {
-        let manifest = self.parse(bytes)?.manifest;
-        Ok(manifest.upgrade.map(|marks| (manifest, marks)))
+    /// The manifest in `bytes`, the content of its file.
+    pub(crate) fn decode(&self, bytes: &[u8]) -> Result<Manifest> {
+        Ok(self.parse(bytes)?.manifest)
     }
 
     /// Loads the manifest from disk and seeds the stale-save guard from its
@@ -609,7 +669,7 @@ impl ManifestManager {
         let temp_path = self.manifest_path.with_extension("tmp");
         let manifest_path = self.manifest_path.clone();
         let manifest = manifest.clone();
-        let snapshot = encode_record(&ManifestEdit::snapshot(&manifest))?;
+        let snapshot = Record::new(ManifestEdit::snapshot(&manifest), &manifest).encode()?;
 
         // One I/O task from the temporary file to the rename or its removal,
         // holding the guard: it runs to its end even if the caller is
@@ -679,10 +739,75 @@ async fn replace_file(temp_path: &Path, path: &Path, data: Vec<u8>) -> Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    /// `edit` as a record of a file that does not list the generations yet.
+    fn encode_record(edit: &ManifestEdit) -> Result<Vec<u8>> {
+        framed(&rkyv::to_bytes::<rancor::Error>(edit)?)
+    }
+
+    /// Writes the manifest in `dir` as it was before it listed the value log
+    /// generations.
+    pub(crate) async fn drop_the_list_of_generations(dir: &Path) {
+        let manifest = ManifestManager::new(dir).load().await.unwrap().unwrap();
+        let snapshot = encode_record(&ManifestEdit::snapshot(&manifest)).unwrap();
+        std::fs::write(dir.join("MANIFEST"), [&MAGIC[..], &snapshot].concat()).unwrap();
+    }
+
+    // The list goes with every kind of save. A file written without one
+    // loads, and its next save adds the list in a record behind the others.
+    #[test]
+    fn value_log_generation_list_is_part_of_every_save() {
+        let listed = |dir: &TempDir| load_from(dir.path()).unwrap().unwrap().generations.into_iter().collect::<Vec<_>>();
+        let records = |dir: &TempDir| record_ends(&std::fs::read(manifest_file(dir)).unwrap()).len();
+        let dir = TempDir::new().unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = Manifest::new();
+        manifest.add_sstable(meta(1));
+        manifest.update_generations(&[], [1, 3]);
+        block_on_save(&manager, &manifest).unwrap();
+        assert_eq!((listed(&dir), records(&dir)), (vec![1, 3], 1));
+        manifest.update_generations(&[1, 2], [4]);
+        block_on_save(&manager, &manifest).unwrap();
+        assert_eq!((listed(&dir), records(&dir)), (vec![3, 4], 2));
+        let version = manifest.version;
+        manifest.update_generations(&[1], [3]);
+        assert_eq!(manifest.version, version, "nothing to save");
+
+        engine_runtime::block_on(drop_the_list_of_generations(dir.path()));
+        let bytes = std::fs::read(manifest_file(&dir)).unwrap();
+        let manager = ManifestManager::new(dir.path());
+        let mut manifest = engine_runtime::block_on(manager.load()).unwrap().unwrap();
+        assert_eq!((manifest.total_sstables(), manifest.version), (1, version));
+        assert!(manifest.generations.is_empty());
+        manifest.update_generations(&[], [5]);
+        block_on_save(&manager, &manifest).unwrap();
+        assert!(std::fs::read(manifest_file(&dir)).unwrap().starts_with(&bytes));
+        assert_eq!((listed(&dir), records(&dir)), (vec![5], 2));
+    }
+
+    // The list ends in a byte of its own: a record of every length of it
+    // decodes as what it is, and so does one without.
+    #[test]
+    fn value_log_generation_list_tells_a_record_with_it_from_one_without() {
+        for (tables, generations) in [(0, 0), (1, 1), (2, 2), (3, 7), (40, 9)] {
+            let mut manifest = Manifest::new();
+            (0..tables).for_each(|id| manifest.add_sstable(wide_meta(id)));
+            manifest.update_generations(&[], 1..=generations);
+            let edit = || ManifestEdit::snapshot(&manifest);
+            let with = Record::new(edit(), &manifest).encode().unwrap();
+            let without = encode_record(&edit()).unwrap();
+            assert_eq!((with.len() % ARCHIVE_ALIGN, without.len() % ARCHIVE_ALIGN), (1, 0));
+            for (record, listed) in [(with, generations), (without, 0)] {
+                let decoded = Record::decode(&record[RECORD_HEADER_LEN..]).unwrap();
+                assert_eq!(decoded.edit.added.len(), tables as usize);
+                assert_eq!(decoded.generations, (1..=listed).collect::<Vec<_>>());
+            }
+        }
+    }
 
     #[test]
     fn test_manifest_basic() {

@@ -15,10 +15,12 @@ use crate::storage::file_manager::{is_temporary, parse_sstable_id, FileManager};
 use crate::storage::format::{DataBlockValue, ValuePointer};
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata, UpgradeMarks};
 use crate::storage::sstable::{SSTableBuilder, SSTableSummary};
-use crate::storage::vlog::{self, discover_generations, generation_path, read_failure, refuse_damaged_store, VLogError};
+use crate::storage::vlog::{
+    self, discover_generations, generation_path, read_failure, refuse_damaged_store, VLogError, MISSING_VALUE_LOG,
+};
 use crate::storage::{legacy, or_current, sync_dirs, DamagedData};
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -43,7 +45,6 @@ pub(crate) async fn prepare_store(
     sstable_dir: &Path,
 ) -> Result<(Arc<FileManager>, Arc<ManifestManager>)> {
     let manifest = ManifestManager::new(sstable_dir);
-    refuse_damaged_store(vlog_path, &manifest)?;
     convert_store(vlog_path, &manifest).await?;
     // Only now: it hands out the ids above those of the SSTables it finds.
     let files = FileManager::new(sstable_dir).await?;
@@ -52,24 +53,44 @@ pub(crate) async fn prepare_store(
 
 /// Converts the store of `manifest` with its value log at `vlog_path` if it
 /// has the previous format, or finishes a conversion; `None` if there was
-/// nothing to do. Fails with [`DamagedData`] over a manifest of neither
-/// format.
+/// nothing to do. Fails with [`DamagedData`], before it changes anything,
+/// over a manifest of neither format and a store that lacks its manifest or
+/// a value log.
 pub async fn convert_store(vlog_path: &Path, manifest: &ManifestManager) -> Result<Option<UpgradeReport>> {
     let dir = manifest.dir();
-    let Some(bytes) = manifest.read().await? else {
+    let bytes = manifest.read().await?;
+    let current = bytes.as_ref().filter(|bytes| !legacy::is_manifest(bytes));
+    let current = current.map(|bytes| manifest.decode(bytes)).transpose()?;
+    if let Some(current) = &current {
+        refuse_lost_generation(vlog_path, current)?;
+    }
+    refuse_damaged_store(vlog_path, manifest)?;
+    let Some(bytes) = bytes else {
         set_aside_unopenable(vlog_path, dir).await?;
         return Ok(None);
     };
-    let marked = if legacy::is_manifest(&bytes) {
-        Some(write_converted(vlog_path, manifest, &bytes).await?)
-    } else {
-        manifest.marked(&bytes)?
+    let converted = match current {
+        Some(current) => current,
+        None => write_converted(vlog_path, manifest, &bytes).await?,
     };
-    let Some((converted, marks)) = marked else { return Ok(None) };
+    let Some(marks) = converted.upgrade else { return Ok(None) };
     let tables = converted.total_sstables();
     finish(vlog_path, manifest, converted, marks).await?;
     tracing::info!("converted the store in {}: {tables} SSTables", dir.display());
     Ok(Some(UpgradeReport { tables }))
+}
+
+/// Fails with [`DamagedData`] if the file of a generation `manifest` lists is
+/// gone. Until a conversion is finished, it may have the name of a copy.
+fn refuse_lost_generation(vlog_path: &Path, manifest: &Manifest) -> Result<()> {
+    let is_there = |path: &Path| path.try_exists().with_context(|| format!("cannot open the value log {}", path.display()));
+    for &id in &manifest.generations {
+        let path = generation_path(vlog_path, id);
+        if !is_there(&path)? && !(manifest.upgrade.is_some() && is_there(&copy_path(vlog_path, id))?) {
+            return Err(DamagedData::store_file(&path, MISSING_VALUE_LOG).into());
+        }
+    }
+    Ok(())
 }
 
 /// Renames each value log next to `vlog_path` that would not open as its
@@ -194,12 +215,8 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 /// Writes the store of the previous manifest `bytes` in the current format
-/// beside its files, then replaces the manifest; the new one and its marks.
-async fn write_converted(
-    vlog_path: &Path,
-    manifest: &ManifestManager,
-    bytes: &[u8],
-) -> Result<(Manifest, UpgradeMarks)> {
+/// beside its files, then replaces the manifest; the new one.
+async fn write_converted(vlog_path: &Path, manifest: &ManifestManager, bytes: &[u8]) -> Result<Manifest> {
     let dir = manifest.dir();
     let old: legacy::Manifest = serde_json::from_slice(bytes).map_err(|e| manifest.damage(e))?;
     manifest.check_flushed_lsn(old.flushed_lsn)?;
@@ -230,6 +247,7 @@ async fn write_converted(
         first_sstable: ids.first().copied().unwrap_or_else(|| files.allocate_file_id()),
     };
     let mut converted = Vec::with_capacity(count);
+    let mut named = BTreeSet::new();
     for (i, (table, file_id)) in tables.into_iter().zip(ids).enumerate() {
         let path = files.file_path(table.file_id);
         let failed = |e| LsmStorageEngine::sstable_open_error(table.file_id, &path, e);
@@ -237,6 +255,10 @@ async fn write_converted(
         let entries = legacy::table_entries(raw).map_err(failed)?;
         let (logs, base) = (Arc::clone(&logs), vlog_path.to_path_buf());
         let entries = tokio::task::spawn_blocking(move || convert_entries(entries, &logs, &base)).await??;
+        named.extend(entries.iter().filter_map(|(_, value)| match value {
+            DataBlockValue::Pointer(pointer) => pointer.generation(),
+            DataBlockValue::Inline { .. } => None,
+        }));
         let summary = write_table(&files, file_id, entries)
             .await
             .with_context(|| format!("cannot write SSTable file {}", files.file_path(file_id).display()))?;
@@ -259,9 +281,10 @@ async fn write_converted(
         version: old.version,
         flushed_lsn: old.flushed_lsn,
         upgrade: Some(marks),
+        generations: named,
     };
     replace_manifest(manifest, &new).await?;
-    Ok((new, marks))
+    Ok(new)
 }
 
 async fn replace_manifest(manifest: &ManifestManager, new: &Manifest) -> Result<()> {
@@ -893,6 +916,72 @@ pub(crate) mod tests {
                 assert!(!err.is::<DamagedData>(), "{err:#}");
                 let replaced = steps > 5;
                 assert_eq!(std::fs::read(manifest_path(&dir)).unwrap() != old, replaced, "after {steps} steps");
+                assert_collected_store(&dir, &values).await;
+            }
+        })
+    }
+
+    /// Fails unless opening the store in `dir` stops over the value log
+    /// `lost` and leaves every file as it is.
+    async fn assert_stops_over_lost(dir: &TempDir, lost: &Path) {
+        let names = || ["vlog", "sst"].map(|part| file_names(&dir.path().join(part)).unwrap());
+        let manifest = || std::fs::read(manifest_path(dir)).unwrap();
+        let before = (names(), manifest());
+        let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
+        assert_eq!(path, lost);
+        assert!(text.contains("the value log is missing, but the store has a manifest"), "{text}");
+        assert!(text.ends_with(crate::storage::STORE_FILE_REMEDY), "{text}");
+        assert!((names(), manifest()) == before, "a stopped start changes nothing");
+    }
+
+    // After the conversion every value lies in a later generation. Without
+    // it the store does not open, whether or not the first one is there;
+    // with it back every value is, and the empty first one may be away.
+    #[test]
+    fn value_log_generation_a_converted_store_stops_without_its_values() {
+        block_on(async {
+            let dir = fixture("store");
+            drop(engine_split(dir.path()).await.unwrap());
+            let (first, second) = (vlog_path(&dir), generation_path(&vlog_path(&dir), 2));
+            let aside = dir.path().join("aside");
+            std::fs::rename(&second, &aside).unwrap();
+            assert_stops_over_lost(&dir, &second).await;
+            std::fs::remove_file(&first).unwrap();
+            assert_stops_over_lost(&dir, &second).await;
+            // Nothing renames a copy once the conversion is finished.
+            let copy = copy_path(&first, 2);
+            std::fs::write(&copy, b"x").unwrap();
+            assert_stops_over_lost(&dir, &second).await;
+            std::fs::remove_file(&copy).unwrap();
+
+            std::fs::rename(&aside, &second).unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_shared_values(&engine).await;
+            assert_reads(&engine, &[(b"big", Some(&vlog_value(b'b')))]).await;
+        })
+    }
+
+    // A conversion stopped after any of its steps goes on; one whose new
+    // value log is gone by both its names stops before it deletes an old
+    // file.
+    #[test]
+    fn value_log_generation_a_stopped_conversion_goes_on_unless_its_copy_is_lost() {
+        block_on(async {
+            for steps in 1..=13 {
+                let dir = fixture("store-gc");
+                let values = std::fs::read(generation_path(&vlog_path(&dir), 2)).unwrap();
+                test_stop_after(dir.path(), steps);
+                engine_split(dir.path()).await.map(drop).unwrap_err();
+                test_go_on(dir.path());
+
+                let lost = generation_path(&vlog_path(&dir), 4);
+                let found = [copy_path(&vlog_path(&dir), 4), lost.clone()].into_iter().find(|path| path.exists()).unwrap();
+                if steps > 5 {
+                    let aside = dir.path().join("aside");
+                    std::fs::rename(&found, &aside).unwrap();
+                    assert_stops_over_lost(&dir, &lost).await;
+                    std::fs::rename(&aside, &found).unwrap();
+                }
                 assert_collected_store(&dir, &values).await;
             }
         })

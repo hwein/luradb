@@ -3781,6 +3781,32 @@ mod tests {
         });
     }
 
+    // The conversion puts the values of the key-value store into the second
+    // generation: without it neither a start nor the migration runs, and both
+    // leave the store as it is.
+    #[test]
+    fn value_log_generation_lost_after_the_update_stops_the_start_and_the_migration() {
+        let dir = old_data_directory();
+        serve_on(every_engine(&dir), dir.path(), |_| async {});
+        let lost = dir.path().join("shard_0/luradb.vlog.2");
+        let aside = dir.path().join("aside");
+        std::fs::rename(&lost, &aside).unwrap();
+        let files = || ["shard_0", "sstables"].map(|part| snapshot(&dir.path().join(part)));
+        let before = files();
+
+        assert_stops_over(every_engine(&dir), dir.path(), &lost, LOST_VALUE_LOG);
+        assert!(files() == before);
+        let err = migrate_shards(&every_engine(&dir), 2).unwrap_err();
+        assert_exit_5_over(&err, &[&format!("unusable data in {}: {LOST_VALUE_LOG}", lost.display())]);
+        assert!(files() == before);
+
+        std::fs::rename(&aside, &lost).unwrap();
+        serve_on(every_engine(&dir), dir.path(), |addr| async move {
+            let big = request(addr, &get("/store-api/kv/default/keys/big")).await;
+            assert_eq!(big, (200, "clé".repeat(400).into_bytes()));
+        });
+    }
+
     // The migration opens the stores of a disabled engine too, and stops
     // over a damaged one before it moves anything.
     #[test]

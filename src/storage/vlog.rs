@@ -370,9 +370,13 @@ pub fn discover_generations(base: &Path) -> anyhow::Result<Vec<u32>> {
     Ok(ids)
 }
 
+/// What is wrong with a store that lacks the value log its manifest needs.
+pub(crate) const MISSING_VALUE_LOG: &str = "the value log is missing, but the store has a manifest";
+
 /// Fails with [`DamagedData`] if the store has SSTables but no manifest, or a
 /// manifest but neither its canonical value log nor a later generation. Call
-/// it before [`VLog::new`], which would create the missing file.
+/// it before [`VLog::new`], which would create the missing file. Which
+/// generations the SSTables need is in the manifest's list.
 pub fn refuse_damaged_store(vlog_path: &Path, manifest: &ManifestManager) -> anyhow::Result<()> {
     if !manifest.exists()? {
         return manifest.missing_beside_sstables()?.map_or(Ok(()), |damaged| Err(damaged.into()));
@@ -382,7 +386,7 @@ pub fn refuse_damaged_store(vlog_path: &Path, manifest: &ManifestManager) -> any
     if there || discover_generations(vlog_path)?.len() > 1 {
         return Ok(());
     }
-    Err(DamagedData::store_file(vlog_path, "the value log is missing, but the store has a manifest").into())
+    Err(DamagedData::store_file(vlog_path, MISSING_VALUE_LOG).into())
 }
 
 /// The error of a failed read of `len` bytes at `offset` of the value log

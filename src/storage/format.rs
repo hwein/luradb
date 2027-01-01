@@ -44,6 +44,12 @@ impl ValuePointer {
     const fn sentinel(value_offset: u64) -> Self {
         Self { value_offset, expire_at: 0, file_id: 0, value_len: 0, checksum: 0 }
     }
+
+    /// The value log generation that holds the value's bytes; `None` without
+    /// any, as for an empty value, whose generation may be gone.
+    pub fn generation(&self) -> Option<u32> {
+        (self.file_id != 0 && self.value_len > 0).then_some(self.file_id)
+    }
 }
 
 #[derive(Archive, Deserialize, Serialize, Debug, PartialEq, Copy, Clone)]
@@ -341,6 +347,15 @@ mod tests {
         .concat();
         assert_eq!(rkyv::to_bytes::<rancor::Error>(&pointer).unwrap().as_slice(), expected);
         assert_eq!(std::mem::size_of::<ValuePointer>(), 32);
+    }
+
+    #[test]
+    fn value_log_generation_of_a_pointer_to_no_bytes_is_none() {
+        let pointer = |file_id, value_len| ValuePointer { value_offset: 16, expire_at: 0, file_id, value_len, checksum: 0 };
+        assert_eq!(pointer(3, 1).generation(), Some(3));
+        for no_bytes in [pointer(3, 0), pointer(0, 1), ValuePointer::TOMBSTONE, ValuePointer::NULL] {
+            assert_eq!(no_bytes.generation(), None, "{no_bytes:?}");
+        }
     }
 
     // 5. Mmap-backed CachedBlock slices the mapped file.

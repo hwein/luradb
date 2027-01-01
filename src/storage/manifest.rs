@@ -915,9 +915,12 @@ mod tests {
             let mut dropped = Box::pin(manager.save(&newer));
             assert!(futures::poll!(dropped.as_mut()).is_pending(), "the first poll starts the I/O");
             drop(dropped);
-            while !temp_dir.path().join("MANIFEST").exists() {
-                compio::time::sleep(Duration::from_millis(1)).await;
-            }
+            let written = async {
+                while !temp_dir.path().join("MANIFEST").exists() {
+                    compio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            compio::time::timeout(Duration::from_secs(10), written).await.expect("the dropped save wrote no manifest");
             manager.save(&stale).await
         })?;
 

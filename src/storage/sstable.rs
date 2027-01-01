@@ -683,11 +683,10 @@ impl SSTableReader {
         let blocks = self.iter_blocks(self.prefix_blocks(&prefix));
         // The start block may open before the range: those entries are
         // skipped. An error is passed on wherever it comes up.
-        let in_range = move |entry: &Result<(&[u8], DataBlockValue)>| {
-            entry.as_ref().map_or(true, |(key, _)| key.starts_with(&prefix))
-        };
-        let before = in_range.clone();
-        let range_entries = blocks.skip_while(move |entry| !before(entry)).take_while(in_range);
+        let range_prefix = prefix.clone();
+        let range_entries = blocks
+            .skip_while(move |entry| entry.as_ref().is_ok_and(|(key, _)| !key.starts_with(&prefix)))
+            .take_while(move |entry| entry.as_ref().map_or(true, |(key, _)| key.starts_with(&range_prefix)));
 
         range_entries.filter_map(move |entry| {
             let (encoded_key, dbv) = match entry {

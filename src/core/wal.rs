@@ -56,6 +56,15 @@ pub(crate) fn parse_header(header: &[u8; WAL_HEADER_LEN as usize]) -> Option<Hea
         .then(|| Header { start_lsn: u64::from_be_bytes(start.try_into().expect("8 bytes")), checked })
 }
 
+/// Whether a file of `len` bytes that starts with `head`, at most a header's
+/// length of it, holds nothing but what a crash leaves of a header: no byte,
+/// a part of one of this version or of the previous one, or zeros.
+pub(crate) fn is_unfinished_header(head: &[u8], len: u64) -> bool {
+    let magic = &head[..head.len().min(WAL_MAGIC.len())];
+    let torn = len < WAL_HEADER_LEN && [WAL_MAGIC, UNCHECKED_WAL_MAGIC].iter().any(|whole| whole.starts_with(magic));
+    torn || (len <= WAL_HEADER_LEN && head.iter().all(|byte| *byte == 0))
+}
+
 /// The bytes [`frame_record`] adds to a record.
 pub(crate) const RECORD_FRAME_LEN: usize = 25;
 /// Those of them before the record.
@@ -104,8 +113,14 @@ impl Frame {
 
     /// Whether `record`, [`Self::size`] bytes, is as it was written.
     fn is_intact(&self, record: &[u8]) -> bool {
+        self.is_intact_behind(0, record)
+    }
+
+    /// Whether `record` is as it was written but for at most the first
+    /// `lost` bytes of its checksum.
+    fn is_intact_behind(&self, lost: usize, record: &[u8]) -> bool {
         let Some((end, checked)) = record[4..].split_last() else { return false };
-        *end == RECORD_END && crc32fast::hash(checked) == self.crc
+        *end == RECORD_END && crc32fast::hash(checked).to_be_bytes()[lost..] == self.crc.to_be_bytes()[lost..]
     }
 }
 
@@ -414,19 +429,24 @@ impl WalReader {
     }
 
     /// Opens the next segment, `path`; its header must start at the last LSN
-    /// of the segment before, or of none for the first.
+    /// of the segment before, or of none for the first. The last one with an
+    /// unfinished header reads as ended.
     async fn open_segment(&mut self, path: PathBuf) -> Result<(), WalError> {
         let first = self.segment.is_none();
         self.segment = Some(path.clone());
         self.path = path;
         let mut file = BufReader::with_capacity(RECOVERY_READ_BUFFER, File::open(&self.path).await?);
-        let header = read_next::<{ WAL_HEADER_LEN as usize }>(&mut file).await?;
-        let Some(Header { start_lsn, checked }) = header.as_ref().and_then(parse_header) else {
+        (self.at, self.end) = (WAL_HEADER_LEN, file.get_ref().metadata().await?.len());
+        let mut head = Vec::new();
+        (&mut file).take(WAL_HEADER_LEN).read_to_end(&mut head).await?;
+        if self.rest.is_empty() && is_unfinished_header(&head, self.end) {
+            return Ok(());
+        }
+        let Some(Header { start_lsn, checked }) = head.first_chunk().and_then(parse_header) else {
             return Err(invalid_data("the segment has no header of this version"));
         };
         self.start_at(start_lsn)?;
         self.framing = if checked { Framing::Checked } else { Framing::Lsn };
-        (self.at, self.end) = (WAL_HEADER_LEN, file.get_ref().metadata().await?.len());
         if first {
             (self.lsns_continue, self.max_lsn) = (true, start_lsn);
         } else if start_lsn != self.max_lsn {
@@ -582,11 +602,11 @@ impl WalReader {
     ///
     /// A crash hits only the last write of the last segment, the one not
     /// confirmed yet: the hub starts a write only once the one before it is
-    /// synced, and leaves a segment only with a safe end. An intact write
-    /// behind the record proves that the record's own was confirmed. A later
-    /// record of the same write proves nothing, as the pages of a write reach
-    /// the disk in any order, nor does one up to the header's LSN, the rest
-    /// of a cut back.
+    /// synced, and leaves a segment only with a safe end. An intact record of
+    /// a write that starts behind the record proves that the record's own was
+    /// confirmed. A later record of the same write proves nothing, as the
+    /// pages of a write reach the disk in any order, nor does one up to the
+    /// header's LSN, the rest of a cut back.
     async fn end_at_unreadable_record(&mut self) -> Result<(), WalError> {
         let at = self.at;
         if !self.rest.is_empty() {
@@ -684,7 +704,8 @@ pub async fn recover(path: impl AsRef<Path>) -> Result<WalReader, WalError> {
 }
 
 /// Opens the log directory `dir` for recovery: its segments, oldest first,
-/// read as one log. A missing directory reads as an empty log; a segment
+/// read as one log. A missing directory reads as an empty log, as does a
+/// single segment with a header a crash left unfinished; any other segment
 /// without the header of this version or the previous one fails the read, as
 /// do, in one of the previous version, a torn record and a start other than
 /// the end of the segment before. Each error names the segment.
@@ -821,14 +842,16 @@ async fn read_from(file: &mut LogReader, at: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// Where behind the first of `bytes`, which start at byte `at` of their
-/// file, a write starts whose first record is intact and has an LSN above
-/// `start_lsn`. Every byte is tried: a damaged length hides no write.
+/// file, a write starts that holds an intact record with an LSN above
+/// `start_lsn`, be it its first one or not. Every byte is tried: a damaged
+/// length hides no record.
 fn later_write(bytes: &[u8], at: u64, start_lsn: u64) -> Option<u64> {
     (1..bytes.len()).find_map(|skip| {
-        let (bytes, write) = (&bytes[skip..], at + skip as u64);
+        let (bytes, record_at) = (&bytes[skip..], at + skip as u64);
         let frame = Frame::parse(bytes.first_chunk()?);
         let record = bytes.get(..frame.size())?;
-        (frame.write == write && frame.lsn > start_lsn && frame.is_intact(record)).then_some(write)
+        let later = (at + 1..=record_at).contains(&frame.write);
+        (later && frame.lsn > start_lsn && frame.is_intact(record)).then_some(frame.write)
     })
 }
 
@@ -846,8 +869,9 @@ fn is_cut_off(unread: &[u8], at: u64) -> bool {
     let zeros = |bytes: &[u8]| bytes.iter().all(|byte| *byte == 0);
     let to_next_sector = SECTOR - at as usize % SECTOR;
     let (first, others) = unread.split_at(to_next_sector.min(unread.len()));
-    // Zeros over checksum and length: no record has the length 0.
-    if first.len() >= 8 && zeros(first) {
+    // Zeros over the whole checksum, or over a part of it and nothing else of
+    // the record is wrong.
+    if zeros(first) && (first.len() >= 4 || is_first_intact_behind(first.len(), unread)) {
         return true;
     }
     let mut sectors = others.chunks_exact(SECTOR);
@@ -857,9 +881,18 @@ fn is_cut_off(unread: &[u8], at: u64) -> bool {
     sectors.any(zeros) || (zeros(last) && ends.iter().any(|end| *end >= unread.len() - last.len()))
 }
 
+/// Whether the record `unread` starts with lies in it and is as it was
+/// written but for at most the first `lost` bytes of its checksum.
+fn is_first_intact_behind(lost: usize, unread: &[u8]) -> bool {
+    let Some(frame) = unread.first_chunk().map(Frame::parse) else { return false };
+    unread.get(..frame.size()).is_some_and(|record| frame.is_intact_behind(lost, record))
+}
+
 /// Where the end byte of each record in `unread` must be, by the lengths in
 /// their frames, as long as `unread` holds checksum and length of the next;
-/// the last one can lie behind `unread`.
+/// the last one can lie behind `unread`. Any other byte there than
+/// [`RECORD_END`] or the zero of one never written shows that the length is
+/// wrong: nothing tells where a further record starts.
 fn end_bytes(unread: &[u8]) -> Vec<usize> {
     let (mut ends, mut record) = (Vec::new(), 0);
     // Each round passes at least one byte.
@@ -867,6 +900,9 @@ fn end_bytes(unread: &[u8]) -> Vec<usize> {
         let Some(len) = unread.get(record + 4..record + 8) else { break };
         let end = record + RECORD_HEAD_LEN + u32::from_be_bytes(len.try_into().expect("4 bytes")) as usize;
         ends.push(end);
+        if unread.get(end).is_some_and(|byte| ![0, RECORD_END].contains(byte)) {
+            break;
+        }
         record = end + 1;
     }
     ends
@@ -2447,6 +2483,39 @@ mod tests {
         })
     }
 
+    // A crash while the only segment was cut back left no header, a part of
+    // one or zeros: the log reads as empty. Any other start of a segment, or
+    // one before further records, still fails the read.
+    #[test]
+    fn wal_chain_an_unfinished_header_of_the_only_segment_reads_as_an_empty_log() {
+        crate::core::engine_runtime::block_on(async {
+            let (header, previous) = (wal_header(7), unchecked_header(7));
+            let unfinished = [&[][..], &[0; 5], &[0; 16], &header[..3], &header[..8], &header[..15], &previous[..8], &previous[..15]];
+            for head in unfinished {
+                let dir = TempDir::new().unwrap();
+                let log = write_segments(&dir, &[head.to_vec()]);
+                assert_eq!(read_to_its_end(&log).await, (vec![], None), "{head:?}");
+                assert_eq!(std::fs::read(segment_path(&log, 1)).unwrap(), head);
+            }
+
+            let records = log_behind(&wal_header(0), &[1]);
+            let only = |head: &[u8]| vec![head.to_vec()];
+            for segments in [
+                only(&[0; 17]),
+                only(b"LURAWAL\x05"),
+                only(b"LURAWAL\x05\0\0\0\0\0\0\0\0"),
+                only(&PREVIOUS_WAL_MAGIC),
+                vec![header[..11].to_vec(), records.clone()],
+                vec![vec![], records],
+            ] {
+                let dir = TempDir::new().unwrap();
+                let err = recover_all(write_segments(&dir, &segments)).await.unwrap_err();
+                assert!(matches!(err, WalError::Io(_)), "{err}");
+                assert!(err.to_string().contains("00000001.wal: the segment has no header of this version"), "{err}");
+            }
+        })
+    }
+
     // Recovery reads the log of an earlier version a migration left beside
     // the directory first, then the segments.
     #[test]
@@ -2571,6 +2640,11 @@ mod tests {
                 (100, zeroed(two_writes(100, 1536), 1024..1536)),
                 (100, zeroed(two_writes(100, 2200), 100..512)),
                 (504, zeroed(two_writes(504, 2200), 504..512)),
+                (505, zeroed(two_writes(505, 705), 505..512)),
+                (508, flipped(zeroed(two_writes(508, 708), 508..512), 600)),
+                (509, zeroed(two_writes(509, 709), 509..512)),
+                (510, zeroed(two_writes(510, 710), 510..512)),
+                (511, zeroed(two_writes(511, 711), 511..512)),
                 (512, zeroed(two_writes(512, 2200), 512..1024)),
                 (100, zeroed(two_writes(100, 1124), 1024..1124)),
                 (100, zeroed(two_writes(100, 1025), 1024..1025)),
@@ -2618,9 +2692,20 @@ mod tests {
             for end in 1024 + 1..=1024 + 16 {
                 damaged(flipped(two_writes(100, end), 100 + value), &failed(100, 1)).await;
             }
-            // Too few zeros to cover checksum and length, and zeros no end
-            // byte must lie in.
-            damaged(zeroed(two_writes(505, 705), 505..512), &failed(505, 1)).await;
+            // Zeros over a part of the checksum, and more than them is wrong.
+            for at in 509..512 {
+                let unwritten = zeroed(two_writes(at, 712), at..512);
+                for wrong in [512, at + value, 711] {
+                    damaged(flipped(unwritten.clone(), wrong), &failed(at, 1)).await;
+                }
+                damaged(flipped(two_writes(at, 712), at), &failed(at, 1)).await;
+            }
+            // A length too small, behind which the value reads as a length
+            // beyond the end of the file.
+            let mut too_short = two_writes(100, 300);
+            too_short[107] -= 100;
+            damaged(too_short, &failed(100, 1)).await;
+            // Zeros no end byte must lie in.
             let behind = [flipped(two_writes(100, 1024), 100 + value), vec![0; 3]].concat();
             damaged(behind, &failed(100, 1)).await;
 
@@ -2634,6 +2719,10 @@ mod tests {
             let mut too_long = log;
             too_long[w1 + 4..w1 + 8].fill(0xFF);
             damaged(too_long, &behind(w1, w2)).await;
+            // The later write's first record is gone, its second one is not.
+            let third = one_write(900, &[(3, &set_record(b"k", &[b'v'; 200])), (4, &one)]);
+            let log = [two_writes(68, 900), third].concat();
+            damaged(zeroed(log, 512..1024), &behind(68, 900)).await;
 
             let mut extra = one.clone();
             extra.push(b'x');
@@ -2647,6 +2736,67 @@ mod tests {
             let what = "the record at byte 16 is unreadable, but only the last segment can end in an unfinished write";
             assert_damaged(&log, &segment_path(&log, 1), what).await;
         })
+    }
+
+    // Every sector of the write a crash hit is written or not, and the file
+    // ends with it or at any sector edge in it: the read hands out the writes
+    // before it and the first records of it, unchanged.
+    #[test]
+    fn wal_checksum_no_state_a_crash_leaves_is_damage() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let shapes: [&[usize]; 5] = [&[1], &[700], &[1100], &[1, 2, 3], &[300, 5, 600]];
+            for at in [400, 488, 500].into_iter().chain(504..=513) {
+                for lens in shapes {
+                    let values: Vec<Vec<u8>> = lens.iter().map(|len| vec![b'v'; *len]).collect();
+                    let records: Vec<Vec<u8>> = values.iter().map(|value| set_record(b"k", value)).collect();
+                    let numbered: Vec<(u64, &[u8])> = (2..).zip(records.iter().map(Vec::as_slice)).collect();
+                    let first = vec![b'v'; at - WAL_HEADER_LEN as usize - SET_IN_FRAME];
+                    let log = [log_of(&[(1, &set_record(b"k", &first))]), one_write(at as u64, &numbered)].concat();
+                    let expected: Vec<_> = (1..).zip(std::iter::once(&first).chain(&values).map(|v| set_entry(b"k", v))).collect();
+
+                    let sectors = at / SECTOR..log.len().div_ceil(SECTOR);
+                    for unwritten in 0..1usize << sectors.len() {
+                        let mut state = log.clone();
+                        for (_, sector) in sectors.clone().enumerate().filter(|(bit, _)| unwritten >> bit & 1 == 1) {
+                            state[at.max(sector * SECTOR)..log.len().min((sector + 1) * SECTOR)].fill(0);
+                        }
+                        for end in sectors.clone().map(|sector| log.len().min((sector + 1) * SECTOR)) {
+                            let what = format!("write of {lens:?} at {at}, sectors {unwritten:b} unwritten, end {end}");
+                            let read = recover_all(write_log(&dir, &state[..end])).await;
+                            let entries = read.unwrap_or_else(|e| panic!("{what}: {e}")).entries;
+                            assert!(!entries.is_empty() && expected.starts_with(&entries), "{what}: {} entries", entries.len());
+                            assert!(unwritten > 0 || end < log.len() || entries == expected, "{what}");
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    // A record proves a later write if its write starts behind the unreadable
+    // record and not behind itself.
+    #[test]
+    fn wal_checksum_a_later_write_starts_between_the_unreadable_record_and_its_own() {
+        for (write, later) in [(16, None), (17, Some(17)), (100, Some(100)), (101, None)] {
+            let bytes = [vec![b'v'; 100 - 16], one_write(write, &[(2, b"k")])].concat();
+            assert_eq!(later_write(&bytes, 16, 1), later, "{write}");
+            assert_eq!(later_write(&bytes, 16, 2), None, "{write}");
+        }
+    }
+
+    // The chain of records goes on behind an end byte that is there or was
+    // never written, not behind any other.
+    #[test]
+    fn wal_checksum_end_bytes_follow_the_records_up_to_a_wrong_one() {
+        let records = one_write(0, &[(1, b"abc"), (2, b"de")]);
+        assert_eq!(records.len(), 55);
+        assert_eq!(end_bytes(&records), [27, 54]);
+        assert_eq!(end_bytes(&zeroed(records.clone(), 27..28)), [27, 54]);
+        assert_eq!(end_bytes(&flipped(records.clone(), 27)), [27]);
+        assert_eq!(end_bytes(&records[..36]), [27, 54], "checksum and length are there");
+        assert_eq!(end_bytes(&records[..35]), [27]);
+        assert_eq!(end_bytes(&records[..27]), [27]);
     }
 
     #[test]
@@ -2772,8 +2922,12 @@ mod tests {
                 |lsn: u64| format!("the segment starts after LSN {lsn}, but the segment before it ends at LSN 2");
             let two = [&wal_header(0)[..], &writes_from(16, &[(3, &record), (4, &record)])].concat();
             let third = log_of(&[(4, &record)]);
+            let later = [one(), one_write(one().len() as u64, &[(4, &record), (5, &record)])].concat();
+            let later_start = one().len();
+            let later = zeroed(later, later_start..later_start + RECORD_FRAME_LEN);
             for (segments, start) in [
                 (vec![first(), two], 0),
+                (vec![first(), later], 0),
                 (vec![first(), log_of(&[(6, &record)])], 5),
                 (vec![first(), one(), third], 0),
             ] {

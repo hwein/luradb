@@ -13,8 +13,8 @@
 //! (async backpressure) and await the result over a tokio `oneshot`.
 
 use crate::core::wal::{
-    frame_record, log_location, missing_segment, parse_header, segment_path, segments_in, wal_header, Header,
-    MIGRATING_SUFFIX, UNCHECKED_WAL_MAGIC, WAL_HEADER_LEN, WAL_MAGIC,
+    frame_record, is_unfinished_header, log_location, missing_segment, parse_header, segment_path, segments_in,
+    wal_header, Header, MIGRATING_SUFFIX, WAL_HEADER_LEN,
 };
 #[cfg(test)]
 use crate::storage::test_trace;
@@ -1667,15 +1667,11 @@ fn do_wal_truncate(state: &mut StorageState, engine: WalTarget) -> Result<()> {
 /// zeros in its place. Returns the header of the log, `None` for a log of
 /// any other format, which stays as it is.
 pub(crate) fn ensure_header(file: &File) -> std::io::Result<Option<Header>> {
-    let file_len = file.metadata()?.len();
-    let mut head = [0; WAL_HEADER_LEN as usize];
-    let len = file_len.min(WAL_HEADER_LEN) as usize;
-    file.read_exact_at(&mut head[..len], 0)?;
-    let magic = &head[..len.min(WAL_MAGIC.len())];
-    let torn = len < head.len() && [WAL_MAGIC, UNCHECKED_WAL_MAGIC].iter().any(|whole| whole.starts_with(magic));
-    let zeros = file_len <= WAL_HEADER_LEN && head == [0; WAL_HEADER_LEN as usize];
-    if !torn && !zeros {
-        return Ok(parse_header(&head));
+    let len = file.metadata()?.len();
+    let mut head = vec![0; len.min(WAL_HEADER_LEN) as usize];
+    file.read_exact_at(&mut head, 0)?;
+    if !is_unfinished_header(&head, len) {
+        return Ok(head.first_chunk().and_then(parse_header));
     }
     // A header goes only into a file without records, so writing it again
     // loses nothing.
@@ -1927,7 +1923,9 @@ impl Drop for TestHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::wal::{self, one_write, unchecked_frames, writes_from, WalEntry, WriteAheadLog, RECORD_FRAME_LEN};
+    use crate::core::wal::{
+        self, one_write, unchecked_frames, writes_from, WalEntry, WriteAheadLog, RECORD_FRAME_LEN, UNCHECKED_WAL_MAGIC,
+    };
     use crate::engines::lsm::engine::{LsmEngineOptions, LsmStorageEngine};
     use crate::engines::StorageEngine;
     use crate::storage::file_manager::FileManager;
@@ -2541,8 +2539,8 @@ mod tests {
             answer_in_time(json.into_iter().next().unwrap())
         });
         let kv_waited = matches!(kv[0].try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        // The prefill and the key-value record in its frame.
-        reader.read_exact(&mut vec![0; filled + 26]).unwrap();
+        // The prefill alone: the key-value record then fits into the pipe.
+        reader.read_exact(&mut vec![0; filled]).unwrap();
         let kv_answered = answer_in_time(kv.remove(0)).is_some();
         tx.try_send(IoRequest::Shutdown).unwrap();
         hub.join().unwrap();
@@ -2569,7 +2567,7 @@ mod tests {
 
         assert!(must_abort(&state, true));
         assert!(!must_abort(&state, false));
-        reader.read_exact(&mut vec![0; filled + 26]).unwrap();
+        reader.read_exact(&mut vec![0; filled]).unwrap();
         while turn(&mut state) {}
         assert!(!must_abort(&state, true));
     }
@@ -3428,14 +3426,15 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let wals = wal_paths(dir.path(), &[WalTarget::Kv]);
         let mut state = small_segments(&wals, 16);
-        for record in [b"one", b"two", b"six"] {
+        for record in [b"one", b"two", b"six", b"ten"] {
             append_all(&mut state, WalTarget::Kv, &[record]);
         }
         drop(state);
 
         let mut state = small_segments(&wals, 16);
-        assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), [(1, 44, 1), (2, 44, 2), (3, 44, 2)]);
-        assert_eq!(state.wals[0].segment, 3);
+        let expected = [(1, 44, 1), (2, 44, 2), (3, 44, 3), (4, 44, 3)];
+        assert_eq!(listed(&segments(&mut state, WalTarget::Kv)), expected);
+        assert_eq!(state.wals[0].segment, 4);
     }
 
     // Each record's frame holds where its write starts, in the segment the

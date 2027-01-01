@@ -926,6 +926,37 @@ mod tests {
         assert_eq!(after, before);
     }
 
+    /// A crash while a log was cut back leaves its segment empty, with zeros
+    /// for a header or with a part of one: no record waits in it, and the
+    /// change goes through. A foreign header stops the tool.
+    #[test]
+    fn wal_checksum_migrate_shards_takes_an_unfinished_header_for_an_empty_log() {
+        let dir = tempfile::TempDir::new().unwrap();
+        serve(config(dir.path(), 1), |addr| async move { fill(addr, &two_domains()).await });
+        let before = serve(config(dir.path(), 1), |addr| async move { observe(addr, &two_domains()).await });
+        let log = PathBuf::from(config(dir.path(), 1).storage.wal_path);
+        let read_log = || crate::core::engine_runtime::block_on(unflushed_log(&log));
+        let segment = last_segment(&log);
+
+        std::fs::write(&segment, b"FOREIGN!\0\0\0\0\0\0\0\0").unwrap();
+        for err in [read_log().unwrap_err(), migrate_shards(&config(dir.path(), 0), 2).unwrap_err()] {
+            assert!(format!("{err:#}").contains("the segment has no header of this version"), "{err:#}");
+            assert_eq!(crate::server::exit_code(&err), 1);
+        }
+
+        let previous = [&wal::UNCHECKED_WAL_MAGIC[..], &[0; 3]].concat();
+        for (shards, head) in [(2, &[][..]), (1, &[0; 16]), (2, &wal::wal_header(7)[..11]), (1, &previous)] {
+            std::fs::write(&segment, head).unwrap();
+            let (unflushed, skipped) = read_log().unwrap();
+            assert!(!unflushed && skipped.is_empty(), "{head:?}");
+            assert_eq!(std::fs::read(&segment).unwrap(), head);
+            migrate_shards(&config(dir.path(), 0), shards).unwrap();
+            assert_eq!(std::fs::read(&segment).unwrap(), wal::wal_header(0));
+        }
+        let after = serve(config(dir.path(), 0), |addr| async move { observe(addr, &two_domains()).await });
+        assert_eq!(after, before);
+    }
+
     /// Unflushed writes of an engine the config turns off name the way to
     /// flush them: the server leaves such a log alone.
     #[test]

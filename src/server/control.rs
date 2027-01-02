@@ -470,7 +470,10 @@ async fn bootstrap(
         for report in reports {
             report.await.map_err(|_| anyhow::anyhow!("a data shard stopped during startup"))?;
         }
-        cluster.shm_manager.as_ref().map(|manager| start_shm(config, manager, &states[0])).transpose()
+        match &cluster.shm_manager {
+            Some(manager) => start_shm(config, manager, &states[0]).await.map(Some),
+            None => Ok(None),
+        }
     }
     .await;
     match started {
@@ -759,19 +762,19 @@ struct ShmServices {
     reg_task: compio::runtime::JoinHandle<()>,
     dispatcher_task: compio::runtime::JoinHandle<()>,
     publisher_task: compio::runtime::JoinHandle<()>,
-    reg_socket: String,
+    reg_socket: uds::SocketFile,
 }
 
 impl ShmServices {
     /// Joins the services; the dispatcher drops its client connections on
     /// exit, unlinking every per-client segment, and the registration socket
-    /// file is removed here.
+    /// file is removed first, if it is still the socket this server created.
     async fn stop(self) {
+        self.reg_socket.remove();
         let _ = self.shutdown_tx.send(true);
         let _ = self.reg_task.await;
         let _ = self.dispatcher_task.await;
         let _ = self.publisher_task.await;
-        uds::remove_socket_file(&self.reg_socket);
     }
 }
 
@@ -779,9 +782,9 @@ impl ShmServices {
 /// publisher over all data shards. Each client registers over its own UDS
 /// and gets a dedicated cmd/resp ring quartet; the dispatcher polls them all.
 /// The publisher counts into the metrics of shard 0's `state`.
-fn start_shm(cfg: &LuraConfig, manager: &Arc<ShmManager>, state: &AppState) -> anyhow::Result<ShmServices> {
+async fn start_shm(cfg: &LuraConfig, manager: &Arc<ShmManager>, state: &AppState) -> anyhow::Result<ShmServices> {
     let reg_path = cfg.shm.resolved_registration_socket_path();
-    let listener = ipc::prepare_registration_socket(&reg_path)?;
+    let (listener, reg_socket) = ipc::prepare_registration_socket(&reg_path).await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
     let dispatcher = ipc::ShmDispatcher::new(Arc::clone(&state.control));
@@ -818,7 +821,7 @@ fn start_shm(cfg: &LuraConfig, manager: &Arc<ShmManager>, state: &AppState) -> a
     };
     let reg_task = compio::runtime::spawn(ipc::serve_registration(listener, reg_config, events_tx, shutdown_rx));
     tracing::info!("SHM registration listener active on {reg_path}");
-    Ok(ShmServices { shutdown_tx, reg_task, dispatcher_task, publisher_task, reg_socket: reg_path })
+    Ok(ShmServices { shutdown_tx, reg_task, dispatcher_task, publisher_task, reg_socket })
 }
 
 #[cfg(test)]

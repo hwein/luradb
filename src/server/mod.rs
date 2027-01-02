@@ -427,19 +427,20 @@ struct Listeners {
     mcp_addr: Option<SocketAddr>,
     shutdown_tx: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
-    uds_path: Option<String>,
+    uds_file: Option<uds::SocketFile>,
 }
 
 impl Listeners {
-    /// Signals every accept loop at once, so their 5 s drain caps overlap
-    /// instead of stacking, and waits for all of them.
+    /// Removes the socket file while its listener is open, then signals every
+    /// accept loop at once, so their 5 s drain caps overlap instead of
+    /// stacking, and waits for all of them.
     async fn stop(self) {
+        if let Some(file) = &self.uds_file {
+            file.remove();
+        }
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks {
             let _ = task.await;
-        }
-        if let Some(path) = &self.uds_path {
-            uds::remove_socket_file(path);
         }
     }
 }
@@ -481,9 +482,12 @@ async fn run_frontend(
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid bind_address '{}': {}", config.server.bind_address, e))?;
 
-    let uds_listener = match &config.server.unix_socket_path {
-        Some(path) => Some((uds::prepare_uds_socket(path)?, path)),
-        None => None,
+    let (uds_listener, uds_file) = match &config.server.unix_socket_path {
+        Some(path) => {
+            let (listener, file) = uds::prepare_uds_socket(path, "server.unix_socket_path").await?;
+            (Some((listener, path)), Some(file))
+        }
+        None => (None, None),
     };
     let tls_listener = if config.server.tls_enabled {
         let acceptor = tls::load_tls_acceptor(&config.server.tls_cert_path, &config.server.tls_key_path)?;
@@ -547,7 +551,7 @@ async fn run_frontend(
         tasks.push(tokio::spawn(serve_http(listener, app, timing, shutdown_rx)));
     }
 
-    Ok(Listeners { http_addr, mcp_addr, shutdown_tx, tasks, uds_path: config.server.unix_socket_path.clone() })
+    Ok(Listeners { http_addr, mcp_addr, shutdown_tx, tasks, uds_file })
 }
 
 /// The MCP listener's accept loop, HTTPS with `acceptor`, on the MCP runtime.
@@ -1669,6 +1673,110 @@ mod tests {
             let draining = format!("shard {shard} draining");
             let draining = events.iter().position(|e| *e == draining).expect("a draining shard");
             assert!(stopped < draining, "{events:?}");
+        }
+    }
+
+    /// [`test_config`] with shared memory on and its registration socket at `sock`.
+    fn shm_config(dir: &Path, instance: &str, sock: &Path) -> LuraConfig {
+        let mut cfg = test_config(dir);
+        cfg.shm.enabled = true;
+        cfg.shm.instance_id = format!("uds-{instance}-{}", std::process::id());
+        cfg.shm.registration_socket_path = sock.to_string_lossy().into_owned();
+        cfg.shm.data_buffer_size = 1 << 20;
+        cfg
+    }
+
+    fn start_in(dir: &Path, cfg: LuraConfig) -> anyhow::Result<ServerHandle> {
+        std::fs::create_dir_all(dir).unwrap();
+        Server::start(Arc::new(cfg), &dir.join("luradb.toml"))
+    }
+
+    /// The inode of the socket `path`.
+    fn socket_ino(path: &Path) -> u64 {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        assert!(meta.file_type().is_socket(), "{}", path.display());
+        meta.ino()
+    }
+
+    // The same socket path in any pairing of two servers: the second one
+    // stops at the start, the first keeps its sockets and answers on.
+    #[test]
+    fn uds_second_server_with_a_served_socket_does_not_start() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::TempDir::new().unwrap();
+        let sub = |name: &str| dir.path().join(name);
+        let (s_sock, r_sock) = (sub("s.sock"), sub("r.sock"));
+        let rest = |mut cfg: LuraConfig, sock: &Path| {
+            cfg.server.unix_socket_path = Some(sock.to_string_lossy().into_owned());
+            cfg
+        };
+        let a = start_in(&sub("a"), rest(shm_config(&sub("a"), "a", &r_sock), &s_sock)).unwrap();
+        let inodes = [socket_ino(&s_sock), socket_ino(&r_sock)];
+        let client = tokio::runtime::Runtime::new().unwrap();
+        let health = || {
+            client.block_on(async {
+                let mut stream = tokio::net::UnixStream::connect(&s_sock).await.unwrap();
+                stream.write_all(get("/health").as_bytes()).await.unwrap();
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).await.unwrap();
+                String::from_utf8_lossy(&answer).into_owned()
+            })
+        };
+
+        then_shutdown(a, || {
+            let own = sub("b5").join("r.sock");
+            let (rest_key, shm_key) = ("server.unix_socket_path", "shm.registration_socket_path");
+            let cases = [
+                ("b1", shm_config(&sub("b1"), "b1", &r_sock), shm_key),
+                ("b2", rest(test_config(&sub("b2")), &r_sock), rest_key),
+                ("b3", shm_config(&sub("b3"), "b3", &s_sock), shm_key),
+                ("b4", rest(test_config(&sub("b4")), &s_sock), rest_key),
+                ("b5", rest(shm_config(&sub("b5"), "b5", &own), &s_sock), rest_key),
+            ];
+            for (name, cfg, setting) in cases {
+                let err = match start_in(&sub(name), cfg) {
+                    Ok(second) => {
+                        second.shutdown().unwrap();
+                        panic!("{name} started");
+                    }
+                    Err(err) => err,
+                };
+                assert_eq!(exit_code(&err), 1, "{name}");
+                let want = format!(
+                    "is in use by another process ({setting}): the socket was opened by process {} as seen from this \
+                     process; stop that process, or set {setting} to",
+                    std::process::id()
+                );
+                assert!(format!("{err:#}").contains(&want), "{name}: {err:#}");
+                assert_eq!([socket_ino(&s_sock), socket_ino(&r_sock)], inodes, "{name}");
+                assert!(health().starts_with("HTTP/1.1 200"), "{name}");
+            }
+            assert!(!own.exists(), "the refused server removes the socket it had bound");
+        });
+        assert!(!s_sock.exists() && !r_sock.exists());
+
+        let b = start_in(&sub("b4"), rest(test_config(&sub("b4")), &s_sock)).unwrap();
+        b.shutdown().unwrap();
+        assert!(!s_sock.exists());
+    }
+
+    #[test]
+    fn uds_second_server_stop_leaves_a_replaced_socket_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sub = |name: &str| dir.path().join(name);
+        let mut cfg = shm_config(&sub("a"), "replaced", &sub("r.sock"));
+        cfg.server.unix_socket_path = Some(sub("s.sock").to_string_lossy().into_owned());
+        let a = start_in(&sub("a"), cfg).unwrap();
+        then_shutdown(a, || {
+            for name in ["s", "r"] {
+                std::fs::rename(sub(&format!("{name}.sock")), sub(&format!("{name}.old"))).unwrap();
+                std::fs::write(sub(&format!("{name}.sock")), "keep").unwrap();
+            }
+        });
+        for name in ["s", "r"] {
+            assert_eq!(std::fs::read(sub(&format!("{name}.sock"))).unwrap(), b"keep", "{name}");
+            assert!(sub(&format!("{name}.old")).exists(), "{name}");
         }
     }
 

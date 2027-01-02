@@ -100,6 +100,10 @@ All notable changes to LuraDB are documented in this file.
 - Files and shard directories that only resemble the server's own are left alone, and SSTable and value log numbers no longer wrap around; a conversion that would need a too high value log number stops the start with exit code 5.
 - **BREAKING** A second LuraDB process stops at the start when its config shares a data directory with a running one: the system directory, a write-ahead log directory, the directory of a value log or an SSTable directory.
 - **BREAKING** The start stops when its account cannot write to an existing data directory of a disabled engine.
+- **BREAKING** A LuraDB server stops at the start when another process serves its Unix socket or SHM registration socket, or when it cannot tell.
+- At shutdown, LuraDB removes a socket file only while it is still the socket the server created.
+- Startup errors about the SHM registration socket name shm.registration_socket_path.
+- **BREAKING** The SHM registration socket must differ from the Unix socket also through symbolic links and "..".
 
 ### Security
 

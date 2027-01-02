@@ -170,6 +170,8 @@ sudo usermod -aG luradb <username>
 
 Log in again for the group membership to take effect.
 
+A second LuraDB service on the same host needs its own RuntimeDirectory= and its own socket paths: systemd removes a runtime directory, with every socket in it, whenever a unit using it stops. A server whose socket path another process still serves does not start.
+
 ## Disk and memory shortage
 
 Once a second LuraDB reads the free space of every volume its data paths lie on (data files, write-ahead logs, log and backup directories; a hanging volume, such as an unreachable network mount, holds up nothing else: it keeps its last reading and the log shows a WARN line after five seconds) and its own anonymous memory (`RssAnon`), and compares them with `[resources]` in `/etc/luradb/luradb.toml`:

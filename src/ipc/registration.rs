@@ -73,12 +73,12 @@ pub struct RegistrationConfig {
 /// Creates the socket's parent directory if missing, then binds it (reusing the
 /// UDS helper for stale-file handling + mode). A failure here is fatal:
 /// `shm.enabled` means the operator asked for this feature.
-pub fn prepare_registration_socket(path: &str) -> Result<UnixListener> {
+pub async fn prepare_registration_socket(path: &str) -> Result<(UnixListener, uds::SocketFile)> {
     if let Some(parent) = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create registration socket directory {}", parent.display()))?;
     }
-    uds::prepare_uds_socket(path)
+    uds::prepare_uds_socket(path, "shm.registration_socket_path").await
 }
 
 /// Accept loop: one task per connection, until `shutdown` flips. Returning drops
@@ -416,7 +416,7 @@ mod tests {
     ) -> Server {
         let sockdir = tempfile::TempDir::new().unwrap();
         let sock = sockdir.path().join("reg.sock");
-        let listener = prepare_registration_socket(&sock.to_string_lossy()).unwrap();
+        let (listener, _) = prepare_registration_socket(&sock.to_string_lossy()).await.unwrap();
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (sd_tx, sd_rx) = watch::channel(false);
         let instance_id = unique_instance();

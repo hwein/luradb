@@ -88,7 +88,7 @@ fn shm_reader_liveness_across_processes() {
         };
 
         let (control, _hub, _db_dir) = make_control().await;
-        let listener = prepare_registration_socket(&sock.to_string_lossy()).expect("registration socket");
+        let (listener, _) = prepare_registration_socket(&sock.to_string_lossy()).await.expect("registration socket");
         let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let dispatcher = compio::runtime::spawn(ShmDispatcher::new(control).run(events_rx, shutdown_rx.clone()));

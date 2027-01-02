@@ -18,6 +18,8 @@ hello_message = "Hello from LuraDB"
 # Unix domain socket for local clients. Default: not set (no socket).
 # /run/luradb is created by systemd (RuntimeDirectory).
 # Access: group luradb (fixed socket mode 0o660).
+# A socket file another process still serves stops the start; a
+# leftover one is replaced. Stop removes only its own socket.
 unix_socket_path = "/run/luradb/luradb.sock"
 
 # Starts the native HTTPS listener, opt-in. Quickstart to
@@ -395,6 +397,7 @@ instance_id = "0"
 data_buffer_size = 268435456
 # Unix socket where SHM clients register; {instance_id} is replaced. It must
 # differ from the Unix socket of the server section.
+# A socket file already there is handled like unix_socket_path.
 registration_socket_path = "/run/luradb/{instance_id}.sock"
 # How often, in milliseconds, the snapshot is checked for changes; it is
 # rebuilt only after a change, from one consistent point across all data

@@ -1262,19 +1262,41 @@ impl ShmConfig {
         Ok(())
     }
 
-    /// Startup validation, a no-op while SHM is off: the
-    /// REST listener binds after the registration socket and would replace it.
+    /// Startup validation, a no-op while SHM is off: REST and registration
+    /// socket must not be one file, compared by the place where it is created.
     pub fn validate_registration_socket(&self, server: &ServerConfig) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
         }
         let registration = self.resolved_registration_socket_path();
         anyhow::ensure!(
-            server.unix_socket_path.as_deref().map(Path::new) != Some(Path::new(&registration)),
+            server.unix_socket_path.as_deref().map(|rest| socket_location(Path::new(rest)))
+                != Some(socket_location(Path::new(&registration))),
             "invalid config: shm.registration_socket_path ('{registration}') equals server.unix_socket_path — SHM clients could not register; use a different path"
         );
         Ok(())
     }
+}
+
+/// Where binding `path` creates the socket: the longest existing ancestor of
+/// its directory resolved, the rest appended by its components, as missing
+/// directories are no symbolic links. The file name itself is never resolved:
+/// `bind` does not follow a link there.
+fn socket_location(path: &Path) -> PathBuf {
+    let resolved = path
+        .parent()
+        .into_iter()
+        .flat_map(Path::ancestors)
+        .find_map(|dir| Some((std::fs::canonicalize(dir).ok()?, path.strip_prefix(dir).ok()?)));
+    let Some((mut location, rest)) = resolved else { return path.to_path_buf() };
+    for component in rest.components() {
+        if component == Component::ParentDir {
+            location.pop();
+        } else {
+            location.push(component);
+        }
+    }
+    location
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -2424,7 +2446,7 @@ mod tests {
         assert!(err.starts_with("invalid config: shm.registration_socket_path ('/run/luradb/luradb.sock')"), "{err}");
         assert!(err.contains("server.unix_socket_path"), "{err}");
 
-        // Compared per path component, so another spelling still collides.
+        // Another spelling of the same place still collides.
         config.server.unix_socket_path = Some("/run/luradb//luradb.sock".to_string());
         assert!(config.shm.validate_registration_socket(&config.server).is_err());
 
@@ -2438,6 +2460,43 @@ mod tests {
         config.shm.instance_id = "luradb".to_string();
         config.server.unix_socket_path = None;
         assert!(config.shm.validate_registration_socket(&config.server).is_ok());
+    }
+
+    #[test]
+    fn socket_paths_resolve_links_and_dot_dot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let t = dir.path();
+        std::fs::create_dir(t.join("sub")).unwrap();
+        std::os::unix::fs::symlink(t, t.join("link")).unwrap();
+        std::os::unix::fs::symlink(t.join("s.sock"), t.join("f.sock")).unwrap();
+        let check = |rest: String, registration: String| {
+            let server = ServerConfig { unix_socket_path: Some(rest), ..Default::default() };
+            let shm = ShmConfig { enabled: true, registration_socket_path: registration, ..Default::default() };
+            shm.validate_registration_socket(&server)
+        };
+        let in_t = |path: &str| format!("{}/{path}", t.display());
+        for (rest, registration, same) in [
+            ("s.sock", "link/s.sock", true),
+            ("s.sock", "sub/../s.sock", true),
+            ("link/s.sock", "s.sock", true),
+            ("sub/../s.sock", "./s.sock", true),
+            ("s.sock", "new/../s.sock", true),
+            ("new/s.sock", "link/new/s.sock", true),
+            ("s.sock", "link/r.sock", false),
+            ("s.sock", "new/../r.sock", false),
+            ("missing/s.sock", "missing2/s.sock", false),
+            ("s.sock", "f.sock", false),
+        ] {
+            let checked = check(in_t(rest), in_t(registration));
+            assert_eq!(checked.is_err(), same, "{rest} and {registration}");
+            if let Err(e) = checked {
+                assert!(e.to_string().contains("equals server.unix_socket_path"), "{e}");
+            }
+        }
+        // A relative path, refused only when it is bound, compares by its components.
+        assert!(check("rel/s.sock".to_string(), "rel/./s.sock".to_string()).is_err());
+        assert!(check("rel/s.sock".to_string(), "rel/r.sock".to_string()).is_ok());
+        assert!(!t.join("new").exists(), "the check creates nothing");
     }
 
     #[test]

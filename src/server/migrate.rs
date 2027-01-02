@@ -508,8 +508,7 @@ fn shard_dirs(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
 
 /// Whether `name` is one [`layout::shard_dir`] writes.
 fn is_shard_name(name: &str) -> bool {
-    let k = name.strip_prefix("shard_").and_then(|k| k.parse().ok());
-    k.is_some_and(|k| layout::shard_dir(Path::new(""), k) == Path::new(name))
+    layout::parse_shard(name).is_some()
 }
 
 #[cfg(test)]

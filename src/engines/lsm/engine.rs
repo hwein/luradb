@@ -7957,10 +7957,13 @@ pub(crate) mod tests {
             let compaction = CompactionConfig { max_sstable_size: 1, ..CompactionConfig::default() };
             let options = LsmEngineOptions { compaction, ..LsmEngineOptions::default() };
             let engine = engine_split_with(dir.path(), options).await.unwrap();
+            let tables = || engine.manifest.read().levels.iter().flatten().map(|table| table.file_id).collect::<Vec<_>>();
+            let listed = tables();
             assert!(engine.file_manager.can_allocate(1));
             let err = engine.compact_level(0).await.unwrap_err();
             assert!(err.to_string().starts_with("no SSTable id is left in "), "{err:#}");
             assert!(!engine.file_manager.can_allocate(1), "the first output took the last number");
+            assert_eq!(tables(), listed);
             assert_eq!(files().keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
             for (path, content) in before.iter().filter(|(path, _)| path.extension().is_some()) {
                 assert!(std::fs::read(path).unwrap() == *content, "{}", path.display());

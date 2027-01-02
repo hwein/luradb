@@ -18,6 +18,13 @@ pub(crate) fn shard_dir(dir: &Path, shard: usize) -> PathBuf {
     dir.join(format!("shard_{shard}"))
 }
 
+/// The shard whose directory [`shard_dir`] names `name`; `None` for any other
+/// name, such as `shard_007`.
+pub(crate) fn parse_shard(name: &str) -> Option<usize> {
+    let shard = name.strip_prefix("shard_")?.parse().ok()?;
+    (shard_dir(Path::new(""), shard) == Path::new(name)).then_some(shard)
+}
+
 /// `path` with `shard_<shard>/` inserted before its file name.
 pub(crate) fn shard_file(path: &Path, shard: usize) -> PathBuf {
     let dir = path.parent().unwrap_or(Path::new(""));

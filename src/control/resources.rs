@@ -6,7 +6,8 @@
 use crate::config::{LuraConfig, MIN_MEMORY_BUDGET};
 use crate::control::system;
 use crate::engines::lsm::format_upgrade::{size_to_convert, StoreSize};
-use crate::server::layout::{shard_dir, shard_file};
+use crate::server::layout::{parse_shard, shard_dir, shard_file};
+use crate::storage::file_manager::parse_sstable_id;
 use crate::storage::write_failures::IoFailures;
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -523,7 +524,7 @@ fn old_stores(engines: &[EngineFiles]) -> Vec<OldStore> {
     let mut stores = Vec::new();
     for engine in engines {
         let names = std::fs::read_dir(&engine.sstables).into_iter().flatten().flatten().map(|entry| entry.file_name());
-        let mut shards: Vec<usize> = names.filter_map(|name| name.to_str()?.strip_prefix("shard_")?.parse().ok()).collect();
+        let mut shards: Vec<usize> = names.filter_map(|name| parse_shard(name.to_str()?)).collect();
         shards.sort_unstable();
         let shards = shards.into_iter().map(|shard| (shard_file(&engine.vlog, shard), shard_dir(&engine.sstables, shard)));
         for (vlog, sstables) in std::iter::once((engine.vlog.clone(), engine.sstables.clone())).chain(shards) {
@@ -592,7 +593,7 @@ pub fn check_room(probe: &dyn Probe, engines: &[EngineFiles]) -> anyhow::Result<
 /// The bytes of the SSTables in `dir`.
 fn sstable_bytes(dir: &Path) -> u64 {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let tables = files.filter(|file| file.path().extension().is_some_and(|extension| extension == "sst"));
+    let tables = files.filter(|file| file.file_name().to_str().and_then(parse_sstable_id).is_some());
     tables.filter_map(|table| table.metadata().ok()).map(|file| file.len()).sum()
 }
 
@@ -1914,6 +1915,43 @@ pub(crate) mod tests {
         }
         let found = old_stores(&engine_files(&config, Path::new("/")));
         assert_eq!(found.iter().map(|store| &store.sstables).collect::<Vec<_>>(), stores.iter().collect::<Vec<_>>());
+    }
+
+    /// A data directory of the previous format below `dir`, on a volume of
+    /// its own.
+    fn old_data_dir(dir: &Path) -> (LuraConfig, Arc<FakeProbe>, PathBuf) {
+        let data = dir.join("data");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsm-v0/data-dir");
+        crate::engines::lsm::format_upgrade::tests::copy_tree(&fixture, &data);
+        let probe = FakeProbe::new();
+        probe.mount(&data, 100 * GB, 50 * GB);
+        (config_in(dir), probe, data)
+    }
+
+    // Read loosely, `shard_00` would be `shard_0` once more.
+    #[test]
+    fn foreign_shard_name_needs_no_room() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (config, probe, data) = old_data_dir(dir.path());
+        let needed = needed_on(&config, &probe, &data);
+        for name in ["shard_00", "shard_007"] {
+            std::fs::create_dir(data.join("sstables").join(name)).unwrap();
+            assert_eq!(needed_on(&config, &probe, &data), needed, "{name}");
+        }
+    }
+
+    // The SSTables of a system store converted earlier count, and only they.
+    #[test]
+    fn foreign_sstable_name_needs_no_room() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (config, probe, data) = old_data_dir(dir.path());
+        let sstables = data.join("sys/sstables");
+        std::fs::write(sstables.join("MANIFEST"), b"LURAMAN\x01").unwrap();
+        let (needed, _) = needed_on(&config, &probe, &data);
+        for (name, more) in [("sstable_42.sst", 0), ("notes.sst", 0), ("sstable_000042.sst", 100_000)] {
+            std::fs::write(sstables.join(name), [0; 100_000]).unwrap();
+            assert_eq!(needed_on(&config, &probe, &data), (needed + more, true), "{name}");
+        }
     }
 
     // Test 6: a job that keeps waiting for disk space logs its first skip

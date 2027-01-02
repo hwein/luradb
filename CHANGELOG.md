@@ -99,6 +99,7 @@ All notable changes to LuraDB are documented in this file.
 - Admins from [[auth.admins]] keep their creation time across restarts.
 - Files and shard directories that only resemble the server's own are left alone, and SSTable and value log numbers no longer wrap around; a conversion that would need a too high value log number stops the start with exit code 5.
 - **BREAKING** A second LuraDB process stops at the start when its config shares a data directory with a running one: the system directory, a write-ahead log directory, the directory of a value log or an SSTable directory.
+- **BREAKING** The start stops when its account cannot write to an existing data directory of a disabled engine.
 
 ### Security
 

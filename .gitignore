@@ -12,6 +12,7 @@
 /luradb_rel.vlog
 /luradb_rel_sstables
 /luradb_dev.toml
+/lock
 
 # Benchmarks: local development tooling, not part of the published product
 /benches/

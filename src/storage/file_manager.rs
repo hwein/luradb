@@ -6,7 +6,7 @@
 use crate::core::engine_runtime::spawn_io;
 use crate::storage::write_failures::WriteError;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use anyhow::{Result, Context};
 use compio::fs::OpenOptions;
 use compio::io::AsyncWriteAtExt;
@@ -19,13 +19,26 @@ pub struct FileManager {
     /// Base directory for SSTable files
     base_dir: PathBuf,
 
-    /// Next file ID to be assigned
-    next_file_id: AtomicU64,
+    /// Next file ID to be assigned; `None` once the highest one is taken.
+    next_file_id: Mutex<Option<u64>>,
 }
 
-/// Parses an SSTable file name `sstable_NNNNNN.sst` into its numeric ID.
+/// Every SSTable id of a store is taken, the highest one included.
+#[derive(Debug, thiserror::Error)]
+#[error("no SSTable id is left in {}; take a backup and restore it into an empty data directory", .dir.display())]
+pub(crate) struct NoSstableIdLeft {
+    pub dir: PathBuf,
+}
+
+/// The ID of the SSTable file `file_name`; `None` for a name
+/// [`FileManager::file_path`] does not write, such as `sstable_42.sst`.
 pub(crate) fn parse_sstable_id(file_name: &str) -> Option<u64> {
-    file_name.strip_prefix("sstable_")?.strip_suffix(".sst")?.parse().ok()
+    let id = file_name.strip_prefix("sstable_")?.strip_suffix(".sst")?.parse().ok()?;
+    (sstable_name(id) == file_name).then_some(id)
+}
+
+fn sstable_name(file_id: u64) -> String {
+    format!("sstable_{file_id:06}.sst")
 }
 
 impl FileManager {
@@ -51,16 +64,17 @@ impl FileManager {
 
         Ok(Self {
             base_dir,
-            next_file_id: AtomicU64::new(next_file_id),
+            next_file_id: Mutex::new(next_file_id),
         })
     }
 
     /// Scans existing files to determine the next file ID.
     ///
     /// Returns 0 when the directory is empty (no existing SSTables), or
-    /// `max_existing_id + 1` otherwise.  Using `0` as the base avoids an
-    /// off-by-one that would otherwise skip file ID 0 on a fresh database.
-    fn scan_existing_files(dir: &Path) -> Result<u64> {
+    /// `max_existing_id + 1` otherwise, `None` if there is no such ID.  Using
+    /// `0` as the base avoids an off-by-one that would otherwise skip file
+    /// ID 0 on a fresh database.
+    fn scan_existing_files(dir: &Path) -> Result<Option<u64>> {
         let mut max_id: Option<u64> = None;
 
         for entry in std::fs::read_dir(dir)? {
@@ -69,12 +83,22 @@ impl FileManager {
             }
         }
 
-        Ok(max_id.map_or(0, |id| id + 1))
+        Ok(max_id.map_or(Some(0), |id| id.checked_add(1)))
     }
 
-    /// Allocates a new file ID.
-    pub fn allocate_file_id(&self) -> u64 {
-        self.next_file_id.fetch_add(1, Ordering::SeqCst)
+    /// Allocates a new file ID; fails with [`NoSstableIdLeft`] after the
+    /// highest one.
+    pub fn allocate_file_id(&self) -> Result<u64> {
+        let mut next = self.next_file_id.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = next.ok_or_else(|| NoSstableIdLeft { dir: self.base_dir.clone() })?;
+        *next = id.checked_add(1);
+        Ok(id)
+    }
+
+    /// Whether `n` file IDs are left.
+    pub fn can_allocate(&self, n: u64) -> bool {
+        let next = *self.next_file_id.lock().unwrap_or_else(PoisonError::into_inner);
+        n == 0 || next.is_some_and(|next| next.checked_add(n - 1).is_some())
     }
 
     /// The directory of the SSTable files.
@@ -89,7 +113,7 @@ impl FileManager {
 
     /// The path of SSTable `file_id` in `dir`.
     pub(crate) fn path_in(dir: &Path, file_id: u64) -> PathBuf {
-        dir.join(format!("sstable_{file_id:06}.sst"))
+        dir.join(sstable_name(file_id))
     }
 
     /// Returns the temporary path for a file being written.
@@ -361,6 +385,67 @@ mod tests {
         assert_eq!(parse_sstable_id("sstable_.sst"), None);
     }
 
+    // Only the spelling of `file_path` counts, over the whole range.
+    #[test]
+    fn foreign_sstable_name_is_not_an_sstable() {
+        for (name, id) in [
+            ("sstable_000000.sst", Some(0)),
+            ("sstable_000042.sst", Some(42)),
+            ("sstable_999999.sst", Some(999_999)),
+            ("sstable_1000000.sst", Some(1_000_000)),
+            ("sstable_18446744073709551615.sst", Some(u64::MAX)),
+            ("sstable_+00042.sst", None),
+            ("sstable_42.sst", None),
+            ("sstable_0000042.sst", None),
+            ("sstable_01000000.sst", None),
+            ("sstable_18446744073709551616.sst", None),
+            ("sstable_ 00042.sst", None),
+        ] {
+            assert_eq!(parse_sstable_id(name), id, "{name}");
+        }
+    }
+
+    #[test]
+    fn foreign_sstable_name_does_not_move_the_next_sstable_id() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = TempDir::new().unwrap();
+            let kept = [
+                "lock",
+                "notes.tmp",
+                "sstable_+00009.sst",
+                "sstable_+00009.sst.tmp",
+                "sstable_000003.sst",
+                "sstable_000007.sst",
+                "sstable_9.sst",
+            ];
+            for name in kept.iter().chain(&["sstable_000005.sst.tmp"]) {
+                std::fs::write(dir.path().join(name), name).unwrap();
+            }
+            let manager = FileManager::new(dir.path()).await.unwrap();
+            assert_eq!(manager.allocate_file_id().unwrap(), 8);
+            assert_eq!(files_in(dir.path()), kept);
+            for name in kept {
+                assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), name);
+            }
+
+            for (highest, next) in [(u64::MAX - 1, Some(u64::MAX)), (u64::MAX, None)] {
+                let dir = TempDir::new().unwrap();
+                std::fs::write(FileManager::path_in(dir.path(), highest), b"x").unwrap();
+                let manager = FileManager::new(dir.path()).await.unwrap();
+                assert!(manager.can_allocate(0));
+                assert_eq!(manager.can_allocate(1), next.is_some());
+                assert!(!manager.can_allocate(2));
+                if let Some(next) = next {
+                    assert_eq!(manager.allocate_file_id().unwrap(), next);
+                }
+                for _ in 0..2 {
+                    let err = manager.allocate_file_id().unwrap_err().to_string();
+                    assert!(err.starts_with(&format!("no SSTable id is left in {}; ", dir.path().display())), "{err}");
+                }
+            }
+        })
+    }
+
     #[test]
     fn test_file_manager_basic() -> Result<()> {
         crate::core::engine_runtime::block_on(async {
@@ -368,7 +453,7 @@ mod tests {
             let manager = FileManager::new(temp_dir.path()).await?;
 
             // Allocate file ID
-            let file_id = manager.allocate_file_id();
+            let file_id = manager.allocate_file_id().unwrap();
             assert_eq!(file_id, 0);
 
             // Write SSTable
@@ -409,7 +494,7 @@ mod tests {
 
             // Write multiple files
             for i in 0..5 {
-                let file_id = manager.allocate_file_id();
+                let file_id = manager.allocate_file_id().unwrap();
                 let data = format!("data{}", i);
                 manager.write_sstable(file_id, data.into_bytes()).await?;
             }
@@ -431,14 +516,14 @@ mod tests {
             {
                 let manager = FileManager::new(temp_dir.path()).await?;
                 for _i in 0..3 {
-                    let file_id = manager.allocate_file_id();
+                    let file_id = manager.allocate_file_id().unwrap();
                     manager.write_sstable(file_id, b"data".to_vec()).await?;
                 }
             }
 
             // Create new manager - should recover file IDs
             let manager = FileManager::new(temp_dir.path()).await?;
-            let next_id = manager.allocate_file_id();
+            let next_id = manager.allocate_file_id().unwrap();
             assert_eq!(next_id, 3); // Should continue from highest existing ID
 
             Ok(())
@@ -462,7 +547,7 @@ mod tests {
         crate::core::engine_runtime::block_on(async {
             let temp_dir = TempDir::new()?;
             let manager = FileManager::new(temp_dir.path()).await?;
-            let file_id = manager.allocate_file_id();
+            let file_id = manager.allocate_file_id().unwrap();
 
             let mut writer = manager.begin_sstable(file_id).await?;
             let mut expected = Vec::new();
@@ -490,14 +575,14 @@ mod tests {
             let temp_dir = TempDir::new()?;
             let manager = FileManager::new(temp_dir.path()).await?;
 
-            let file_id = manager.allocate_file_id();
+            let file_id = manager.allocate_file_id().unwrap();
             let uncreatable = manager.temp_path(file_id);
             test_fault::fail_writes_of(&uncreatable);
             let begun = manager.begin_sstable(file_id).await;
             test_fault::allow_writes_of(&uncreatable);
             assert!(begun.is_err());
 
-            let file_id = manager.allocate_file_id();
+            let file_id = manager.allocate_file_id().unwrap();
             let mut writer = manager.begin_sstable(file_id).await?;
             writer.write(b"first block").await?;
             test_fault::fail_writes_of(&manager.temp_path(file_id));
@@ -519,7 +604,7 @@ mod tests {
             let temp_dir = TempDir::new()?;
             let manager = FileManager::new(temp_dir.path()).await?;
 
-            let unsyncable = manager.allocate_file_id();
+            let unsyncable = manager.allocate_file_id().unwrap();
             let mut writer = manager.begin_sstable(unsyncable).await?;
             writer.write(b"block").await?;
             test_fault::fail_syncs_of(&manager.temp_path(unsyncable));
@@ -527,7 +612,7 @@ mod tests {
             test_fault::allow_syncs_of(&manager.temp_path(unsyncable));
             assert!(synced.is_err());
 
-            let unrenamable = manager.allocate_file_id();
+            let unrenamable = manager.allocate_file_id().unwrap();
             let mut writer = manager.begin_sstable(unrenamable).await?;
             writer.write(b"block").await?;
             test_fault::fail_writes_of(&manager.file_path(unrenamable));
@@ -551,7 +636,7 @@ mod tests {
             let temp_dir = TempDir::new()?;
             let manager = FileManager::new(temp_dir.path()).await?;
 
-            let unsyncable = manager.allocate_file_id();
+            let unsyncable = manager.allocate_file_id().unwrap();
             test_fault::fail_syncs_of(&manager.temp_path(unsyncable));
             let synced = manager.write_sstable(unsyncable, b"data".to_vec()).await;
             test_fault::allow_syncs_of(&manager.temp_path(unsyncable));
@@ -559,7 +644,7 @@ mod tests {
             let failed = failed.downcast_ref::<WriteError>().map(|e| (e.path.clone(), e.failed));
             assert_eq!(failed, Some((manager.temp_path(unsyncable), FailedIo::Sync)));
 
-            let unrenamable = manager.allocate_file_id();
+            let unrenamable = manager.allocate_file_id().unwrap();
             test_fault::fail_writes_of(&manager.file_path(unrenamable));
             let renamed = manager.write_sstable(unrenamable, b"data".to_vec()).await;
             test_fault::allow_writes_of(&manager.file_path(unrenamable));
@@ -583,7 +668,7 @@ mod tests {
 
             let manager = FileManager::new(temp_dir.path()).await?;
             assert_eq!(files_in(temp_dir.path()), ["notes.tmp", "sstable_000005.sst"]);
-            assert_eq!(manager.allocate_file_id(), 6);
+            assert_eq!(manager.allocate_file_id().unwrap(), 6);
 
             leave(&["sstable_000008.sst.tmp", "sstable_000009.sst.tmp"])?;
             assert_eq!(remove_temporary_files(temp_dir.path())?, 2);
@@ -597,7 +682,7 @@ mod tests {
             let temp_dir = TempDir::new()?;
             let manager = FileManager::new(temp_dir.path()).await?;
 
-            let file_id = manager.allocate_file_id();
+            let file_id = manager.allocate_file_id().unwrap();
             manager.write_sstable(file_id, b"data".to_vec()).await?;
 
             // Delete file

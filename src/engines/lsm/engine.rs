@@ -2296,7 +2296,7 @@ impl LsmStorageEngine {
 
         let sstable_data = builder.finish()?;
         let file_size = sstable_data.len() as u64;
-        let file_id = self.file_manager.allocate_file_id();
+        let file_id = self.file_manager.allocate_file_id()?;
 
         #[cfg(test)]
         if let Some(hook) = &self.hooks.before_flush_write {
@@ -2550,7 +2550,7 @@ impl LsmStorageEngine {
             let mut new_metas = Vec::new();
             // A temporary file only once an entry for it is known.
             while run.has_next()? {
-                let file_id = self.file_manager.allocate_file_id();
+                let file_id = self.file_manager.allocate_file_id()?;
                 let mut writer = self.file_manager.begin_sstable(file_id).await?;
                 let summary = match run.next_sstable(&mut writer).await {
                     Ok(Some(summary)) => summary,
@@ -7882,6 +7882,209 @@ pub(crate) mod tests {
     pub(crate) async fn flush_new_table(engine: &LsmStorageEngine) -> u64 {
         engine.freeze_active_memtable();
         engine.flush_memtable().await.unwrap().unwrap()
+    }
+
+    /// Fails unless `engine` holds each of `expected`.
+    async fn assert_values(engine: &LsmStorageEngine, expected: &[(&str, Vec<u8>)]) {
+        for (key, value) in expected {
+            assert!(engine.get(key.as_bytes()).await.unwrap().as_ref() == Some(value), "{key}");
+        }
+    }
+
+    // The next table is numbered above an unlisted one; once no number is
+    // left the flush fails and keeps its MemTable.
+    #[test]
+    fn foreign_sstable_name_never_lets_a_flush_replace_a_table() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut expected = Vec::new();
+            let mut engine = engine_split(dir.path()).await.unwrap();
+            for (i, key) in ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"].into_iter().enumerate() {
+                let foreign = match i {
+                    6 => Some(("sstable_000007.sst", "orphan")),
+                    7 => Some(("sstable_18446744073709551614.sst", "foreign")),
+                    _ => None,
+                };
+                if let Some((name, content)) = foreign {
+                    drop(engine);
+                    std::fs::write(dir.path().join("sst").join(name), content).unwrap();
+                    engine = engine_split(dir.path()).await.unwrap();
+                }
+                let value = format!("v{i}").into_bytes();
+                engine.put(key.as_bytes(), &value).await.unwrap();
+                expected.push((key, value));
+                let id = [0, 1, 2, 3, 4, 5, 8, u64::MAX].get(i);
+                if let Some(&id) = id {
+                    assert_eq!(flush_new_table(&engine).await, id);
+                }
+            }
+            engine.freeze_active_memtable();
+            let err = engine.flush_memtable().await.unwrap_err();
+            let text = format!(
+                "no SSTable id is left in {}; take a backup and restore it into an empty data directory",
+                dir.path().join("sst").display()
+            );
+            assert_eq!(err.to_string(), text);
+            assert_values(&engine, &expected).await;
+            for (name, content) in [("sstable_000007.sst", "orphan"), ("sstable_18446744073709551614.sst", "foreign")] {
+                assert_eq!(std::fs::read_to_string(dir.path().join("sst").join(name)).unwrap(), content);
+            }
+            assert!(!engine.file_manager.can_allocate(1));
+            assert!(engine.file_manager.can_allocate(0));
+        })
+    }
+
+    // A compaction that runs out of numbers deletes the output it wrote.
+    #[test]
+    fn foreign_sstable_name_a_compaction_without_a_number_left_changes_nothing() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            let expected = [("a", vec![b'a'; 900]), ("b", vec![b'b'; 900])];
+            for (key, value) in &expected {
+                engine.put(key.as_bytes(), value).await.unwrap();
+                flush_new_table(&engine).await;
+            }
+            drop(engine);
+            let sst = dir.path().join("sst");
+            std::fs::write(sst.join("sstable_18446744073709551614.sst"), b"foreign").unwrap();
+            let files = || {
+                let names = std::fs::read_dir(&sst).unwrap().map(|entry| entry.unwrap().path());
+                names.map(|path| (path.clone(), std::fs::read(path).unwrap())).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let before = files();
+
+            let compaction = CompactionConfig { max_sstable_size: 1, ..CompactionConfig::default() };
+            let options = LsmEngineOptions { compaction, ..LsmEngineOptions::default() };
+            let engine = engine_split_with(dir.path(), options).await.unwrap();
+            assert!(engine.file_manager.can_allocate(1));
+            let err = engine.compact_level(0).await.unwrap_err();
+            assert!(err.to_string().starts_with("no SSTable id is left in "), "{err:#}");
+            assert!(!engine.file_manager.can_allocate(1), "the first output took the last number");
+            assert_eq!(files().keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+            for (path, content) in before.iter().filter(|(path, _)| path.extension().is_some()) {
+                assert!(std::fs::read(path).unwrap() == *content, "{}", path.display());
+            }
+            assert_values(&engine, &expected).await;
+        })
+    }
+
+    #[test]
+    fn foreign_generation_name_next_to_the_value_log_is_left_alone() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            drop(engine);
+            let vlog = |ending: &str| dir.path().join("vlog").join(format!("vlog.log{ending}"));
+            std::fs::write(vlog(".03"), b"copy").unwrap();
+            std::fs::write(vlog(".+4"), b"").unwrap();
+
+            let engine = engine_split(dir.path()).await.unwrap();
+            assert_eq!(engine.version().vlog_ids(), [1]);
+            assert_eq!(engine.version().active_vlog.id(), 1);
+            assert!(!vlog(".3").exists() && !vlog(".4").exists());
+            assert_eq!(std::fs::read(vlog(".03")).unwrap(), b"copy");
+            assert_eq!(std::fs::read(vlog(".+4")).unwrap(), b"");
+            assert_values(&engine, &[("a", vlog_value(b'a'))]).await;
+        })
+    }
+
+    #[test]
+    fn generation_limit_cleanup_stops_at_the_highest_generation() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            drop(engine);
+            let vlog_path = dir.path().join("vlog").join("vlog.log");
+            std::fs::write(generation_path(&vlog_path, 4_294_967_294), b"").unwrap();
+
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            assert_eq!(engine.version().active_vlog.id(), 4_294_967_294);
+            engine.put(b"b", &vlog_value(b'b')).await.unwrap();
+            flush_new_table(&engine).await;
+            let janitor = engine.build_janitor(gc_always());
+            assert!(janitor.run_gc().await.unwrap().ran);
+            assert_eq!(engine.version().active_vlog.id(), u32::MAX);
+
+            let log = crate::storage::test_log::LogLines::capture();
+            let text = format!(
+                "value log cleanup of {} is not possible: generation 4294967295 is the highest a value log can have; \
+                 take a backup and restore it into an empty data directory",
+                vlog_path.display()
+            );
+            assert_eq!(janitor.run_gc().await.unwrap_err().to_string(), text);
+            assert!(!janitor.run_gc().await.unwrap().ran);
+            let lines = log.with(&vlog_path.display().to_string());
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("ERROR") && lines[0].ends_with(&text), "{lines:?}");
+            assert_eq!(engine.version().active_vlog.id(), u32::MAX);
+            assert!(!vlog_path.exists());
+            assert_values(&engine, &[("a", vlog_value(b'a')), ("b", vlog_value(b'b'))]).await;
+        })
+    }
+
+    #[test]
+    fn generation_limit_cleanup_needs_free_sstable_ids() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let engine = engine_split(dir.path()).await.unwrap();
+            engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+            flush_new_table(&engine).await;
+            drop(engine);
+            let foreign = dir.path().join("sst").join("sstable_18446744073709551614.sst");
+            std::fs::write(foreign, b"foreign").unwrap();
+
+            let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+            engine.put(b"b", &vlog_value(b'b')).await.unwrap();
+            assert_eq!(flush_new_table(&engine).await, u64::MAX);
+            let tables = || engine.manifest.read().levels.iter().flatten().map(|table| table.file_id).collect::<Vec<_>>();
+            let before = tables();
+            let janitor = engine.build_janitor(gc_always());
+            let log = crate::storage::test_log::LogLines::capture();
+            let text = format!("no SSTable id is left in {}", dir.path().join("sst").display());
+            let err = janitor.run_gc().await.unwrap_err();
+            assert!(err.to_string().starts_with(&text), "{err:#}");
+            assert!(!dir.path().join("vlog").join("vlog.log.2").exists());
+            assert_eq!(engine.version().active_vlog.id(), 1);
+            engine.put(b"c", &vlog_value(b'c')).await.unwrap();
+            assert_eq!(tables(), before);
+            assert_values(&engine, &[("a", vlog_value(b'a')), ("b", vlog_value(b'b')), ("c", vlog_value(b'c'))]).await;
+
+            assert!(!janitor.run_gc().await.unwrap().ran);
+            let lines = log.with(&text);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with("ERROR"), "{lines:?}");
+        })
+    }
+
+    // Two numbers are enough for the two tables, but the cleanup also
+    // writes what the MemTable holds into a table and then anew.
+    #[test]
+    fn generation_limit_cleanup_counts_the_tables_of_its_own_flush() {
+        crate::core::engine_runtime::block_on(async {
+            for (free, runs) in [(3, false), (20, true)] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let engine = engine_split(dir.path()).await.unwrap();
+                engine.put(b"a", &vlog_value(b'a')).await.unwrap();
+                flush_new_table(&engine).await;
+                engine.put(b"b", &vlog_value(b'b')).await.unwrap();
+                flush_new_table(&engine).await;
+                drop(engine);
+                let foreign = dir.path().join("sst").join(format!("sstable_{}.sst", u64::MAX - free));
+                std::fs::write(foreign, b"foreign").unwrap();
+
+                let engine = Arc::new(engine_split(dir.path()).await.unwrap());
+                engine.put(b"c", &vlog_value(b'c')).await.unwrap();
+                let collected = engine.build_janitor(gc_always()).run_gc().await;
+                assert_eq!(collected.is_ok_and(|stats| stats.ran), runs, "{free} free");
+                assert_eq!(engine.version().vlog_ids(), if runs { [2] } else { [1] });
+                assert_values(&engine, &[("a", vlog_value(b'a')), ("b", vlog_value(b'b')), ("c", vlog_value(b'c'))]).await;
+            }
+        })
     }
 
     // Test 4: of 180 failures in a row, the first and every 60th get a log

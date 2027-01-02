@@ -506,8 +506,10 @@ fn shard_dirs(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+/// Whether `name` is one [`layout::shard_dir`] writes.
 fn is_shard_name(name: &str) -> bool {
-    name.strip_prefix("shard_").is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+    let k = name.strip_prefix("shard_").and_then(|k| k.parse().ok());
+    k.is_some_and(|k| layout::shard_dir(Path::new(""), k) == Path::new(name))
 }
 
 #[cfg(test)]
@@ -1391,6 +1393,30 @@ mod tests {
         assert!(!stale.exists(), "removed on a run with the same shard count");
         assert!(dir.path().join("migrate_scripts").join("run.sh").is_file());
         assert!(dir.path().join("migrate_20260101T000000Z").join("notes").is_file());
+    }
+
+    #[test]
+    fn foreign_shard_name_is_not_a_shard_directory() {
+        for (name, own) in [
+            ("shard_0", true),
+            ("shard_12", true),
+            ("shard_007", false),
+            ("shard_00", false),
+            ("shard_+1", false),
+            ("shard_", false),
+            ("shard_1x", false),
+        ] {
+            assert_eq!(is_shard_name(name), own, "{name}");
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["shard_0", "shard_1", "shard_007"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("shard_2"), b"").unwrap();
+        let mut found = shard_dirs(dir.path()).unwrap();
+        found.sort();
+        assert_eq!(found, [dir.path().join("shard_0"), dir.path().join("shard_1")]);
     }
 
     // A root whose staging directory or one of whose shard directories lies

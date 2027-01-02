@@ -336,7 +336,27 @@ pub fn generation_path(base: &Path, id: u32) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Ids of all generation files present next to `base`, ascending. Generation 1
+/// The id that ends the name of a generation file as [`generation_path`]
+/// writes it: 2 to `u32::MAX`, without a sign or a leading zero.
+pub(crate) fn parse_generation(suffix: &str) -> Option<u32> {
+    let id: u32 = suffix.parse().ok()?;
+    (id >= 2 && id.to_string() == suffix).then_some(id)
+}
+
+/// The Janitor cannot number another generation.
+#[derive(Error, Debug)]
+#[error(
+    "value log cleanup of {} is not possible: generation {} is the highest a value log can have; take a backup and \
+     restore it into an empty data directory",
+    .base.display(),
+    u32::MAX
+)]
+pub(crate) struct NoGenerationLeft {
+    pub base: PathBuf,
+}
+
+/// Ids of all generation files present next to `base`, ascending. Only a name
+/// [`generation_path`] writes counts, see [`parse_generation`]. Generation 1
 /// is always included: [`VLog::new`] creates the canonical file for a new
 /// store and anew after the Janitor deleted it.
 pub fn discover_generations(base: &Path) -> anyhow::Result<Vec<u32>> {
@@ -357,14 +377,7 @@ pub fn discover_generations(base: &Path) -> anyhow::Result<Vec<u32>> {
     };
     for entry in entries {
         let name = entry.with_context(unlistable)?.file_name();
-        let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
-            continue;
-        };
-        if let Ok(id) = suffix.parse::<u32>() {
-            if id >= 2 {
-                ids.push(id);
-            }
-        }
+        ids.extend(name.to_str().and_then(|n| n.strip_prefix(&prefix)).and_then(parse_generation));
     }
     ids.sort_unstable();
     Ok(ids)
@@ -419,6 +432,20 @@ pub(crate) fn checked_value(path: &Path, offset: u64, value: Vec<u8>, checksum: 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    // Only the spelling of `generation_path` counts, over the whole range.
+    #[test]
+    fn foreign_generation_name_is_not_a_value_log_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().join("luradb.vlog");
+        let endings =
+            ["", ".0", ".1", ".2", ".03", ".+4", ".5x", ".06", ".4294967295", ".4294967296", ".upgrade.7"];
+        for ending in endings {
+            std::fs::write(dir.path().join(format!("luradb.vlog{ending}")), b"").unwrap();
+        }
+        std::fs::write(dir.path().join("lock"), b"").unwrap();
+        assert_eq!(discover_generations(&base).unwrap(), [1, 2, 4294967295]);
+    }
 
     // A sealed generation rejects appends but stays readable.
     #[test]

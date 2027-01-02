@@ -975,7 +975,7 @@ pub(crate) mod tests {
         if !run.has_next()? {
             return Ok(None);
         }
-        let file_id = files.allocate_file_id();
+        let file_id = files.allocate_file_id().unwrap();
         let mut writer = files.begin_sstable(file_id).await?;
         let summary = run.next_sstable(&mut writer).await?.expect("has_next promised an entry");
         writer.finish().await?;
@@ -1247,7 +1247,7 @@ pub(crate) mod tests {
             let files = FileManager::new(dir.path()).await?;
             let mut run = job.compact()?;
             assert!(run.has_next()?);
-            let file_id = files.allocate_file_id();
+            let file_id = files.allocate_file_id().unwrap();
             let mut writer = files.begin_sstable(file_id).await?;
 
             let temp_path = dir.path().join(format!("sstable_{file_id:06}.sst.tmp"));

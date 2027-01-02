@@ -36,11 +36,11 @@ use crate::engines::lsm::engine::LsmStorageEngine;
 use crate::engines::lsm::engine::TestHook;
 use crate::engines::lsm::reader::SnapshotRegistry;
 use crate::engines::lsm::version::VersionCell;
-use crate::storage::file_manager::FileManager;
+use crate::storage::file_manager::{FileManager, NoSstableIdLeft};
 use crate::storage::format::DataBlockValue;
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata};
 use crate::storage::sstable::{SSTableBuilder, SSTableReader};
-use crate::storage::vlog::{checked_value, generation_path, read_failure, VLog};
+use crate::storage::vlog::{checked_value, generation_path, read_failure, NoGenerationLeft, VLog};
 use crate::storage::DamagedData;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
@@ -185,9 +185,10 @@ pub struct Janitor {
     resources: Resources,
     /// Cycles skipped for want of disk space.
     space: SpaceWait,
-    /// A cycle found damage. None runs until the next start: each would fail
-    /// on it again and leave another generation behind.
-    found_damage: AtomicBool,
+    /// A cycle found damage or no generation or SSTable id left. None runs
+    /// until the next start: each would fail again, after damage leaving
+    /// another generation behind.
+    stopped: AtomicBool,
 
     /// Test-only pause point between opening the rebuilt readers and
     /// installing them.
@@ -244,7 +245,7 @@ impl Janitor {
             retired: Mutex::new(Vec::new()),
             resources,
             space: SpaceWait::default(),
-            found_damage: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             #[cfg(test)]
             install_hook: None,
             #[cfg(test)]
@@ -310,17 +311,22 @@ impl Janitor {
     /// is below the threshold, or the value log's volume has less free space
     /// than the live values take, the cycle is a no-op. Every run, a skipped
     /// one included, first deletes the retired generations no version holds
-    /// any more. After a cycle that failed on damaged data every later one is
-    /// skipped.
+    /// any more. After a cycle that failed on damaged data or for want of a
+    /// generation or SSTable id every later one is skipped.
     pub async fn run_gc(&self) -> Result<GcStats> {
         self.delete_retired_generations(false).await;
-        if self.found_damage.load(Ordering::Relaxed) {
+        if self.stopped.load(Ordering::Relaxed) {
             return Ok(GcStats::skipped());
         }
         let collected = self.collect().await;
-        if let Some(damaged) = collected.as_ref().err().and_then(|e| e.downcast_ref::<DamagedData>()) {
-            tracing::error!("value log cleanup stops until the next start: {damaged}");
-            self.found_damage.store(true, Ordering::Relaxed);
+        if let Err(e) = &collected {
+            if e.is::<DamagedData>() {
+                tracing::error!("value log cleanup stops until the next start: {e}");
+                self.stopped.store(true, Ordering::Relaxed);
+            } else if e.is::<NoGenerationLeft>() || e.is::<NoSstableIdLeft>() {
+                tracing::error!("{e}");
+                self.stopped.store(true, Ordering::Relaxed);
+            }
         }
         collected
     }
@@ -383,9 +389,20 @@ impl Janitor {
             None => None,
         };
 
-        // New writes land here from now on; `u32` overflow needs 4 billion GC
-        // cycles on one store and is unreachable in practice.
-        let new_id = source_ids.iter().max().copied().unwrap_or(0) + 1;
+        let highest = source_ids.iter().max().copied().unwrap_or(0);
+        let Some(new_id) = highest.checked_add(1) else {
+            return Err(NoGenerationLeft { base: self.vlog_base_path.clone() }.into());
+        };
+        // Under the maintenance lock, where no compaction takes ids. Each
+        // table takes one for its rebuild, each MemTable, the fresh one of
+        // `activate` included, one for its flush as well.
+        let tables = self.manifest.read().total_sstables();
+        let memtables = self.version.get().memtables_newest_first().count() + 1;
+        if !self.file_manager.can_allocate((tables + 2 * memtables) as u64) {
+            return Err(NoSstableIdLeft { dir: self.file_manager.dir().to_path_buf() }.into());
+        }
+
+        // New writes land here from now on.
         let new_path = generation_path(&self.vlog_base_path, new_id);
         let new_vlog = Arc::new(VLog::open(&new_path, new_id).await?);
         self.activate(Arc::clone(&new_vlog)).await;
@@ -687,7 +704,7 @@ impl Janitor {
 
         let sstable_data = builder.finish()?;
         let file_size = sstable_data.len() as u64;
-        let new_file_id = self.file_manager.allocate_file_id();
+        let new_file_id = self.file_manager.allocate_file_id()?;
         self.file_manager.write_sstable(new_file_id, sstable_data).await?;
 
         Ok(SSTableMetadata {
@@ -853,7 +870,7 @@ mod tests {
         assert_eq!(vlog.size(), 1016);
 
         let file_manager = Arc::new(FileManager::new(dir).await.unwrap());
-        let file_id = file_manager.allocate_file_id();
+        let file_id = file_manager.allocate_file_id().unwrap();
         let mut builder = SSTableBuilder::new(1);
         builder.add(
             b"live-key".to_vec(),
@@ -993,7 +1010,7 @@ mod tests {
             let fx = gc_fixture(dir.path()).await;
             let file_manager = &fx.janitor.file_manager;
 
-            let file_id = file_manager.allocate_file_id();
+            let file_id = file_manager.allocate_file_id().unwrap();
             let mut builder = SSTableBuilder::new(50_000);
             for i in 0..1000 {
                 builder.add(
@@ -1095,7 +1112,7 @@ mod tests {
         entries: &[(&[u8], u64, &[u8])],
         level: usize,
     ) -> SSTableMetadata {
-        let file_id = file_manager.allocate_file_id();
+        let file_id = file_manager.allocate_file_id().unwrap();
         let mut builder = SSTableBuilder::new(entries.len());
         for (key, off, value) in entries {
             builder.add(
@@ -1352,7 +1369,7 @@ mod tests {
                 (ValuePointer::NULL, true),
                 (ValuePointer::TOMBSTONE, true),
             ] {
-                let file_id = file_manager.allocate_file_id();
+                let file_id = file_manager.allocate_file_id().unwrap();
                 let mut builder = SSTableBuilder::new(1);
                 builder.add(b"k".to_vec(), ValuePointer { ..found });
                 file_manager.write_sstable(file_id, builder.finish().unwrap()).await.unwrap();

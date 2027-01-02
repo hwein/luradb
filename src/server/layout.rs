@@ -7,6 +7,7 @@
 use crate::config::LuraConfig;
 use crate::control::system;
 use crate::engines::lsm::engine::LsmStorageEngine;
+use crate::storage::file_manager::{is_temporary, parse_sstable_id};
 use crate::storage::sync_dir;
 use crate::storage::vlog::{discover_generations, generation_path};
 use anyhow::Context;
@@ -125,10 +126,10 @@ async fn legacy_files(config: &LuraConfig) -> anyhow::Result<Vec<(PathBuf, PathB
         .collect())
 }
 
-/// SSTables, their temporary files and the manifest.
+/// SSTables, the manifest and the temporary files of both.
 fn is_sstable_dir_file(path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    name.starts_with("MANIFEST") || name.starts_with("sstable_")
+    name == "MANIFEST" || parse_sstable_id(name).is_some() || is_temporary(name)
 }
 
 #[cfg(test)]
@@ -140,6 +141,32 @@ mod tests {
         assert_eq!(shard_file(Path::new("/data/luradb.vlog"), 0), PathBuf::from("/data/shard_0/luradb.vlog"));
         assert_eq!(shard_file(Path::new("luradb.vlog"), 3), PathBuf::from("shard_3/luradb.vlog"));
         assert_eq!(shard_dir(Path::new("/data/sstables"), 1), PathBuf::from("/data/sstables/shard_1"));
+    }
+
+    #[test]
+    fn foreign_sstable_name_is_no_legacy_layout_file() {
+        crate::core::engine_runtime::block_on(async {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut config = LuraConfig::default();
+            let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+            (config.storage.wal_path, config.storage.vlog_path) = (at("kv.wal"), at("kv.vlog"));
+            (config.storage.sstable_dir, config.storage.system_dir) = (at("kv_sstables"), at("sys"));
+            (config.json.wal_path, config.json.vlog_path) = (at("json.wal"), at("json.vlog"));
+            config.json.sstable_dir = at("json_sstables");
+            (config.rel.wal_path, config.rel.vlog_path) = (at("rel.wal"), at("rel.vlog"));
+            config.rel.sstable_dir = at("rel_sstables");
+            let sstables = dir.path().join("kv_sstables");
+            std::fs::create_dir(&sstables).unwrap();
+            let create = |names: &[&str]| names.iter().for_each(|name| std::fs::write(sstables.join(name), b"x").unwrap());
+
+            create(&["sstable_42.sst", "MANIFEST.bak", "notes.tmp", "sstable_42.sst.tmp"]);
+            assert_eq!(legacy_files(&config).await.unwrap(), []);
+
+            let own = ["MANIFEST", "MANIFEST.tmp", "sstable_000005.sst.tmp", "sstable_000042.sst"];
+            create(&own);
+            let expected = own.map(|name| (sstables.join(name), sstables.join("shard_0").join(name)));
+            assert_eq!(legacy_files(&config).await.unwrap(), expected);
+        })
     }
 
     // A file found both in its old place and in shard_0/ stops the start

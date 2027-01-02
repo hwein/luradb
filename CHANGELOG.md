@@ -97,6 +97,7 @@ All notable changes to LuraDB are documented in this file.
 - The value log cleanup no longer loses stored values when it cannot read an SSTable for a moment, for example with too many files open.
 - With `lsm.vlog_inline_threshold = 0`, keys with an empty value stay readable after a value log cleanup.
 - Admins from [[auth.admins]] keep their creation time across restarts.
+- Files and shard directories that only resemble the server's own are left alone, and SSTable and value log numbers no longer wrap around; a conversion that would need a too high value log number stops the start with exit code 5.
 
 ### Security
 

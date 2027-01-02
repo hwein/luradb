@@ -16,7 +16,8 @@ use crate::storage::format::{DataBlockValue, ValuePointer};
 use crate::storage::manifest::{Manifest, ManifestManager, SSTableMetadata, UpgradeMarks};
 use crate::storage::sstable::{SSTableBuilder, SSTableSummary};
 use crate::storage::vlog::{
-    self, discover_generations, generation_path, read_failure, refuse_damaged_store, VLogError, MISSING_VALUE_LOG,
+    self, discover_generations, generation_path, parse_generation, read_failure, refuse_damaged_store, VLogError,
+    MISSING_VALUE_LOG,
 };
 use crate::storage::{legacy, or_current, sync_dirs, DamagedData};
 use anyhow::{Context, Result};
@@ -29,6 +30,10 @@ use std::sync::Arc;
 
 /// Bytes a value log is copied in at a time.
 const COPY_BUFFER_LEN: usize = 1 << 20;
+
+/// The way out of a value log generation too high to renumber.
+const HIGH_GENERATION_REMEDY: &str = "remove the file if it does not belong to this store; otherwise restore a backup \
+    taken before the update, with users and keys (include_auth), into an empty data directory";
 
 /// What a conversion did.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,7 +61,8 @@ pub(crate) async fn prepare_store(
 /// nothing to do. Fails with [`DamagedData`] over a manifest of neither format
 /// and a store that lacks its manifest or a value log: before it changes
 /// anything, but for a later value log of a store of the previous format,
-/// whose loss shows only once the copies have begun.
+/// whose loss shows only once the copies have begun. So it does over a value
+/// log too high to renumber, before the first copy.
 pub async fn convert_store(vlog_path: &Path, manifest: &ManifestManager) -> Result<Option<UpgradeReport>> {
     let dir = manifest.dir();
     let bytes = manifest.read().await?;
@@ -191,7 +197,7 @@ fn copies(vlog_path: &Path) -> Result<Vec<(u32, PathBuf)>> {
     let Some(name) = vlog_path.file_name().and_then(|name| name.to_str()) else { return Ok(Vec::new()) };
     let prefix = format!("{name}.upgrade.");
     let dir = vlog_path.parent().unwrap_or(Path::new(""));
-    let ids = file_names(dir)?.into_iter().filter_map(|name| name.strip_prefix(&prefix)?.parse().ok());
+    let ids = file_names(dir)?.into_iter().filter_map(|name| parse_generation(name.strip_prefix(&prefix)?));
     Ok(ids.map(|id| (id, copy_path(vlog_path, id))).collect())
 }
 
@@ -236,9 +242,19 @@ async fn write_converted(vlog_path: &Path, manifest: &ManifestManager, bytes: &[
 
     let old_generations = generations(vlog_path)?;
     let shift = old_generations.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    if shift.checked_add(shift).is_none() {
+        return Err(DamagedData {
+            path: generation_path(vlog_path, shift),
+            what: format!(
+                "value log generation {shift} is too high to renumber for the conversion to the current data format"
+            ),
+            remedy: HIGH_GENERATION_REMEDY.to_string(),
+        }
+        .into());
+    }
     let mut logs = HashMap::new();
     for (id, path) in old_generations {
-        let new_id = id.checked_add(shift).with_context(|| format!("{} leaves no number for its copy", path.display()))?;
+        let new_id = id + shift;
         let copy = copy_path(vlog_path, new_id);
         let log = tokio::task::spawn_blocking(move || copy_generation(path, &copy, new_id)).await??;
         logs.insert(id, log);
@@ -247,11 +263,12 @@ async fn write_converted(vlog_path: &Path, manifest: &ManifestManager, bytes: &[
     let logs = Arc::new(logs);
 
     let files = FileManager::new(dir).await?;
-    let ids: Vec<u64> = tables.iter().map(|_| files.allocate_file_id()).collect();
-    let marks = UpgradeMarks {
-        first_generation: shift + 1,
-        first_sstable: ids.first().copied().unwrap_or_else(|| files.allocate_file_id()),
+    let ids = tables.iter().map(|_| files.allocate_file_id()).collect::<Result<Vec<u64>>>()?;
+    let first_sstable = match ids.first() {
+        Some(&id) => id,
+        None => files.allocate_file_id()?,
     };
+    let marks = UpgradeMarks { first_generation: shift + 1, first_sstable };
     let mut converted = Vec::with_capacity(count);
     let mut named = BTreeSet::new();
     for (i, (table, file_id)) in tables.into_iter().zip(ids).enumerate() {
@@ -1086,6 +1103,92 @@ pub(crate) mod tests {
             std::fs::rename(&away, &sst).unwrap();
             let engine = engine_split(dir.path()).await.unwrap();
             assert_reads(&engine, &[(b"a", Some(&vlog_value(b'a')))]).await;
+        })
+    }
+
+    /// Writes each of `files`, paths below `dir` with their content.
+    fn leave(dir: &TempDir, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            std::fs::write(dir.path().join(path), content).unwrap();
+        }
+    }
+
+    fn assert_left(dir: &TempDir, files: &[(&str, &str)]) {
+        for (path, content) in files {
+            assert_eq!(std::fs::read_to_string(dir.path().join(path)).ok().as_deref(), Some(*content), "{path}");
+        }
+    }
+
+    // Read loosely, `sstable_00.sst` and `vlog.log.01` would be files of the
+    // old store.
+    #[test]
+    fn foreign_file_conversion_leaves_foreign_files_alone() {
+        block_on(async {
+            let dir = fixture("store");
+            let foreign = [
+                ("sst/sstable_42.sst", "foreign"),
+                ("sst/sstable_00.sst", "foreign"),
+                ("sst/notes.tmp", "notes"),
+                ("vlog/vlog.log.03", "copy"),
+                ("vlog/vlog.log.01", "copy"),
+                ("vlog/notes.tmp", "notes"),
+            ];
+            leave(&dir, &foreign);
+            for _ in 0..2 {
+                let engine = engine_split(dir.path()).await.unwrap();
+                assert_left(&dir, &foreign);
+                assert_reads(&engine, &[(b"a", Some(b"alpha")), (b"big", Some(&vlog_value(b'b')))]).await;
+            }
+        })
+    }
+
+    // Neither before the new manifest nor after it, when the clearing up
+    // renames the copies.
+    #[test]
+    fn foreign_file_conversion_does_not_rename_a_foreign_upgrade_file() {
+        block_on(async {
+            let foreign = [("vlog/vlog.log.upgrade.04", "foreign")];
+            for replaced in [false, true] {
+                let dir = fixture("store-gc");
+                if replaced {
+                    test_stop_after(dir.path(), 6);
+                    engine_split(dir.path()).await.map(drop).unwrap_err();
+                    test_go_on(dir.path());
+                    assert!(loaded(&dir).await.upgrade.is_some());
+                    assert!(copy_path(&vlog_path(&dir), 4).exists());
+                }
+                leave(&dir, &foreign);
+                let engine = engine_split(dir.path()).await.unwrap();
+                assert_left(&dir, &foreign);
+                let fourth = std::fs::read(generation_path(&vlog_path(&dir), 4)).unwrap();
+                assert!(fourth.starts_with(&vlog::header(4)));
+                let values = [vlog_value(b'c'), vlog_value(b'd')];
+                assert_reads(&engine, &[(b"big2", Some(&values[0])), (b"big3", Some(&values[1]))]).await;
+            }
+        })
+    }
+
+    #[test]
+    fn generation_limit_a_conversion_that_would_overflow_stops() {
+        block_on(async {
+            let dir = fixture("store");
+            let manifest = std::fs::read(manifest_path(&dir)).unwrap();
+            let high = generation_path(&vlog_path(&dir), 2_147_483_648);
+            std::fs::write(&high, b"").unwrap();
+            let (path, text) = damage(engine_split(dir.path()).await.map(drop).unwrap_err());
+            assert_eq!(path, high);
+            assert!(text.contains("value log generation 2147483648 is too high to renumber"), "{text}");
+            assert!(text.contains("; remove the file if it does not belong to this store; otherwise restore a backup"), "{text}");
+            assert_eq!(std::fs::read(manifest_path(&dir)).unwrap(), manifest);
+            assert_eq!(file_names(&dir.path().join("vlog")).unwrap(), ["vlog.log", "vlog.log.2147483648"]);
+
+            let dir = fixture("store");
+            std::fs::write(generation_path(&vlog_path(&dir), 2_147_483_647), b"").unwrap();
+            for _ in 0..2 {
+                let engine = engine_split(dir.path()).await.unwrap();
+                assert_reads(&engine, &[(b"big", Some(&vlog_value(b'b')))]).await;
+                assert!(generation_path(&vlog_path(&dir), 4_294_967_294).exists());
+            }
         })
     }
 

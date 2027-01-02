@@ -24,7 +24,7 @@ use crate::{
         checkpoint::{Holder, WalCheckpoint, WAL_CHECKPOINT_INTERVAL},
         domains,
         resources::{self, ResourceWatch, Resources, RESOURCE_WATCH_INTERVAL},
-        system::{self, DATA_FORMAT},
+        system::{self, DirInUse, DATA_FORMAT},
         ControlPlane, DomainRules, Engine, Owners, Shard, ShardCommand, ShardOwners,
     },
     core::{
@@ -110,7 +110,7 @@ struct Cluster {
     shm_manager: Option<Arc<ShmManager>>,
     shm: Option<ShmServices>,
     storage_thread: StorageThread,
-    /// Released last, once every file is closed.
+    /// The lock files of every data directory, released last, once every file is closed.
     lock: system::DataLock,
     #[cfg(test)]
     system_dir: String,
@@ -292,7 +292,8 @@ async fn bootstrap(
     compio::fs::create_dir_all(system_dir)
         .await
         .with_context(|| format!("create storage.system_dir {}", system_dir.display()))?;
-    let lock = system::lock_data_dir(system_dir)?;
+    system::create_owned_dirs(config, &base)?;
+    let mut lock = system::lock_data_dirs(&system::data_dirs(config, &base)?).map_err(in_use_advice)?;
     let (storage_thread, hub) = start_storage_thread(config, watch.resources().io().clone())?;
 
     // The system store before the engines: data laid out for another shard
@@ -303,6 +304,7 @@ async fn bootstrap(
     let shards = layout::shard_count(config, &system_store, auto_shards).await?;
     layout::migrate(config, &system_store, shards).await?;
     system::check_shard_count(&system_store, shards).await?;
+    lock.add_shard_dirs(config, &base, shards).map_err(in_use_advice)?;
     tracing::info!("System store ready.");
     if let Some(notice) = watch.fixed_memory_notice(&resources::fixed_memory(config, shards)) {
         resources::log(&[notice]);
@@ -481,6 +483,16 @@ async fn bootstrap(
         }
     }
     Ok((cluster, (lanes, states, trusted_cidrs)))
+}
+
+/// `error` with the ways out if it is a data directory another process uses.
+fn in_use_advice(error: anyhow::Error) -> anyhow::Error {
+    let Some(DirInUse { setting, .. }) = error.downcast_ref() else { return error };
+    anyhow::anyhow!(
+        "{error}; stop that process, or point {setting} into a directory no other LuraDB process uses (a new \
+         directory starts without the data of the old one, a new storage.system_dir also without its users, \
+         permissions and shard count); under systemd, run systemctl reset-failed luradb after three failed starts"
+    )
 }
 
 /// What the control plane prepared for the release of the shards.

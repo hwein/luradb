@@ -98,6 +98,7 @@ All notable changes to LuraDB are documented in this file.
 - With `lsm.vlog_inline_threshold = 0`, keys with an empty value stay readable after a value log cleanup.
 - Admins from [[auth.admins]] keep their creation time across restarts.
 - Files and shard directories that only resemble the server's own are left alone, and SSTable and value log numbers no longer wrap around; a conversion that would need a too high value log number stops the start with exit code 5.
+- **BREAKING** A second LuraDB process stops at the start when its config shares a data directory with a running one: the system directory, a write-ahead log directory, the directory of a value log or an SSTable directory.
 
 ### Security
 
@@ -108,6 +109,7 @@ All notable changes to LuraDB are documented in this file.
 - **BREAKING** The server refuses to start when an [[auth.admins]] entry has an invalid or duplicate name, the name of a user with the User role, a key shared with another entry or a user, a key shorter than 32 characters or the install placeholder as its key.
 - **BREAKING** The container refuses to start with a LURADB_ADMIN_KEY shorter than 32 characters or with characters other than A-Z a-z 0-9 _ - . ~ +.
 - A parse error in the config file names the line and column without quoting the line.
+- Lock files of the data directories are created with mode 0600 and never through a symbolic link.
 
 ## [0.7.1] - 2026-11-09
 

@@ -1,18 +1,24 @@
 //! System store: an LSM instance of its own, under `storage.system_dir`, for
 //! the keys that belong to no domain — auth records and the store's markers.
-//! Beside it lie the lock that keeps a second process off the data and the
-//! file that names the data format of the data directory.
+//! Beside it lies the file that names the data format of the data directory.
+//! Every directory with data files has a lock file, held by the one process
+//! that uses them; the one beside the system store names that process.
 
 use crate::auth::{PREFIX_PERM, PREFIX_USER};
-use crate::core::wal::WriteAheadLog;
+use crate::config::LuraConfig;
+use crate::core::wal::{log_location, WriteAheadLog};
+use crate::engines::lsm::domain::now_secs;
 use crate::engines::lsm::engine::{BatchOp, LsmEngineConfig, LsmEngineOptions, LsmStorageEngine};
 use crate::engines::lsm::format_upgrade::prepare_store;
 use crate::engines::StorageEngine;
+use crate::server::layout::{shard_dir, shard_dirs};
 use crate::storage::vlog::VLog;
 use crate::storage::{sync_dir, DamagedData, DATA_FORMAT_FILE_REMEDY, NEWER_DATA_FORMAT_REMEDY};
 use anyhow::{Context, Result};
-use std::io::Write;
-use std::path::Path;
+use std::fs::{File, OpenOptions, Permissions, TryLockError};
+use std::io::{Read, Write};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Write-ahead log of the system store, inside `storage.system_dir`.
@@ -31,7 +37,7 @@ const LAYOUT_KEY: &[u8] = b"__sys:meta:layout";
 const SHARDED_LAYOUT: &[u8] = b"2";
 /// Set while a shard-count migration moves its new layout into place.
 const MIGRATION_KEY: &[u8] = b"__sys:meta:migration";
-/// Locked by the one process that uses the data directories.
+/// In every data directory, locked by the one process that uses it.
 const LOCK_FILE: &str = "lock";
 /// Names the data format of the data directory and the version that set it.
 const DATA_FORMAT_FILE: &str = "data_format";
@@ -39,32 +45,219 @@ const DATA_FORMAT_FILE: &str = "data_format";
 /// stored format raises it by one.
 pub const DATA_FORMAT: u32 = 1;
 
-/// Exclusive use of the data directories, held until it drops: the open
-/// descriptor holds the lock.
+/// Exclusive use of the data directories, held until it drops: the lock file
+/// of each of them, whose open descriptor holds the lock, with the device and
+/// the inode of its directory.
 pub struct DataLock {
-    _file: std::fs::File,
+    held: Vec<(File, (u64, u64))>,
 }
 
-/// Takes the lock in `dir`, the system store's directory, for this process;
-/// fails while another process holds it.
-pub fn lock_data_dir(dir: &Path) -> Result<DataLock> {
-    use std::os::fd::AsRawFd;
-    let path = dir.join(LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| anyhow::anyhow!("open {}: {e}", path.display()))?;
-    // SAFETY: flock on a descriptor this function owns.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            anyhow::bail!("{} is in use by another LuraDB process", dir.display());
+/// A data directory another process has locked.
+#[derive(Debug, thiserror::Error)]
+#[error("{} is in use by another LuraDB process ({setting}){}", dir.display(), describe(*holder))]
+pub struct DirInUse {
+    pub dir: PathBuf,
+    /// The setting that names the directory.
+    pub setting: String,
+    /// Process number and start time, in Unix seconds, of the other process.
+    pub holder: Option<(u32, u64)>,
+}
+
+fn describe(holder: Option<(u32, u64)>) -> String {
+    holder.map_or_else(String::new, |(pid, started)| {
+        let seconds = now_secs().saturating_sub(started);
+        format!(": process {pid} in its own PID namespace, started {seconds} s ago")
+    })
+}
+
+/// The name and the value of an engine's settings for its write-ahead log, its
+/// value log and its SSTable directory.
+type EnginePaths<'a> = [(&'static str, &'a str); 3];
+
+/// Each engine with whether it is enabled.
+fn engine_paths(config: &LuraConfig) -> [(bool, EnginePaths<'_>); 3] {
+    let (kv, json, rel) = (&config.storage, &config.json, &config.rel);
+    [
+        (true, [
+            ("storage.wal_path", &kv.wal_path),
+            ("storage.vlog_path", &kv.vlog_path),
+            ("storage.sstable_dir", &kv.sstable_dir),
+        ]),
+        (json.enabled, [
+            ("json.wal_path", &json.wal_path),
+            ("json.vlog_path", &json.vlog_path),
+            ("json.sstable_dir", &json.sstable_dir),
+        ]),
+        (rel.enabled, [
+            ("rel.wal_path", &rel.wal_path),
+            ("rel.vlog_path", &rel.vlog_path),
+            ("rel.sstable_dir", &rel.sstable_dir),
+        ]),
+    ]
+}
+
+/// The directory of the value log at `path`, relative to `base`.
+fn vlog_dir(base: &Path, path: &str) -> PathBuf {
+    base.join(path).parent().unwrap_or(base).to_path_buf()
+}
+
+/// Every existing directory that holds data files of `config`, each with the
+/// setting that names it: the system store's first, then those of each engine
+/// with an SSTable directory, also of one that is off, for a change of the
+/// shard count rewrites its data too. Relative paths count from `base`.
+pub fn data_dirs(config: &LuraConfig, base: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
+    let log_dir =
+        |setting: &str, path: PathBuf| log_location(&path).with_context(|| format!("{setting} {}", path.display()));
+    let system_dir = base.join(&config.storage.system_dir);
+    let system = "storage.system_dir";
+    let mut dirs = vec![(system, system_dir.clone())];
+    let inside = [log_dir(system, system_dir.join(WAL_FILE))?, system_dir.join(SSTABLE_DIR)];
+    dirs.extend(inside.into_iter().filter(|dir| dir.is_dir()).map(|dir| (system, dir)));
+    for (_, [(wal, wal_path), (vlog, vlog_path), (sstables, sstable_dir)]) in engine_paths(config) {
+        let sstable_dir = base.join(sstable_dir);
+        if !sstable_dir.is_dir() {
+            continue;
         }
-        anyhow::bail!("lock {}: {e}", path.display());
+        let roots = [(vlog, vlog_dir(base, vlog_path)), (sstables, sstable_dir)];
+        let existing = std::iter::once((wal, log_dir(wal, base.join(wal_path))?)).chain(roots.clone());
+        dirs.extend(existing.filter(|(_, dir)| dir.is_dir()));
+        for (setting, root) in roots.into_iter().filter(|(_, root)| root.is_dir()) {
+            dirs.extend(shard_dirs(&root)?.into_iter().map(|dir| (setting, dir)));
+        }
     }
-    Ok(DataLock { _file: file })
+    dirs.into_iter()
+        .map(|(setting, dir)| {
+            let canonical = std::fs::canonicalize(&dir).with_context(|| format!("{setting} {}", dir.display()))?;
+            Ok((setting, canonical))
+        })
+        .collect()
+}
+
+/// Creates `dir`, synced into its parent.
+fn create_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir(dir)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| sync_dir(dir.parent().unwrap_or(Path::new(""))))
+        .with_context(|| format!("create the data directory {}", dir.display()))
+}
+
+/// Creates the directories the storage thread and the system store would
+/// create, where nothing lies yet, for them to be locked before: that of each
+/// enabled engine's write-ahead log and those inside `storage.system_dir`.
+pub fn create_owned_dirs(config: &LuraConfig, base: &Path) -> Result<()> {
+    let system_dir = base.join(&config.storage.system_dir);
+    let logs = engine_paths(config).into_iter().filter(|(enabled, _)| *enabled).map(|(_, [(_, wal), ..])| base.join(wal));
+    let mut dirs = vec![system_dir.join(SSTABLE_DIR)];
+    for log in logs.chain([system_dir.join(WAL_FILE)]) {
+        dirs.push(log_location(&log).with_context(|| format!("create the data directory {}", log.display()))?);
+    }
+    for dir in dirs {
+        if dir.symlink_metadata().is_err() {
+            create_dir(&dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates the missing directories of the `shards` data shards of every
+/// enabled engine.
+fn create_shard_dirs(config: &LuraConfig, base: &Path, shards: u16) -> Result<()> {
+    for (_, [_, (_, vlog), (_, sstables)]) in engine_paths(config).into_iter().filter(|(enabled, _)| *enabled) {
+        for root in [vlog_dir(base, vlog), base.join(sstables)] {
+            for dir in (0..usize::from(shards)).map(|shard| shard_dir(&root, shard)) {
+                if !dir.is_dir() {
+                    create_dir(&dir)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Locks `dirs`, each with the setting that names it, for this process, and
+/// writes process number and start time into the lock file of the first.
+/// Fails with [`DirInUse`] while another process holds one of them.
+pub fn lock_data_dirs(dirs: &[(&str, PathBuf)]) -> Result<DataLock> {
+    let mut lock = DataLock { held: Vec::new() };
+    let Some((first, others)) = dirs.split_first() else { return Ok(lock) };
+    let unwritable = || format!("write {}", first.1.join(LOCK_FILE).display());
+    lock.extend(std::slice::from_ref(first))?;
+    // What an earlier holder wrote is not true of this one.
+    lock.held[0].0.set_len(0).with_context(unwritable)?;
+    lock.extend(others)?;
+    let holder = format!("pid {} started {}\n", std::process::id(), now_secs());
+    lock.held[0].0.write_all_at(holder.as_bytes(), 0).with_context(unwritable)?;
+    Ok(lock)
+}
+
+impl DataLock {
+    /// Locks `dirs`, too, except those it holds already. When one fails, it
+    /// holds what it held before.
+    pub fn extend(&mut self, dirs: &[(&str, PathBuf)]) -> Result<()> {
+        let before = self.held.len();
+        for (setting, dir) in dirs {
+            if let Err(e) = self.add(setting, dir) {
+                self.held.truncate(before);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, setting: &str, dir: &Path) -> Result<()> {
+        let meta = std::fs::metadata(dir).with_context(|| format!("{setting} {}", dir.display()))?;
+        let id = (meta.dev(), meta.ino());
+        if !self.held.iter().any(|(_, held)| *held == id) {
+            self.held.push((lock_dir(setting, dir)?, id));
+        }
+        Ok(())
+    }
+
+    /// Creates the missing directories of the `shards` data shards and locks
+    /// every data directory it does not hold yet.
+    pub fn add_shard_dirs(&mut self, config: &LuraConfig, base: &Path, shards: u16) -> Result<()> {
+        create_shard_dirs(config, base, shards)?;
+        self.extend(&data_dirs(config, base)?)
+    }
+}
+
+/// The locked lock file of `dir`. Only the account of this process can open
+/// it: whoever can, can hold the lock.
+fn lock_dir(setting: &str, dir: &Path) -> Result<File> {
+    let path = dir.join(LOCK_FILE);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(&path).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP | libc::EISDIR) => anyhow::anyhow!(
+            "{} is a symbolic link or a directory ({setting}); remove it, the next start creates the lock file anew",
+            path.display()
+        ),
+        _ => anyhow::anyhow!(
+            "open {} ({setting}): {e}; LuraDB creates and locks this file, so its account needs write access to {}",
+            path.display(),
+            dir.display()
+        ),
+    })?;
+    file.set_permissions(Permissions::from_mode(0o600))
+        .with_context(|| format!("set the mode of {} to 0600", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(DirInUse { dir: dir.to_path_buf(), setting: setting.to_string(), holder: read_holder(&file) }.into())
+        }
+        Err(TryLockError::Error(e)) => anyhow::bail!("lock {}: {e}", path.display()),
+    }
+}
+
+/// The process the lock file `file` names, `None` for anything but the line
+/// [`lock_data_dirs`] writes.
+fn read_holder(file: &File) -> Option<(u32, u64)> {
+    let mut content = String::new();
+    file.take(64).read_to_string(&mut content).ok()?;
+    let line = content.strip_suffix('\n').unwrap_or(&content);
+    let (pid, started) = line.strip_prefix("pid ")?.split_once(" started ")?;
+    let digits = |number: &str| number.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(started)).then_some((pid.parse().ok()?, started.parse().ok()?))
 }
 
 /// The data format the data directory with the system store in `dir` is
@@ -113,7 +306,7 @@ pub fn mark_data_format(dir: &Path) -> Result<()> {
     let write = || {
         #[cfg(test)]
         crate::storage::test_fault::check(&temporary)?;
-        let mut file = std::fs::File::create(&temporary)?;
+        let mut file = File::create(&temporary)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()
     };
@@ -234,6 +427,231 @@ pub async fn migrate_auth(kv: &LsmStorageEngine, sys: &LsmStorageEngine) -> Resu
 mod tests {
     use super::*;
     use crate::core::storage_thread::{TestHub, WalTarget};
+
+    /// The directories of these names, in a temporary one, symlinks resolved.
+    fn dirs<const N: usize>(tmp: &tempfile::TempDir, names: [&str; N]) -> [PathBuf; N] {
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        names.map(|name| {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            root.join(name)
+        })
+    }
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn in_use(result: Result<DataLock>) -> DirInUse {
+        result.map(|_| ()).unwrap_err().downcast().unwrap()
+    }
+
+    fn lock_text(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("lock")).unwrap()
+    }
+
+    /// Fails unless the lock file in `dir` names this process since `begun`.
+    fn assert_names_this_process(dir: &Path, begun: u64) {
+        let text = lock_text(dir);
+        let started = text.strip_prefix(&format!("pid {} started ", std::process::id())).and_then(|s| s.strip_suffix('\n'));
+        let started: u64 = started.unwrap_or_else(|| panic!("{text:?}")).parse().unwrap();
+        assert!((begun..=now_secs()).contains(&started), "{text:?}");
+    }
+
+    #[test]
+    fn lock_file_is_private_and_never_followed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [s, d, other] = dirs(&tmp, ["s", "d", "other"]);
+        let (begun, file) = (now_secs(), d.join("lock"));
+        let lock = || lock_data_dirs(&[("storage.system_dir", s.clone()), ("x", d.clone())]);
+        for before in [0o640, 0o666] {
+            std::fs::write(&file, "x").unwrap();
+            std::fs::set_permissions(&file, Permissions::from_mode(before)).unwrap();
+            lock().unwrap();
+            assert_eq!((mode(&file), lock_text(&d).as_str()), (0o600, "x"), "{before:o}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        lock().unwrap();
+        assert_eq!((mode(&file), lock_text(&d).as_str()), (0o600, ""));
+        assert_eq!(mode(&s.join("lock")), 0o600);
+        assert_names_this_process(&s, begun);
+
+        let refused = |kind: &str| {
+            let err = format!("{:#}", lock().map(|_| ()).unwrap_err());
+            let text = format!("{} is a symbolic link or a directory (x); remove it", file.display());
+            assert!(err.starts_with(&text), "{kind}: {err}");
+        };
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(other.join("target"), &file).unwrap();
+        refused("symbolic link");
+        assert!(!other.join("target").exists());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        refused("directory");
+    }
+
+    #[test]
+    fn lock_file_held_elsewhere_names_the_setting_and_frees_the_rest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [h, s, d] = dirs(&tmp, ["h", "s", "d"]);
+        let holder = lock_data_dirs(&[("storage.system_dir", h), ("storage.sstable_dir", d.clone())]).unwrap();
+        assert_eq!(lock_text(&d), "");
+        std::fs::write(s.join("lock"), "pid 1 started 0").unwrap();
+        let found = in_use(lock_data_dirs(&[("storage.system_dir", s.clone()), ("json.sstable_dir", d.clone())]));
+        assert_eq!((&found.dir, found.setting.as_str(), found.holder), (&d, "json.sstable_dir", None));
+        assert_eq!(found.to_string(), format!("{} is in use by another LuraDB process (json.sstable_dir)", d.display()));
+        assert_eq!(lock_text(&s), "");
+        lock_data_dirs(&[("storage.system_dir", s)]).unwrap();
+        drop(holder);
+        lock_data_dirs(&[("json.sstable_dir", d)]).unwrap();
+    }
+
+    #[test]
+    fn lock_file_one_per_directory() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [d] = dirs(&tmp, ["d"]);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&d, &link).unwrap();
+        let _held = lock_data_dirs(&[("a", d.clone()), ("b", d.clone()), ("c", link.clone())]).unwrap();
+        let names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert_eq!(names, ["lock"]);
+        let found = in_use(lock_data_dirs(&[("c", link)]));
+        assert_eq!((found.setting.as_str(), found.holder.unwrap().0), ("c", std::process::id()));
+    }
+
+    #[test]
+    fn lock_file_names_the_holder_only_from_valid_content() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [s] = dirs(&tmp, ["s"]);
+        let lock = || lock_data_dirs(&[("storage.system_dir", s.clone())]);
+        let (begun, held) = (now_secs(), lock().unwrap());
+        let bare = format!("{} is in use by another LuraDB process (storage.system_dir)", s.display());
+        let seconds = |text: &str, pid: u32| -> u64 {
+            let rest = text.strip_prefix(&format!("{bare}: process {pid} in its own PID namespace, started "));
+            rest.and_then(|rest| rest.strip_suffix(" s ago")).unwrap_or_else(|| panic!("{text}")).parse().unwrap()
+        };
+        assert!(seconds(&in_use(lock()).to_string(), std::process::id()) <= now_secs() - begun);
+
+        let with = |content: &str| {
+            std::fs::write(s.join("lock"), content).unwrap();
+            in_use(lock())
+        };
+        for content in ["pid 7 started 5", "pid 7 started 5\n"] {
+            let (before, found) = (now_secs(), with(content));
+            assert_eq!(found.holder, Some((7, 5)), "{content:?}");
+            assert!((before - 5..=now_secs() - 5).contains(&seconds(&found.to_string(), 7)));
+        }
+        assert_eq!(seconds(&with(&format!("pid 7 started {}", now_secs() + 1000)).to_string(), 7), 0);
+        for content in [
+            "garbage",
+            "",
+            "pid 7 started 5 x",
+            " pid 7 started 5",
+            "pid 7 started 5\n\n",
+            "pid 7 started",
+            "pid 7 started ",
+            "pid -7 started 5",
+            "pid +7 started 5",
+            "pid 7 started +5",
+        ] {
+            let found = with(content);
+            assert_eq!((found.holder, found.to_string()), (None, bare.clone()), "{content:?}");
+        }
+        drop(held);
+        lock().unwrap();
+        assert_names_this_process(&s, begun);
+    }
+
+    #[test]
+    fn lock_file_dirs_follow_the_engines_with_data() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (t, ct) = (tmp.path(), std::fs::canonicalize(tmp.path()).unwrap());
+        let mut config = LuraConfig::default();
+        let text = |names: [&str; 3]| names.map(str::to_string);
+        [config.storage.wal_path, config.storage.vlog_path, config.storage.sstable_dir] = text(["kv.wal", "kv.vlog", "kv"]);
+        config.storage.system_dir = "sys".to_string();
+        config.json.enabled = true;
+        [config.json.wal_path, config.json.vlog_path, config.json.sstable_dir] = text(["jlink.wal", "j/json.vlog", "json"]);
+        config.rel.enabled = false;
+        [config.rel.wal_path, config.rel.vlog_path, config.rel.sstable_dir] = text(["rel.wal", "rel.vlog", "rel"]);
+        dirs(&tmp, ["sys", "kv", "json", "j", "kv/shard_0", "kv/shard_x", "kv/shard_007", "j/shard_10", "j/shard_2"]);
+        std::fs::write(t.join("kv.wal"), "a log of an earlier version").unwrap();
+        std::fs::write(t.join("kv/shard_1"), "").unwrap();
+        std::os::unix::fs::symlink("../syswal", t.join("sys/wal")).unwrap();
+        std::os::unix::fs::symlink("./json.wal", t.join("jlink.wal")).unwrap();
+
+        create_owned_dirs(&config, t).unwrap();
+        for dir in ["json.wal", "syswal", "sys/sstables"] {
+            assert!(t.join(dir).is_dir(), "{dir}");
+        }
+        assert!(t.join("kv.wal").is_file());
+        assert!(!t.join("rel.wal").exists());
+        for name in ["json.wal", "jlink.wal", "sys", "syswal", "rel.wal"] {
+            assert!(!Path::new(name).exists(), "{name} in the working directory");
+        }
+
+        let mut expected = vec![
+            ("storage.system_dir", "sys"),
+            ("storage.system_dir", "syswal"),
+            ("storage.system_dir", "sys/sstables"),
+            ("storage.vlog_path", ""),
+            ("storage.sstable_dir", "kv"),
+            ("storage.sstable_dir", "kv/shard_0"),
+            ("json.wal_path", "json.wal"),
+            ("json.vlog_path", "j"),
+            ("json.sstable_dir", "json"),
+            ("json.vlog_path", "j/shard_2"),
+            ("json.vlog_path", "j/shard_10"),
+        ];
+        let at = |dirs: &[(&'static str, &str)]| {
+            dirs.iter().map(|(setting, dir)| (*setting, ct.join(dir).components().collect())).collect::<Vec<(_, PathBuf)>>()
+        };
+        assert_eq!(data_dirs(&config, t).unwrap(), at(&expected));
+        dirs(&tmp, ["rel", "rel.wal"]);
+        expected.extend([("rel.wal_path", "rel.wal"), ("rel.vlog_path", ""), ("rel.sstable_dir", "rel")]);
+        assert_eq!(data_dirs(&config, t).unwrap(), at(&expected));
+
+        let err = create_shard_dirs(&config, t, 2).unwrap_err();
+        let expected = format!("create the data directory {}: ", t.join("kv/shard_1").display());
+        assert!(format!("{err:#}").starts_with(&expected), "{err:#}");
+        std::fs::remove_file(t.join("kv/shard_1")).unwrap();
+        create_shard_dirs(&config, t, 2).unwrap();
+        for root in ["", "kv", "j", "json"] {
+            assert_eq!([0, 1, 3].map(|k| shard_dir(&t.join(root), k).is_dir()), [true, true, false], "{root}");
+        }
+        assert_eq!(std::fs::read_dir(t.join("rel")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn lock_file_in_an_unwritable_directory_names_the_setting() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [d] = dirs(&tmp, ["d"]);
+        std::fs::set_permissions(&d, Permissions::from_mode(0o500)).unwrap();
+        let result = lock_data_dirs(&[("rel.sstable_dir", d.clone())]).map(|_| ());
+        std::fs::set_permissions(&d, Permissions::from_mode(0o700)).unwrap();
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.starts_with(&format!("open {}/lock (rel.sstable_dir): ", d.display())), "{err}");
+        assert!(err.ends_with(&format!("so its account needs write access to {}", d.display())), "{err}");
+    }
+
+    #[test]
+    fn lock_file_extend_skips_held_and_frees_its_own() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let [s, h, d1, d2, d3] = dirs(&tmp, ["s", "h", "d1", "d2", "d3"]);
+        let mut mine = lock_data_dirs(&[("storage.system_dir", s), ("a", d1.clone())]).unwrap();
+        let _other = lock_data_dirs(&[("storage.system_dir", h), ("x", d3.clone())]).unwrap();
+        let result = mine.extend(&[("a", d1.clone()), ("b", d2.clone()), ("c", d3)]);
+        assert_eq!(result.unwrap_err().downcast::<DirInUse>().unwrap().setting, "c");
+        let y = lock_data_dirs(&[("y", d2.clone())]).unwrap();
+        assert_eq!(in_use(lock_data_dirs(&[("z", d1.clone())])).setting, "z");
+        drop(y);
+        mine.extend(&[("a", d1.clone()), ("b", d2.clone())]).unwrap();
+        assert_eq!(in_use(lock_data_dirs(&[("y", d2)])).setting, "y");
+        assert_eq!(std::fs::read_dir(&d1).unwrap().count(), 1);
+    }
 
     /// Fails unless the data format file in `dir` stops the start with
     /// exactly `what` and `remedy`.

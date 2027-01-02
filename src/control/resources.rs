@@ -1088,8 +1088,8 @@ fn create_data_dirs(config: &LuraConfig, base: &Path) -> anyhow::Result<Vec<Path
     for dir in &dirs {
         create(&base.join(dir))?;
     }
-    // A write-ahead log is a directory the storage hub creates and syncs
-    // itself; only its parent is made here.
+    // Only the parent of a write-ahead log is made here; the directory of the
+    // log comes from system::create_owned_dirs.
     for file in &files {
         if let Some(parent) = base.join(file).parent() {
             create(parent)?;

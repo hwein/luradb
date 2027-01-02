@@ -12,14 +12,14 @@
 
 use super::{
     control::{kv_options, start_storage_thread, MemorySplit},
-    layout,
+    layout::{self, shard_dirs},
     recovery::{self, EngineFiles},
 };
 use crate::backup::cron::format_utc_timestamp;
 use crate::config::LuraConfig;
 use crate::control::{
     resources,
-    system::{self, DATA_FORMAT},
+    system::{self, DataLock, DATA_FORMAT},
     Engine,
 };
 use crate::core::{
@@ -42,6 +42,8 @@ use std::sync::Arc;
 
 /// Where the old layout goes inside the staging directory.
 const PREVIOUS: &str = "previous";
+
+const STOP_THE_SERVER: &str = "stop the server before changing the shard count";
 
 const NOT_SHARDED: &str = "the data directory has no shard layout yet — start the server once, then shut it down";
 
@@ -84,7 +86,8 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     let engines = engine_files(config);
     let [kv, json, rel] = engines.each_ref().map(|(_, files)| files.wal.as_path());
     wal::refuse_newer_logs(&[&system_dir.join(system::WAL_FILE), kv, json, rel])?;
-    let _lock = system::lock_data_dir(system_dir).context("stop the server before changing the shard count")?;
+    let base = std::env::current_dir().context("reading the working directory")?;
+    let mut lock = system::lock_data_dirs(&system::data_dirs(config, &base)?).context(STOP_THE_SERVER)?;
     if ![0, shards].contains(&config.multicore.shards) {
         tracing::warn!(
             "[multicore].shards is {}; set it to {shards} or 0 before the server starts again.",
@@ -107,7 +110,7 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
                 "{name} data not found at {} — run the tool from the directory the service runs in (relative paths \
                  count from there; the packaged service runs in /var/lib/luradb), or start the server once with the \
                  {name} engine enabled, shut it down, then rerun",
-                std::env::current_dir()?.join(&files.sstables).display()
+                base.join(&files.sstables).display()
             );
         }
         let (unflushed, _) = unflushed_log(&files.wal).await?;
@@ -127,14 +130,13 @@ async fn migrate(config: &LuraConfig, shards: u16) -> anyhow::Result<()> {
     let probe = &resources::SystemProbe;
     #[cfg(test)]
     let probe = &*super::test_hook::probe(&config.storage.system_dir);
-    let base = std::env::current_dir().context("reading the working directory")?;
     resources::check_room(probe, &resources::stores_to_rewrite(config, &base))?;
 
     let (mut storage_thread, hub) = start_storage_thread(config, Default::default())?;
     let opened = system::open_with_wal(system_dir, WriteAheadLog::with_storage_handle(hub.clone(), WalTarget::Sys)).await;
     let result = match opened {
         Ok(sys) => {
-            let result = run(config, &sys, &hub, shards).await;
+            let result = run(config, &sys, &hub, shards, &mut lock).await;
             sys.shutdown().await;
             result
         }
@@ -160,7 +162,13 @@ async fn unflushed_log(path: &Path) -> anyhow::Result<(bool, Vec<WarnedEnd>)> {
     Ok((unflushed, skipped))
 }
 
-async fn run(config: &LuraConfig, sys: &LsmStorageEngine, hub: &StorageHandle, shards: u16) -> anyhow::Result<()> {
+async fn run(
+    config: &LuraConfig,
+    sys: &LsmStorageEngine,
+    hub: &StorageHandle,
+    shards: u16,
+    lock: &mut DataLock,
+) -> anyhow::Result<()> {
     if let Some(raw) = system::pending_migration(sys).await? {
         let marker: Marker = serde_json::from_slice(&raw).context("read the migration marker")?;
         anyhow::ensure!(
@@ -169,7 +177,7 @@ async fn run(config: &LuraConfig, sys: &LsmStorageEngine, hub: &StorageHandle, s
             marker.shards
         );
         tracing::info!("Finishing the change to {shards} data shards.");
-        return switch(sys, &marker).await;
+        return switch(sys, &marker, lock).await;
     }
 
     anyhow::ensure!(system::layout_is_sharded(sys).await?, NOT_SHARDED);
@@ -194,7 +202,7 @@ async fn run(config: &LuraConfig, sys: &LsmStorageEngine, hub: &StorageHandle, s
         return Err(e);
     }
     system::mark_migration(sys, &serde_json::to_vec(&marker)?).await?;
-    switch(sys, &marker).await
+    switch(sys, &marker, lock).await
 }
 
 /// Each engine's configured files.
@@ -426,10 +434,17 @@ fn sync_tree(dir: &Path) -> anyhow::Result<()> {
 
 /// Moves the new layout into place in every root of the marker, then records
 /// the new shard count and drops the marker in one write, and only then
-/// removes the old layout. Moves nothing unless every root is ready.
-async fn switch(sys: &LsmStorageEngine, marker: &Marker) -> anyhow::Result<()> {
+/// removes the old layout. Moves nothing unless every root is ready. The new
+/// directories are locked before they move: a lock stays with its file.
+async fn switch(sys: &LsmStorageEngine, marker: &Marker, lock: &mut DataLock) -> anyhow::Result<()> {
     for root in &marker.roots {
         check_ready(root, &root.join(&marker.staging), marker.shards)?;
+    }
+    for root in &marker.roots {
+        for parent in [root.join(&marker.staging), root.clone()] {
+            let dirs = (0..usize::from(marker.shards)).map(|k| ("--migrate-shards", layout::shard_dir(&parent, k)));
+            lock.extend(&dirs.filter(|(_, dir)| dir.is_dir()).collect::<Vec<_>>()).context(STOP_THE_SERVER)?;
+        }
     }
     for root in &marker.roots {
         swap(root, &root.join(&marker.staging), marker.shards)
@@ -491,19 +506,6 @@ fn swap(root: &Path, staging: &Path, shards: u16) -> anyhow::Result<()> {
     }
     sync_dir(root)?;
     sync_dir(staging)
-}
-
-/// The `shard_<k>/` directories in `root`.
-fn shard_dirs(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut dirs = Vec::new();
-    for entry in std::fs::read_dir(root).with_context(|| format!("read {}", root.display()))? {
-        let path = entry?.path();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        if is_shard_name(name) && path.is_dir() {
-            dirs.push(path);
-        }
-    }
-    Ok(dirs)
 }
 
 /// Whether `name` is one [`layout::shard_dir`] writes.
@@ -905,6 +907,72 @@ mod tests {
         assert!(staging_left(&dirs).is_empty(), "{:?}", staging_left(&dirs));
         let after = serve(config(dir.path(), 1), |addr| async move { observe(addr, &two_domains()).await });
         assert_eq!(after, before);
+    }
+
+    /// Every directory of a running server stops the tool, also by the
+    /// paths of an engine that is off here, and so does anything but a file
+    /// in the place of a lock file.
+    #[test]
+    fn migrate_lock_the_tool_refuses_every_directory_of_a_running_server() {
+        let (first, second) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+        let a = split_config(first.path(), 1);
+        let b = || split_config(second.path(), 0);
+        serve(split_config(second.path(), 1), |_| async {});
+        let log = second.path().join("kv/luradb.wal");
+        std::fs::remove_dir_all(&log).unwrap();
+        let roots: Vec<PathBuf> =
+            ["json", "json/sstables", "kv", "kv/sstables", "rel", "rel/sstables"].map(|root| first.path().join(root)).to_vec();
+
+        let server = Server::start(Arc::new(split_config(first.path(), 1)), Path::new("luradb.toml")).unwrap();
+        let addr = server.http_addr.unwrap();
+        then_shutdown(server, || {
+            tokio::runtime::Runtime::new().unwrap().block_on(fill(addr, &two_domains()));
+            let mut same_sstables = b();
+            same_sstables.storage.sstable_dir = a.storage.sstable_dir.clone();
+            let mut json_off = b();
+            json_off.json = split_config(first.path(), 1).json;
+            json_off.json.enabled = false;
+            for (cfg, setting) in [(same_sstables, "(storage.sstable_dir)"), (json_off, "(json.wal_path)")] {
+                let err = migrate_shards(&cfg, 2).unwrap_err();
+                let text = format!("{err:#}");
+                assert_eq!(crate::server::exit_code(&err), 1, "{text}");
+                for part in ["stop the server before changing the shard count", "is in use by another LuraDB process", setting] {
+                    assert!(text.contains(part), "{part} missing in {text}");
+                }
+                assert!(!text.contains("point") && !text.contains("reset-failed"), "{text}");
+                assert!(!log.exists(), "the tool creates no log");
+                assert!(staging_left(&roots).is_empty(), "{:?}", staging_left(&roots));
+            }
+        });
+
+        let (lock, target) = (second.path().join("kv/sstables/lock"), second.path().join("target"));
+        let _ = std::fs::remove_file(&lock);
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        let err = migrate_shards(&b(), 2).unwrap_err();
+        assert!(format!("{err:#}").contains("lock is a symbolic link or a directory"), "{err:#}");
+        assert!(!target.exists());
+    }
+
+    /// The new shard directories are locked while they still wait in the
+    /// staging directory: one in its place has its lock file, also when the
+    /// tool stops after the first root.
+    #[test]
+    fn migrate_lock_new_shard_directories_are_locked_before_they_move() {
+        let dir = tempfile::TempDir::new().unwrap();
+        serve(split_config(dir.path(), 1), |addr| async move { fill(addr, &two_domains()).await });
+        let roots: Vec<PathBuf> =
+            ["json", "json/sstables", "kv", "kv/sstables", "rel", "rel/sstables"].map(|root| dir.path().join(root)).to_vec();
+        let locked = |root: &Path| (0..2).all(|k| layout::shard_dir(root, k).join("lock").is_file());
+
+        test_hook::fail_migration_at(&roots[0].to_string_lossy(), "after its swap");
+        migrate_shards(&split_config(dir.path(), 0), 2).unwrap_err();
+        assert!(locked(&roots[0]));
+        assert!(!layout::shard_dir(&roots[1], 1).exists(), "the others have not moved");
+
+        migrate_shards(&split_config(dir.path(), 0), 2).unwrap();
+        for root in &roots {
+            assert!(locked(root), "{}", root.display());
+        }
     }
 
     /// Damage in a log stops the tool before it changes anything; the end a
@@ -1413,9 +1481,7 @@ mod tests {
             std::fs::create_dir(dir.path().join(name)).unwrap();
         }
         std::fs::write(dir.path().join("shard_2"), b"").unwrap();
-        let mut found = shard_dirs(dir.path()).unwrap();
-        found.sort();
-        assert_eq!(found, [dir.path().join("shard_0"), dir.path().join("shard_1")]);
+        assert_eq!(shard_dirs(dir.path()).unwrap(), [dir.path().join("shard_0"), dir.path().join("shard_1")]);
     }
 
     // A root whose staging directory or one of whose shard directories lies

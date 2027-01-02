@@ -1581,7 +1581,7 @@ mod tests {
             format!("{err:#}").contains("shard count changed (stored 2, configured 1) — run `luradb --migrate-shards 1`"),
             "{err:#}"
         );
-        assert!(std::fs::read_dir(dir.path().join("sstables")).unwrap().next().is_none(), "no engine was opened");
+        assert!(holds_only_a_lock(&dir.path().join("sstables")), "no engine was opened");
     }
 
     // The guard compares against the configured shard count.
@@ -1612,7 +1612,12 @@ mod tests {
         std::fs::write(crate::core::wal::segment_path(log, 1), b"not a segment header").unwrap();
         let err = Server::start(Arc::new(cfg), &dir.path().join("luradb.toml")).err().expect("the start must fail");
         assert!(format!("{err:#}").contains("the storage thread failed to start"), "{err:#}");
-        assert!(std::fs::read_dir(dir.path().join("sstables")).unwrap().next().is_none(), "no engine was opened");
+        assert!(holds_only_a_lock(&dir.path().join("sstables")), "no engine was opened");
+    }
+
+    /// Whether `dir` is empty but for its lock file.
+    fn holds_only_a_lock(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().all(|entry| entry.unwrap().file_name() == "lock")
     }
 
     // Bootstrap barrier: every shard reports ready before any is released to
@@ -3229,7 +3234,7 @@ mod tests {
         assert_eq!(text, format!("LuraDB data format {number}\nset by LuraDB {version}\n"));
     }
 
-    /// Everything below `dir`, files with their bytes, but for the lock file.
+    /// Everything below `dir`, files with their bytes, but for the lock files.
     pub(super) fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
         let mut found = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -3246,11 +3251,172 @@ mod tests {
         found
     }
 
-    /// Removes the lock file of `cfg`, for a test that looks for a new one.
+    /// Removes the lock file of `cfg`'s system store, for a test that looks for a new one.
     pub(super) fn remove_lock(cfg: &LuraConfig) -> PathBuf {
         let lock = Path::new(&cfg.storage.system_dir).join("lock");
         std::fs::remove_file(&lock).unwrap();
         lock
+    }
+
+    /// [`test_config`] with every engine on.
+    fn all_engines_config(dir: &Path) -> LuraConfig {
+        let mut cfg = test_config(dir);
+        (cfg.json.enabled, cfg.rel.enabled) = (true, true);
+        cfg
+    }
+
+    // Whatever data directory the config of a second server shares with a
+    // running one: it stops with exit code 1 before it starts a storage
+    // thread, and the running server keeps its data.
+    #[test]
+    fn data_lock_a_second_server_sharing_a_data_directory_does_not_start() {
+        let (first, second) = (tempfile::TempDir::new().unwrap(), tempfile::TempDir::new().unwrap());
+        let a = all_engines_config(first.path());
+        let link = second.path().join("link.wal");
+        std::os::unix::fs::symlink(&a.storage.wal_path, &link).unwrap();
+        type Change<'a> = Box<dyn Fn(&mut LuraConfig) + 'a>;
+        let cases: Vec<(&str, Change)> = vec![
+            ("storage.sstable_dir", Box::new(|b| b.storage.sstable_dir = a.storage.sstable_dir.clone())),
+            ("storage.wal_path", Box::new(|b| b.storage.wal_path = a.storage.wal_path.clone())),
+            ("storage.vlog_path", Box::new(|b| b.storage.vlog_path = first.path().join("other.vlog").to_string_lossy().into_owned())),
+            ("json.wal_path", Box::new(|b| b.json.wal_path = a.json.wal_path.clone())),
+            ("rel.sstable_dir", Box::new(|b| b.rel.sstable_dir = a.rel.sstable_dir.clone())),
+            ("json.wal_path", Box::new(|b| {
+                b.json = all_engines_config(first.path()).json;
+                b.json.enabled = false;
+            })),
+            ("storage.wal_path", Box::new(|b| b.storage.wal_path = link.to_string_lossy().into_owned())),
+            ("storage.system_dir", Box::new(|b| b.storage.system_dir = a.storage.system_dir.clone())),
+            ("storage.system_dir", Box::new(|b| *b = all_engines_config(first.path()))),
+            ("storage.sstable_dir", Box::new(|b| b.storage.sstable_dir = format!("{}/shard_0", a.storage.sstable_dir))),
+            ("storage.wal_path", Box::new(|b| b.storage.wal_path = format!("{}/wal", a.storage.system_dir))),
+        ];
+
+        let server = Server::start(Arc::new(all_engines_config(first.path())), &first.path().join("luradb.toml")).unwrap();
+        let addr = server.http_addr.expect("HTTP listener enabled");
+        then_shutdown(server, || {
+            let client = tokio::runtime::Runtime::new().unwrap();
+            client.block_on(store_k(addr));
+            for (n, (setting, change)) in cases.iter().enumerate() {
+                let mut b = all_engines_config(second.path());
+                change(&mut b);
+                let shares_system_dir = b.storage.system_dir == a.storage.system_dir;
+                let err = halted_start(b, second.path());
+                let text = format!("{err:#}");
+                assert_eq!(exit_code(&err), 1, "case {}: {text}", n + 1);
+                for part in [
+                    format!("is in use by another LuraDB process ({setting})"),
+                    format!("; stop that process, or point {setting} into"),
+                    "a new storage.system_dir also without its users, permissions and shard count".to_string(),
+                    "systemctl reset-failed luradb".to_string(),
+                ] {
+                    assert!(text.contains(&part), "case {}: {part} missing in {text}", n + 1);
+                }
+                if shares_system_dir {
+                    let holder = format!("(storage.system_dir): process {} in its own PID namespace, started ", std::process::id());
+                    assert!(text.contains(&holder), "case {}: {text}", n + 1);
+                } else {
+                    assert!(!text.contains("started "), "case {}: {text}", n + 1);
+                    assert!(holds_only_a_lock(&second.path().join("sys/wal")), "case {}: no storage thread", n + 1);
+                }
+                if n + 1 == 7 {
+                    let log = std::fs::canonicalize(&a.storage.wal_path).unwrap();
+                    assert!(text.contains(&format!("{} is in use", log.display())), "{text}");
+                }
+            }
+            client.block_on(assert_k_is_there(addr));
+        });
+        serve_on(all_engines_config(first.path()), first.path(), assert_k_is_there);
+    }
+
+    /// The lock files below `dir`, by their sorted path in there.
+    fn lock_files(dir: &Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.file_name().unwrap() == "lock" {
+                    found.push(path.strip_prefix(dir).unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn data_lock_every_data_directory_of_a_server_is_locked() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let config = || {
+            let mut cfg = all_engines_config(dir);
+            cfg.multicore.shards = 2;
+            cfg
+        };
+        let mode = |path: &Path| std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777;
+        serve_on(config(), dir, |_| async {
+            let mut expected = vec!["luradb.wal/lock", "json.wal/lock", "rel.wal/lock", "sys/lock", "sys/wal/lock", "sys/sstables/lock"];
+            expected.extend(["lock", "shard_0/lock", "shard_1/lock", "sstables/lock", "sstables/shard_0/lock", "sstables/shard_1/lock"]);
+            expected.extend(["json_sstables/lock", "json_sstables/shard_0/lock", "json_sstables/shard_1/lock"]);
+            expected.extend(["rel_sstables/lock", "rel_sstables/shard_0/lock", "rel_sstables/shard_1/lock"]);
+            expected.sort();
+            assert_eq!(lock_files(dir), expected);
+            for lock in &expected {
+                let content = std::fs::read_to_string(dir.join(lock)).unwrap();
+                assert_eq!(mode(&dir.join(lock)), 0o600, "{lock}");
+                if *lock == "sys/lock" {
+                    let started = content.strip_prefix(&format!("pid {} started ", std::process::id())).and_then(|rest| rest.strip_suffix('\n'));
+                    assert!(started.is_some_and(|started| started.parse::<u64>().is_ok()), "{content:?}");
+                } else {
+                    assert_eq!(content, "", "{lock}");
+                }
+            }
+        });
+
+        let (lock, elsewhere) = (dir.join("json_sstables/lock"), dir.join("elsewhere"));
+        std::fs::remove_file(&lock).unwrap();
+        symlink(&elsewhere, &lock).unwrap();
+        let err = halted_start(config(), dir);
+        assert_eq!(exit_code(&err), 1);
+        let text = "json_sstables/lock is a symbolic link or a directory (json.sstable_dir)";
+        assert!(format!("{err:#}").contains(text), "{err:#}");
+        assert!(!elsewhere.exists());
+        std::fs::remove_file(&lock).unwrap();
+        serve_on(config(), dir, |_| async {});
+        assert!(std::fs::symlink_metadata(&lock).unwrap().is_file());
+        assert_eq!(mode(&lock), 0o600);
+
+        std::fs::rename(dir.join("sys/wal"), dir.join("syswal")).unwrap();
+        std::fs::remove_file(dir.join("syswal/lock")).unwrap();
+        symlink("../syswal", dir.join("sys/wal")).unwrap();
+        serve_on(config(), dir, |_| async {});
+        let inode = |path: &str| std::fs::metadata(dir.join(path)).unwrap().ino();
+        assert_eq!(inode("syswal/lock"), inode("sys/wal/lock"));
+    }
+
+    // A file in the place of a shard directory stops the start before any
+    // engine opens and before a shard directory gets its lock file.
+    #[test]
+    fn data_lock_shard_directories_are_made_and_locked_before_the_first_engine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.json.enabled = true;
+        cfg.multicore.shards = 2;
+        std::fs::create_dir(dir.path().join("json_sstables")).unwrap();
+        std::fs::write(dir.path().join("json_sstables/shard_1"), b"").unwrap();
+        let err = halted_start(cfg, dir.path());
+        assert_eq!(exit_code(&err), 1);
+        for part in ["create the data directory", "json_sstables/shard_1"] {
+            assert!(format!("{err:#}").contains(part), "{err:#}");
+        }
+        for shard in ["shard_0", "shard_1", "sstables/shard_0", "sstables/shard_1", "json_sstables/shard_0"] {
+            let entries = std::fs::read_dir(dir.path().join(shard)).map_or(0, |entries| entries.count());
+            assert_eq!(entries, 0, "{shard}");
+        }
     }
 
     // A file written anew would be another one: it gets its name by a rename.
@@ -4098,9 +4264,8 @@ mod tests {
             crate::storage::MIGRATION_KEY_REMEDY
         );
         assert!(format!("{err:#}").contains(&expected), "{err:#}");
-        let left: Vec<String> =
-            std::fs::read_dir(&sstables).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
-        assert_eq!(left, ["shard_0"]);
+        let names = std::fs::read_dir(&sstables).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        assert_eq!(names.filter(|name| name != "lock").collect::<Vec<_>>(), ["shard_0"]);
         serve_on(config(), dir.path(), assert_k_is_there);
     }
 

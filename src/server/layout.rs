@@ -25,6 +25,17 @@ pub(crate) fn parse_shard(name: &str) -> Option<usize> {
     (shard_dir(Path::new(""), shard) == Path::new(name)).then_some(shard)
 }
 
+/// The `shard_<k>/` directories in `root`, by their number.
+pub(crate) fn shard_dirs(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let unreadable = || format!("read {}", root.display());
+    let mut shards = Vec::new();
+    for entry in std::fs::read_dir(root).with_context(unreadable)? {
+        shards.extend(entry.with_context(unreadable)?.file_name().to_str().and_then(parse_shard));
+    }
+    shards.sort_unstable();
+    Ok(shards.into_iter().map(|shard| shard_dir(root, shard)).filter(|dir| dir.is_dir()).collect())
+}
+
 /// `path` with `shard_<shard>/` inserted before its file name.
 pub(crate) fn shard_file(path: &Path, shard: usize) -> PathBuf {
     let dir = path.parent().unwrap_or(Path::new(""));

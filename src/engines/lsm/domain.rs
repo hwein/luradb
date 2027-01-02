@@ -925,6 +925,13 @@ impl DomainStore {
         self.runtime.rate_limiter.write_bucket.drain_for_test();
     }
 
+    /// Refuses an entry this domain can never hold: an invalid key or a value
+    /// over the limit. Any other failure to write it lies in the store.
+    pub(crate) fn check_entry(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        self.validate_user_key(key)?;
+        value.map_or(Ok(()), |value| self.check_value_size(value))
+    }
+
     /// Restore-path upsert: same key and value size validation as
     /// [`Self::put`]/[`Self::put_with_ttl`] but takes the absolute
     /// `expire_at` directly (no now-relative round trip) and bypasses the

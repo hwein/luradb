@@ -13,7 +13,7 @@ use crate::auth::handlers::{bad_request, valid_name, INVALID_USER_NAME, USER_NOT
 use crate::auth::middleware::split_permission_domain;
 use crate::auth::{DomainPermission, UserRecord};
 use crate::control::{AuthChange, ConditionalWrites, ControlPlane, DomainError, Engine, Lifecycle};
-use crate::engines::json::JsonEngine;
+use crate::engines::json::{JsonEngine, JsonStoreError};
 use crate::engines::lsm::domain::{now_secs, DomainStore};
 #[cfg(test)]
 use crate::engines::lsm::engine::TestHook;
@@ -123,9 +123,10 @@ fn short_label(mut key: String) -> String {
 /// Runs the full restore: check the archive and every target domain without
 /// writing, prepare (create or empty) every target domain, then stream-apply
 /// the data. Each domain goes to the data shard that owns it on this server,
-/// whatever shard count wrote the archive. Per-entry KV, JSON and auth
-/// failures are counted in the returned [`RestoreOutcome`] and the job keeps
-/// going; an `Err` means that the job ended before it changed a domain, or, as
+/// whatever shard count wrote the archive. KV, JSON and index entries the
+/// domain refuses and auth failures are counted in the returned
+/// [`RestoreOutcome`] and the job keeps going; a write that fails in the store
+/// ends it. An `Err` means that the job ended before it changed a domain, or, as
 /// a [`RestoreFailed`], that it aborted after that. Then the domains it created
 /// are deleted again, except after [`BackupError::Stopping`]: that one comes
 /// back as it is and leaves every domain and the journal to the next start.
@@ -1082,7 +1083,7 @@ async fn apply_lines(
                     kv_stores.insert(target.clone(), store);
                 }
                 let store = kv_stores.get(&target).unwrap();
-                apply_kv_line(store, &line, now, &mut outcome).await;
+                apply_kv_line(store, &line, now, &mut outcome).await?;
                 maybe_pause(stop, "apply", kv_count, scan_batch_size, scan_pause_ms).await?;
                 kv_count += 1;
             }
@@ -1096,8 +1097,12 @@ async fn apply_lines(
                     }
                 };
                 let target = remapped(remap, &line.domain).to_string();
-                if let Err(e) = json_of(control, &target)?.create_index(&target, &line.field, line.field_type).await {
-                    outcome.fail(format!("{target}.{}", line.field), e.to_string());
+                match json_of(control, &target)?.create_index(&target, &line.field, line.field_type).await {
+                    Ok(_) => {}
+                    Err(e @ (JsonStoreError::InvalidIndexField(_) | JsonStoreError::IndexAlreadyExists { .. })) => {
+                        outcome.fail(format!("{target}.{}", line.field), e.to_string())
+                    }
+                    Err(e) => return Err(e.into()),
                 }
             }
             "doc" => {
@@ -1298,39 +1303,47 @@ fn table_input(line: &RelTableLine) -> anyhow::Result<(TableInput, Vec<IndexInpu
     Ok((TableInput { name: line.name.clone(), columns }, indexes))
 }
 
-async fn apply_kv_line(store: &DomainStore, line: &KvLine, now: u64, outcome: &mut RestoreOutcome) {
+/// Writes one entry. An entry the domain can never hold counts as failed; a
+/// write the store refuses or fails aborts the restore.
+async fn apply_kv_line(
+    store: &DomainStore,
+    line: &KvLine,
+    now: u64,
+    outcome: &mut RestoreOutcome,
+) -> anyhow::Result<()> {
     let key = match hex::decode(&line.k) {
         Ok(b) => b,
         Err(e) => {
             outcome.fail(line.k.clone(), format!("bad hex key: {e}"));
-            return;
+            return Ok(());
         }
     };
-    let result = match &line.v {
-        None => store.set_null_unthrottled(&key).await,
-        Some(v_hex) => {
-            let val = match hex::decode(v_hex) {
-                Ok(b) => b,
-                Err(e) => {
-                    outcome.fail(String::from_utf8_lossy(&key), format!("bad hex value: {e}"));
-                    return;
-                }
-            };
-            if line.expires_at != 0 && line.expires_at <= now {
-                outcome.skipped += 1;
-                return;
-            }
-            let expire_at = (line.expires_at != 0).then_some(line.expires_at);
-            store.put_unthrottled(&key, &val, expire_at).await
-        }
-    };
-    match result {
-        Ok(()) => outcome.imported += 1,
+    let value = match line.v.as_ref().map(hex::decode).transpose() {
+        Ok(value) => value,
         Err(e) => {
-            let reason = format!("key-value domain '{}': {e}", store.domain().name);
-            outcome.fail(String::from_utf8_lossy(&key), reason)
+            outcome.fail(String::from_utf8_lossy(&key), format!("bad hex value: {e}"));
+            return Ok(());
         }
+    };
+    if value.is_some() && line.expires_at != 0 && line.expires_at <= now {
+        outcome.skipped += 1;
+        return Ok(());
     }
+    let failure = |e: anyhow::Error| format!("key-value domain '{}': {e}", store.domain().name);
+    if let Err(e) = store.check_entry(&key, value.as_deref()) {
+        outcome.fail(String::from_utf8_lossy(&key), failure(e));
+        return Ok(());
+    }
+    let written = match &value {
+        None => store.set_null_unthrottled(&key).await,
+        Some(value) => {
+            let expire_at = (line.expires_at != 0).then_some(line.expires_at);
+            store.put_unthrottled(&key, value, expire_at).await
+        }
+    };
+    written.map_err(|e| anyhow::anyhow!(failure(e)))?;
+    outcome.imported += 1;
+    Ok(())
 }
 
 /// Flushes the buffered per-domain document batch via `bulk_load` on the
@@ -2882,6 +2895,41 @@ pub(crate) mod tests {
                 write_plan(&scan, &None, &to_empty),
                 "domain 'd': empty kv; domain 'default': empty kv; domain 'y': create"
             );
+        })
+    }
+
+    #[test]
+    fn restore_abort_at_a_key_value_write_the_store_refuses() {
+        crate::core::engine_runtime::block_on(async {
+            let src = archived_d().await;
+            let (dst, _purging) = target_with_old(false).await;
+            let resources = dst.kv.engine().resources();
+            let params = src.params(&dst, RestoreMode::Replace);
+            let err = restore_during(params, || resources.block_for_test(false, false)).await.unwrap_err();
+            let refused = resources.check_write().unwrap_err();
+            assert_eq!(err.to_string(), format!("key-value domain 'd': {refused}"));
+            let affected = &err.downcast_ref::<RestoreFailed>().unwrap().affected;
+            assert_eq!(affected[..], ["domain 'd': engines kv were emptied and hold at most part of the archive"]);
+            assert_eq!(dst.kv("d", "a").await, GetResult::Absent);
+        })
+    }
+
+    #[test]
+    fn restore_abort_at_an_index_the_store_refuses() {
+        crate::core::engine_runtime::block_on(async {
+            let src = instance(true).await;
+            src.create("d").await;
+            src.json().create_index("d", "city", IndexFieldType::String).await.unwrap();
+            let out = tempfile::TempDir::new().unwrap();
+            src.backup(out.path(), "bk_src", BackupScope::JsonDomain("d".to_string()), false).await;
+            let dst = instance(true).await;
+            let resources = dst.json().engine().resources();
+            let params = dst.params(out.path(), "bk_src", RestoreMode::FailIfExists);
+            let err = restore_during(params, || resources.block_for_test(false, false)).await.unwrap_err();
+            let refused = resources.check_write().unwrap_err().to_string();
+            assert!(err.to_string().contains(&refused), "{err}");
+            let affected = &err.downcast_ref::<RestoreFailed>().unwrap().affected;
+            assert!(affected.len() == 1 && affected[0].starts_with("domain 'd': created by the restore"), "{affected:?}");
         })
     }
 

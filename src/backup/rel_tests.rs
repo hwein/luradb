@@ -13,7 +13,7 @@ use super::{
 use crate::config::{BackupConfig, BlockCacheConfig, JsonStoreConfig, LuraConfig, RelLsmConfig, RelStoreConfig};
 use crate::control::{slots, testing, ControlPlane, Engine, Lifecycle, ShardOwners};
 use crate::core::wal::WriteAheadLog;
-use crate::engines::json::{JsonDomainPurger, JsonEngine};
+use crate::engines::json::{IndexFieldType, JsonDomainPurger, JsonEngine};
 use crate::engines::lsm::domain::{DomainConfig, DomainPurger, DomainRegistry};
 use crate::engines::lsm::engine::{LsmEngineConfig, LsmEngineOptions, LsmStorageEngine, TestHook};
 use crate::engines::lsm::key::Timestamp;
@@ -2511,6 +2511,36 @@ fn restore_abort_keeps_a_target_a_client_created_again_during_the_purge() {
         assert_eq!(aborted(&err).0, ["domain 'y': engines kv were emptied and hold at most part of the archive"]);
         assert_eq!(dst.value("y", "own").await.as_deref(), Some("v"));
         assert_eq!(dst.value("y", "ky").await, None);
+    })
+}
+
+/// A client deletes the target between the checks and the first entry.
+#[test]
+fn restore_abort_at_an_entry_of_a_target_deleted_meanwhile() {
+    crate::core::engine_runtime::block_on(async {
+        let src = server(1, true, false).await;
+        src.create("d").await;
+        src.put("d", "k", "v").await;
+        src.json("d").create_index("d", "city", IndexFieldType::String).await.unwrap();
+        for scope in [BackupScope::KvDomain("d".to_string()), BackupScope::JsonDomain("d".to_string())] {
+            let out = tempfile::TempDir::new().unwrap();
+            src.backup(out.path(), "bk_src", scope).await;
+            let dst = server(1, true, false).await;
+            let hook = Arc::new(TestHook::default());
+            let params = RestoreParams {
+                apply_parked: Some(Arc::clone(&hook)),
+                ..dst.params(out.path(), "bk_src", RestoreMode::FailIfExists)
+            };
+            let act = async {
+                hook.reached.notified().await;
+                dst.control.delete_domain("d").await.unwrap();
+                hook.release.notify_one();
+            };
+            let err = beside(run_bounded(params), act).await.unwrap_err();
+            assert!(err.to_string().contains("omain 'd' is being deleted"), "{err}");
+            let affected = aborted(&err).0;
+            assert!(affected.len() == 1 && affected[0].starts_with("domain 'd': created by the restore"), "{affected:?}");
+        }
     })
 }
 

@@ -927,12 +927,27 @@ mod tests {
         let addr = server.http_addr.unwrap();
         then_shutdown(server, || {
             tokio::runtime::Runtime::new().unwrap().block_on(fill(addr, &two_domains()));
-            let mut same_sstables = b();
-            same_sstables.storage.sstable_dir = a.storage.sstable_dir.clone();
-            let mut json_off = b();
-            json_off.json = split_config(first.path(), 1).json;
-            json_off.json.enabled = false;
-            for (cfg, setting) in [(same_sstables, "(storage.sstable_dir)"), (json_off, "(json.wal_path)")] {
+            let changed = |change: &dyn Fn(&mut LuraConfig)| {
+                let mut cfg = b();
+                change(&mut cfg);
+                cfg
+            };
+            let other_vlog = first.path().join("kv/other.vlog").to_string_lossy().into_owned();
+            let cases = [
+                (changed(&|b| b.storage.sstable_dir = a.storage.sstable_dir.clone()), "(storage.sstable_dir)"),
+                (changed(&|b| b.storage.sstable_dir = format!("{}/shard_0", a.storage.sstable_dir)), "(storage.sstable_dir)"),
+                (changed(&|b| b.storage.wal_path = format!("{}/wal", a.storage.system_dir)), "(storage.wal_path)"),
+                (changed(&|b| b.storage.vlog_path = other_vlog.clone()), "(storage.vlog_path)"),
+                (changed(&|b| b.rel.sstable_dir = a.rel.sstable_dir.clone()), "(rel.sstable_dir)"),
+                (
+                    changed(&|b| {
+                        b.json = split_config(first.path(), 1).json;
+                        b.json.enabled = false;
+                    }),
+                    "(json.wal_path)",
+                ),
+            ];
+            for (cfg, setting) in cases {
                 let err = migrate_shards(&cfg, 2).unwrap_err();
                 let text = format!("{err:#}");
                 assert_eq!(crate::server::exit_code(&err), 1, "{text}");
@@ -953,9 +968,9 @@ mod tests {
         assert!(!target.exists());
     }
 
-    /// The new shard directories are locked while they still wait in the
-    /// staging directory: one in its place has its lock file, also when the
-    /// tool stops after the first root.
+    /// The new shard directories of every root are locked while they still
+    /// wait in the staging directories: when the tool stops after the first
+    /// root, those in place and those still waiting have their lock files.
     #[test]
     fn migrate_lock_new_shard_directories_are_locked_before_they_move() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -967,7 +982,12 @@ mod tests {
         test_hook::fail_migration_at(&roots[0].to_string_lossy(), "after its swap");
         migrate_shards(&split_config(dir.path(), 0), 2).unwrap_err();
         assert!(locked(&roots[0]));
-        assert!(!layout::shard_dir(&roots[1], 1).exists(), "the others have not moved");
+        for root in &roots[1..] {
+            assert!(!layout::shard_dir(root, 1).exists(), "{} has not moved", root.display());
+            let staging = staging_left(std::slice::from_ref(root));
+            assert_eq!(staging.len(), 1, "{staging:?}");
+            assert!(locked(&staging[0]), "{}", staging[0].display());
+        }
 
         migrate_shards(&split_config(dir.path(), 0), 2).unwrap();
         for root in &roots {

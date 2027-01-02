@@ -3419,6 +3419,33 @@ mod tests {
         }
     }
 
+    // The link to a directory another process holds leads nowhere until the
+    // start makes `shard_0/`, so only the lock on the shard directories meets
+    // the holder: no engine has opened by then.
+    #[test]
+    fn data_lock_a_shard_directory_in_use_stops_the_start_before_the_first_engine() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let held = dir.join("held");
+        for made in [&held, &dir.join("json_sstables")] {
+            std::fs::create_dir(made).unwrap();
+        }
+        std::os::unix::fs::symlink("../shard_0/../held", dir.join("json_sstables/shard_1")).unwrap();
+        let _holder = crate::control::system::lock_data_dirs(&[("storage.sstable_dir", held.clone())]).unwrap();
+        let mut cfg = test_config(dir);
+        cfg.json.enabled = true;
+        cfg.multicore.shards = 2;
+        let err = halted_start(cfg, dir);
+        let text = format!("{err:#}");
+        assert_eq!(exit_code(&err), 1, "{text}");
+        for part in ["held is in use by another LuraDB process (json.sstable_dir)", "; stop that process, or point json.sstable_dir into"] {
+            assert!(text.contains(part), "{part} missing in {text}");
+        }
+        for shard in ["shard_0", "shard_1", "sstables/shard_0", "sstables/shard_1", "json_sstables/shard_0", "held"] {
+            assert!(holds_only_a_lock(&dir.join(shard)), "{shard}");
+        }
+    }
+
     // A file written anew would be another one: it gets its name by a rename.
     #[test]
     fn data_format_a_new_data_directory_is_marked_once() {

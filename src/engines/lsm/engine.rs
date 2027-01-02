@@ -8064,12 +8064,12 @@ pub(crate) mod tests {
         })
     }
 
-    // Two numbers are enough for the two tables, but the cleanup also
-    // writes what the MemTable holds into a table and then anew.
+    // Two tables, two MemTables and the fresh one of the cleanup: one number
+    // for each table and two for each MemTable, no fewer and no more.
     #[test]
     fn generation_limit_cleanup_counts_the_tables_of_its_own_flush() {
         crate::core::engine_runtime::block_on(async {
-            for (free, runs) in [(3, false), (20, true)] {
+            for (free, runs) in [(7, false), (8, true)] {
                 let dir = tempfile::TempDir::new().unwrap();
                 let engine = engine_split(dir.path()).await.unwrap();
                 engine.put(b"a", &vlog_value(b'a')).await.unwrap();
@@ -8082,10 +8082,13 @@ pub(crate) mod tests {
 
                 let engine = Arc::new(engine_split(dir.path()).await.unwrap());
                 engine.put(b"c", &vlog_value(b'c')).await.unwrap();
+                engine.freeze_active_memtable();
+                engine.put(b"d", &vlog_value(b'd')).await.unwrap();
                 let collected = engine.build_janitor(gc_always()).run_gc().await;
                 assert_eq!(collected.is_ok_and(|stats| stats.ran), runs, "{free} free");
                 assert_eq!(engine.version().vlog_ids(), if runs { [2] } else { [1] });
-                assert_values(&engine, &[("a", vlog_value(b'a')), ("b", vlog_value(b'b')), ("c", vlog_value(b'c'))]).await;
+                let values = [("a", vlog_value(b'a')), ("b", vlog_value(b'b')), ("c", vlog_value(b'c')), ("d", vlog_value(b'd'))];
+                assert_values(&engine, &values).await;
             }
         })
     }
